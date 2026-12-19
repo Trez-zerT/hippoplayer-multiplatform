@@ -1,0 +1,135 @@
+#include "modland.h"
+#include "audio.h"
+#include <QStandardPaths>
+#include <QSaveFile>
+#include <QDir>
+#include <QFutureWatcher>
+#include <QtConcurrentRun>
+#include <QCryptographicHash>
+#include <archive.h>
+#include <archive_entry.h>
+
+static QString cache() {
+    auto dir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/modland/";
+    QDir().mkpath(dir);
+    return dir;
+}
+void Modland::cancel() {
+    ++generation;
+    status.clear();
+    if (reply)
+        reply->abort();
+    reply.clear();
+}
+void Modland::request(QString url, QString destination, std::function<void(QString)> done) {
+    QNetworkRequest req{QUrl(url)};
+    req.setTransferTimeout(30000);
+    auto r = network.get(req);
+    reply = r;
+    auto serial = generation;
+    status = "Connecting to Modland...";
+    connect(r, &QNetworkReply::downloadProgress, this, [this, r, serial](qint64 n, qint64 total) {
+        if (serial != generation)
+            return;
+        status = QString("Modland: %1 KiB").arg(n / 1024);
+        if (n > 64 * 1024 * 1024 || total > 64 * 1024 * 1024)
+            r->abort();
+    });
+    connect(r, &QNetworkReply::finished, this, [=, this] {
+        r->deleteLater();
+        if (serial != generation)
+            return;
+        if (r->error() != QNetworkReply::NoError) {
+            status = r->errorString();
+            return;
+        }
+        QSaveFile file(destination);
+        auto data = r->readAll();
+        if (!file.open(QFile::WriteOnly) || file.write(data) != data.size() || !file.commit()) {
+            status = file.errorString();
+            return;
+        }
+        status.clear();
+        done(destination);
+    });
+}
+
+static QStringList matches(QString path, QString query) {
+    std::unique_ptr<archive, decltype(&archive_read_free)> zip(archive_read_new(),
+                                                               archive_read_free);
+    archive_read_support_format_zip(zip.get());
+    archive_entry *entry = nullptr;
+    if (archive_read_open_filename(zip.get(), QFile::encodeName(path), 16384) != ARCHIVE_OK ||
+        archive_read_next_header(zip.get(), &entry) != ARCHIVE_OK)
+        return {};
+    // Only read the catalogue in memory. Never extract archive paths.
+    QByteArray data;
+    char block[65536];
+    while (data.size() < 80 * 1024 * 1024) {
+        auto count = archive_read_data(zip.get(), block, sizeof block);
+        if (count < 0)
+            return {};
+        if (!count)
+            break;
+        data.append(block, count);
+    }
+    QStringList result;
+    auto terms = query.split(' ', Qt::SkipEmptyParts);
+    qsizetype offset = 0;
+    while (offset < data.size() && result.size() < 2000) {
+        auto end = data.indexOf('\n', offset);
+        if (end < 0)
+            end = data.size();
+        auto line = QByteArrayView(data).sliced(offset, end - offset);
+        offset = end + 1;
+        auto tab = line.indexOf('\t');
+        if (tab < 0)
+            continue;
+        QString name = QString::fromUtf8(line.sliced(tab + 1)).trimmed();
+        if (!std::all_of(terms.begin(), terms.end(),
+                         [&](const QString &t) { return name.contains(t, Qt::CaseInsensitive); }))
+            continue;
+        if (!isModule(QFileInfo(name)) && !name.endsWith(".sid", Qt::CaseInsensitive))
+            continue;
+        result << Modland::base + QString::fromLatin1(QUrl::toPercentEncoding(name, "/"));
+    }
+    return result;
+}
+void Modland::search(QString query, std::function<void(QStringList)> done) {
+    cancel();
+    auto serial = generation;
+    auto run = [=, this](QString path) {
+        status = "Searching Modland...";
+        auto watcher = new QFutureWatcher<QStringList>(this);
+        connect(watcher, &QFutureWatcher<QStringList>::finished, this, [=, this] {
+            watcher->deleteLater();
+            if (serial != generation)
+                return;
+            auto result = watcher->result();
+            status =
+                result.isEmpty() ? "No matches" : QString("Modland: %1 matches").arg(result.size());
+            done(result);
+        });
+        watcher->setFuture(QtConcurrent::run(matches, path, query));
+    };
+    auto path = cache() + "allmods.zip";
+    if (QFileInfo(path).exists() &&
+        QFileInfo(path).lastModified().daysTo(QDateTime::currentDateTime()) < 7)
+        run(path);
+    else
+        request("https://modland.com/allmods.zip", path, run);
+}
+void Modland::fetch(QString url, std::function<void(QString)> done) {
+    cancel();
+    QString hash = QCryptographicHash::hash(url.toUtf8(), QCryptographicHash::Sha256).toHex();
+    QString ext = QFileInfo(QUrl(url).fileName()).suffix().toLower();
+    if (ext.size() > 12 || ext.contains('/') || ext.contains('\\')) {
+        status = "Invalid module name";
+        return;
+    }
+    auto path = cache() + hash + "." + ext;
+    if (QFileInfo(path).size() > 0)
+        done(path);
+    else
+        request(url, path, done);
+}

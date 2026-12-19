@@ -1,0 +1,9 @@
+/build/
+/out/
+
+# Local design references and desktop captures
+/Screenshot_*.jpg
+/amiga-aspect-ratio.jpg
+/aspect-corrected.png
+/hippoplayer-example.png
+/squished.png

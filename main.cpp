@@ -1,0 +1,1336 @@
+#include "audio.h"
+#include "modland.h"
+#ifdef WITH_MPRIS
+#include "media.h"
+#endif
+#include "assets/buttons.h"
+#include <QFile>
+#include <QApplication>
+#include <QDirIterator>
+#include <QFileDialog>
+#include <QInputDialog>
+#include <QMessageBox>
+#include <QMimeData>
+#include <QPainter>
+#include <QRandomGenerator>
+#include <QSaveFile>
+#include <QSettings>
+#include <QWindow>
+#include <QMouseEvent>
+#include <QMenu>
+#include <numbers>
+#include <complex>
+
+const QColor grey("#aaaaaa"), blue("#6688bb"), black("#000000"), white("#ffffff");
+QString clockText(qint64 ms) {
+    return QString("%1:%2")
+        .arg(ms / 60000, 2, 10, QChar('0'))
+        .arg(ms / 1000 % 60, 2, 10, QChar('0'));
+}
+QString nameOf(const QString &file) {
+    if (file.startsWith(Modland::base))
+        return QUrl(file).fileName();
+    return file.startsWith("http") ? file : QFileInfo(file).fileName();
+}
+void text(QPainter &p, int x, int y, QString s, QColor ink = black) {
+    // The A1200 raw font stores topaz.font/8 in an 8x16 cell, with each
+    // scanline repeated. Recover the eight logical rows before display scaling.
+    static const QByteArray topaz = [] {
+        QFile file(QCoreApplication::applicationDirPath() + "/Topaz_a1200_v1.0.raw");
+        return file.open(QFile::ReadOnly) && file.size() == 256 * 16 ? file.readAll() : QByteArray{};
+    }();
+    p.setPen(ink);
+    for (QChar ch : s) {
+        const auto code = ch.unicode();
+        if (!topaz.isEmpty() && ((code >= 32 && code < 127) || (code > 160 && code < 256))) {
+            const auto *glyph = topaz.constData() + 16 * code;
+            for (int j = 0; j < 8; j++)
+                for (int i = 0; i < 8; i++)
+                    if (glyph[2 * j] & (0x80 >> i))
+                        p.drawPoint(x + i, y + j);
+        } else {
+            QFont f("monospace");
+            f.setPixelSize(8);
+            p.setFont(f);
+            p.drawText(x, y + 7, QString(ch));
+        }
+        x += 8;
+    }
+}
+template <size_t H>
+void blit(QPainter &p, int x, int y, int width, const unsigned char (&planes)[2][H]) {
+    const QColor palette[] = {grey, black, white, blue};
+    for (size_t j = 0; j < H; ++j)
+        for (int i = 0; i < width; ++i) {
+            int bit = 7 - i;
+            int color = ((planes[0][j] >> bit) & 1) | (((planes[1][j] >> bit) & 1) << 1);
+            p.fillRect(x + i, y + j, 1, 1, palette[color]);
+        }
+}
+
+// Workbench frames have two-pixel sides and one-pixel caps. Opposite
+// corners retain a single pixel of the adjoining edge (laatikko0).
+void bevel(QPainter &p, QRect r, bool pressed = false, QColor fill = grey) {
+    p.fillRect(r, fill);
+    const auto &light = pressed ? black : white;
+    const auto &dark = pressed ? white : black;
+    p.fillRect(r.x(), r.y(), r.width() - 1, 1, light);
+    p.fillRect(r.x(), r.y(), 2, r.height(), light);
+    p.fillRect(r.x() + 1, r.bottom(), r.width() - 1, 1, dark);
+    p.fillRect(r.right(), r.y(), 1, r.height(), dark);
+    p.fillRect(r.right() - 1, r.y() + 1, 1, r.height() - 1, dark);
+}
+
+void sliderFrame(QPainter &p, QRect r) {
+    p.fillRect(r, white);
+    p.fillRect(r.x() + 1, r.y() + 1, r.width() - 2, r.height() - 2, black);
+    p.fillRect(r.right(), r.y() + 1, 1, r.height() - 1, black);
+    p.fillRect(r.x() + 1, r.bottom(), r.width() - 1, 1, black);
+    p.fillRect(r.x() + 2, r.y() + 2, r.width() - 3, r.height() - 3, white);
+    p.fillRect(r.adjusted(2, 2, -2, -2), grey);
+}
+
+// Coordinates are in original Amiga pixels. Scale only the finished bitmap.
+class Window : public QWidget {
+  public:
+    static constexpr std::array<qreal, 5> scales{1, 1.5, 2, 3, 4};
+    static constexpr int titleHeight = 17;
+    static constexpr int titleButtonWidth = 23;
+    bool hasZoomButton = false;
+    qreal scale = 1;
+    QString caption;
+    struct Gadget {
+        QRect rect;
+        QString hint;
+        std::function<void(bool)> click;
+    };
+    QList<Gadget> gadgets;
+    int held = -1;
+    bool allowResize = true;
+    std::function<void(QPainter &, int, int)> draw;
+    std::function<void(QPoint)> drag;
+    std::function<void(int)> scroll;
+    Window(QString name) : QWidget(nullptr, Qt::Window | Qt::FramelessWindowHint), caption(name) {
+        setWindowTitle(name);
+        setMouseTracking(true);
+    }
+    void dimensions(int x, int y, qreal z) {
+        scale = z;
+        setMinimumSize(qCeil(x * z), qCeil(y * z));
+        resize(minimumSize());
+        update();
+    }
+    QPoint pixel(QPointF point) const {
+        return {qFloor(point.x() / scale), qFloor(point.y() / scale)};
+    }
+    bool gadget(QPainter &p, QRect r, QString label, QString hint, std::function<void(bool)> action,
+                bool active = false, QString alternate = {}) {
+        bool down = held == gadgets.size();
+        if (!alternate.isEmpty())
+            hint += "\nRight-click: " + alternate;
+        // doDrawButtonFrame extends a gadget by one pixel on either side.
+        r.adjust(-1, 0, 1, 0);
+        gadgets.append({r, hint, action});
+        bevel(p, r, down, down || active ? blue : grey);
+        text(p, r.x() + (r.width() - 8 * label.size()) / 2, r.y() + (r.height() - 7) / 2, label);
+        if (!alternate.isEmpty())
+            blit(p, r.right() - 4, r.y(), 5, earPlanes);
+        return down;
+    }
+    // Intuition's window decorations use single-pixel strokes, unlike the
+    // wide-sided frames of HippoPlayer's own buttons. Leave the two diagonal
+    // corners open where the highlight and shadow meet.
+    static void titleOutline(QPainter &p, QRect r, QColor face, bool recessed) {
+        const auto &top = recessed ? black : white;
+        const auto &bottom = recessed ? white : black;
+        p.fillRect(r, face);
+        p.fillRect(r.x(), r.y(), r.width() - 1, 1, top);
+        p.fillRect(r.x(), r.y(), 1, r.height() - 1, top);
+        p.fillRect(r.x() + 1, r.bottom(), r.width() - 1, 1, bottom);
+        p.fillRect(r.right(), r.y() + 1, 1, r.height() - 1, bottom);
+    }
+    void drawTitle(QPainter &p, int w, int h) {
+        const QColor face = isActiveWindow() ? blue : grey;
+        p.fillRect(0, 0, w, h, face);
+        p.fillRect(0, 0, 1, h, white);
+        p.fillRect(w - 1, 1, 1, h - 1, black);
+        p.fillRect(1, h - 1, w - 1, 1, black);
+
+        auto button = [&](int x, QString hint, auto click) {
+            bool down = held == gadgets.size();
+            QRect rect(x, 0, titleButtonWidth, titleHeight);
+            gadgets.append({rect, hint, click});
+            p.fillRect(rect, face);
+            p.fillRect(x, 1, 1, titleHeight - 2, down ? black : white);
+            p.fillRect(rect.right(), 1, 1, titleHeight - 2, down ? white : black);
+            return down;
+        };
+        bool closing = button(0, "Close", [this](bool) { close(); });
+        titleOutline(p, {7, 5, 9, 7}, face, !closing);
+
+        int depthX = w - titleButtonWidth;
+        int captionEnd = depthX;
+        if (hasZoomButton) {
+            int x = depthX - titleButtonWidth;
+            captionEnd = x;
+            bool down = button(x, "Minimize", [this](bool) { showMinimized(); });
+            titleOutline(p, {x + 5, 3, 13, 11}, face, !down);
+            titleOutline(p, {x + 6, 4, 6, 5}, face, down);
+        }
+        bool lowering = button(depthX, "Send to back", [this](bool) { lower(); });
+        QRect rear(depthX + 3, 3, 11, 8), front(depthX + 7, 6, 11, 8);
+        if (lowering)
+            std::swap(front, rear);
+        titleOutline(p, rear, face, true);
+        titleOutline(p, front, face, false);
+        p.fillRect(0, 0, w, 1, white);
+        p.fillRect(1, titleHeight - 1, w - 1, 1, black);
+        text(p, 34, 5, caption.left((captionEnd - 36) / 8));
+    }
+    void paintEvent(QPaintEvent *) override {
+        int w = qFloor(width() / scale), h = qFloor(height() / scale);
+        QImage canvas(w, h, QImage::Format_RGB32);
+        QPainter p(&canvas);
+        gadgets.clear();
+        drawTitle(p, w, h);
+        p.fillRect(4, titleHeight, w - 8, h - titleHeight - 3, grey);
+        draw(p, w, h);
+        if (allowResize)
+            blit(p, w - 6, h - 6, 6, resizePlanes);
+        p.end();
+        QPainter target(this);
+        target.fillRect(rect(), grey);
+        // At e.g. 125% desktop scaling, nearest-neighbour would double arbitrary
+        // strokes of the 8px font. Area-average the fractional pixel edges instead.
+        const qreal density = devicePixelRatioF() * scale;
+        if (!qFuzzyCompare(density, qreal(qRound(density)))) {
+            const auto physical = canvas.size() * density;
+            canvas = canvas.scaled(canvas.size() * qCeil(density), Qt::IgnoreAspectRatio,
+                                   Qt::FastTransformation)
+                         .scaled(physical, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        }
+        target.drawImage(QRectF(0, 0, w * scale, h * scale), canvas);
+    }
+    int hit(QPoint pos) {
+        for (int i = gadgets.size() - 1; i >= 0; --i)
+            if (gadgets[i].rect.contains(pos))
+                return i;
+        return -1;
+    }
+    void mousePressEvent(QMouseEvent *e) override {
+        auto pos = pixel(e->position());
+        if (allowResize && pos.x() >= width() / scale - 9 && pos.y() >= height() / scale - 9) {
+            windowHandle()->startSystemResize(Qt::BottomEdge | Qt::RightEdge);
+            return;
+        }
+        held = hit(pos);
+        if (held < 0 && pos.y() < titleHeight)
+            windowHandle()->startSystemMove();
+        if (drag)
+            drag(pos);
+        update();
+    }
+    void mouseDoubleClickEvent(QMouseEvent *e) override { mousePressEvent(e); }
+    void mouseReleaseEvent(QMouseEvent *e) override {
+        int i = held;
+        held = -1;
+        update();
+        if (i >= 0 && i == hit(pixel(e->position()))) {
+            auto action = gadgets.at(i).click;
+            if (action)
+                action(e->button() == Qt::RightButton);
+        }
+    }
+    void mouseMoveEvent(QMouseEvent *e) override {
+        auto pos = pixel(e->position());
+        int i = hit(pos);
+        if (held >= 0 && drag)
+            drag(pos);
+        setToolTip(i < 0 ? QString() : gadgets.at(i).hint);
+    }
+    void wheelEvent(QWheelEvent *e) override {
+        if (scroll)
+            scroll(e->angleDelta().y() > 0 ? -1 : 1);
+    }
+    void keyPressEvent(QKeyEvent *e) override {
+        if (e->key() == Qt::Key_Escape)
+            close();
+        else
+            QWidget::keyPressEvent(e);
+    }
+};
+
+void spectrum(QPainter &p, const std::array<short, 2048> &pcm, int w, int h) {
+    constexpr int n = 1024;
+    std::array<std::complex<double>, n> a;
+    for (int i = 0, j = 0; i < n; i++) {
+        a[j] =
+            (pcm[2 * i] + pcm[2 * i + 1]) / 65536. * (.5 - .5 * cos(2 * std::numbers::pi * i / n));
+        int bit = n / 2;
+        while (bit && (j & bit)) {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j |= bit;
+    }
+    for (int len = 2; len <= n; len *= 2) {
+        auto step = std::polar(1., -2 * std::numbers::pi / len);
+        for (int i = 0; i < n; i += len) {
+            std::complex<double> phase = 1;
+            for (int j = i; j < i + len / 2; j++) {
+                auto b = a[j + len / 2] * phase;
+                a[j + len / 2] = a[j] - b;
+                a[j] += b;
+                phase *= step;
+            }
+        }
+    }
+    int bars = w / 5;
+    for (int i = 0; i < bars; i++) {
+        int start = pow(480., double(i) / bars), end = pow(480., double(i + 1) / bars);
+        double peak = 0;
+        for (int j = start; j < std::max(start + 1, end); j++)
+            peak = std::max(peak, abs(a[j]));
+        int height = qBound(0, int(h * log1p(peak * 5) / 7), h);
+        for (int y = 0; y < height; y += 3)
+            p.fillRect(i * 5, h - y - 2, 4, 2, y > h * .8 ? QColor("#ff8844") : QColor("#55ee88"));
+    }
+}
+
+class Hippo : public Window {
+  public:
+    Audio audio;
+    Modland catalogue, download;
+    QSettings settings;
+    QTimer timer;
+    Window info{"Module Information"}, prefs{"HippoPlayer Preferences"};
+    std::array<Window, 4> scopes{Window("HippoScope"), Window("Spectrum"), Window("PatternScope"),
+                                 Window("Channel meters")};
+    QStringList queue, favourites, browser, results;
+    int source = 0, current = -1;
+    QString playing;
+    QVariantMap favouriteSongs;
+    QString directory, lastFind;
+    int view = 0, selected = 0, top = 0, mode = 0, moveFrom = -1, infoTop = 0;
+    bool restore = true, advance = false;
+    const QStringList modes{"Once", "Loop", "Song", "Rand"};
+    QStringList &items(int n) {
+        return n == 1 ? favourites : n == 2 ? browser : n == 3 ? results : queue;
+    }
+    QStringList &list() { return items(view); }
+    int listY() const { return titleHeight + (audio.file.isEmpty() ? 53 : 67); }
+    int rows() const { return std::max(1, (qFloor(height() / scale) - listY() - 6) / 9); }
+    int expandedHeight = 0;
+    void toggleListBox() {
+        if (allowResize) {
+            expandedHeight = height();
+            allowResize = false;
+            setFixedHeight(qCeil((listY() + 3) * scale));
+        } else {
+            allowResize = true;
+            setMaximumHeight(QWIDGETSIZE_MAX);
+            setMinimumHeight(qCeil((titleHeight + 126) * scale));
+            resize(width(), expandedHeight);
+        }
+        update();
+    }
+    void viewPopup() {
+        QMenu menu(this);
+        const QStringList names{"Main list", "Favorites", "File browser", "Search view"};
+        for (int i = 0; i < names.size(); ++i) {
+            auto item = menu.addAction(names[i]);
+            item->setCheckable(true);
+            item->setChecked(view == i);
+            item->setData(i);
+        }
+        if (auto item = menu.exec(mapToGlobal(QPoint(9, listY() + 14) * scale)))
+            setView(item->data().toInt());
+    }
+    const QString dividerPrefix = "#HIPPO-DIVIDER:";
+    bool divider(const QString &entry) const { return entry.startsWith(dividerPrefix); }
+    void select(int i) {
+        selected = qBound(0, i, std::max(0, int(list().size()) - 1));
+        top = qBound(std::max(0, selected - rows() + 1), top, selected);
+        top = std::min(top, std::max(0, int(list().size()) - rows()));
+        update();
+    }
+    void browse(QString path) {
+        directory = QDir(path).absolutePath();
+        browser.clear();
+        QDir dir(directory);
+        if (!dir.isRoot())
+            browser << QFileInfo(dir.absoluteFilePath("..")).absoluteFilePath();
+        for (auto &f : dir.entryInfoList(QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot,
+                                         QDir::DirsFirst | QDir::Name | QDir::IgnoreCase))
+            if (f.isDir() || supported(f))
+                browser << f.absoluteFilePath();
+        select(0);
+    }
+    void setView(int n) {
+        view = n;
+        moveFrom = -1;
+        if (n == 2)
+            browse(directory);
+        else
+            select(0);
+    }
+    void search() {
+        auto query = QInputDialog::getText(this, "Search Modland", "Artist or title:").trimmed();
+        if (query.isEmpty())
+            return;
+        results.clear();
+        setView(3);
+        catalogue.search(query, [this](QStringList hits) {
+            results = hits;
+            if (view == 3)
+                select(0);
+        });
+    }
+    void saveModule() {
+        auto url = list().value(selected);
+        if (!url.startsWith(Modland::base))
+            return;
+        auto dest = QFileDialog::getSaveFileName(this, "Download", directory + "/" + nameOf(url));
+        if (dest.isEmpty())
+            return;
+        download.fetch(url, [this, dest](QString path) {
+            QFile f(path);
+            QSaveFile out(dest);
+            if (!f.open(QFile::ReadOnly) || !out.open(QFile::WriteOnly) ||
+                out.write(f.readAll()) != f.size() || !out.commit())
+                QMessageBox::warning(this, "Download", "Could not save file");
+        });
+    }
+    static bool supported(const QFileInfo &f) {
+        static const QStringList exts =
+            QString("mp3 mp2 ogg oga opus aac m4a flac wav aiff aif wma alac wv ape ac3 mka au caf "
+                    "mp4 webm ay gbs gym hes kss nsf nsfe sap spc vgm vgz sid")
+                .split(' ');
+        auto ext = f.suffix().toLower();
+        return exts.contains(ext) || isModule(f);
+    }
+    void add(QStringList paths, bool replace = false, bool start = false, bool insert = false) {
+        QStringList items;
+        for (auto path : paths) {
+            if (path.startsWith("http://") || path.startsWith("https://")) {
+                items << path;
+                continue;
+            }
+            QFileInfo fi(path);
+            if (fi.isDir()) {
+                QDirIterator it(path, QDir::Files, QDirIterator::Subdirectories);
+                while (it.hasNext()) {
+                    it.next();
+                    if (supported(it.fileInfo()))
+                        items << it.filePath();
+                }
+            } else if (QStringList{"m3u", "m3u8", "pls"}.contains(fi.suffix().toLower())) {
+                QFile f(path);
+                if (!f.open(QFile::ReadOnly))
+                    continue;
+                while (!f.atEnd()) {
+                    QString line = QString::fromUtf8(f.readLine()).trimmed();
+                    if (fi.suffix().toLower() == "pls") {
+                        if (!line.startsWith("File", Qt::CaseInsensitive))
+                            continue;
+                        line = line.section('=', 1);
+                    }
+                    if (divider(line)) {
+                        items << line;
+                        continue;
+                    }
+                    if (line.isEmpty() || line.startsWith('#'))
+                        continue;
+                    if (line.startsWith("http://") || line.startsWith("https://"))
+                        items << line;
+                    else
+                        items << fi.dir().absoluteFilePath(line);
+                }
+            } else
+                items << fi.absoluteFilePath();
+        }
+        if (items.isEmpty())
+            return;
+        if (replace) {
+            stop();
+            queue.clear();
+        }
+        int index = insert ? std::min(selected + 1, int(queue.size())) : queue.size();
+        if (index < queue.size()) {
+            queue = queue.mid(0, index) + items + queue.mid(index);
+            if (source == 0 && current >= index)
+                current += items.size();
+        } else
+            queue += items;
+        setView(0);
+        select(index);
+        if (start)
+            play();
+    }
+    void choose(bool replace = false) {
+        add(QFileDialog::getOpenFileNames(this, replace ? "New list" : "Add music", directory),
+            replace, replace);
+    }
+    void program(bool save) {
+        if (!save) {
+            auto path = QFileDialog::getOpenFileName(this, "Load program", directory,
+                                                     "Playlists (*.m3u *.m3u8 *.pls)");
+            if (!path.isEmpty())
+                add({path}, true);
+            return;
+        }
+        auto path = QFileDialog::getSaveFileName(this, "Save program", directory + "/Hippo.m3u8",
+                                                 "M3U (*.m3u8 *.m3u)");
+        if (path.isEmpty())
+            return;
+        QSaveFile f(path);
+        auto bytes = ("#EXTM3U\n" + list().join('\n') + "\n").toUtf8();
+        if (!f.open(QFile::WriteOnly) || f.write(bytes) != bytes.size() || !f.commit())
+            QMessageBox::warning(this, "Save failed", f.errorString());
+    }
+    void stop() {
+        download.cancel();
+        audio.stop();
+        advance = false;
+        playing.clear();
+        current = -1;
+    }
+    void startTrack(int index) {
+        auto &tracks = items(source);
+        while (index < tracks.size() && divider(tracks[index]))
+            ++index;
+        if (index >= tracks.size())
+            return;
+        if (view == source)
+            select(index);
+        stop();
+        current = index;
+        infoTop = 0;
+        playing = items(source).value(index);
+        int sub = source == 1 ? favouriteSongs.value(playing).toInt() : 0;
+        if (playing.startsWith(Modland::base))
+            download.fetch(playing, [this, sub](QString path) { audio.play(path, sub); });
+        else
+            audio.play(playing, sub);
+    }
+    void play() {
+        if (list().isEmpty()) {
+            choose(true);
+            return;
+        }
+        auto path = list().value(selected);
+        if (view == 2 && QFileInfo(path).isDir()) {
+            browse(path);
+            return;
+        }
+        source = view;
+        startTrack(selected);
+    }
+    void step(int delta, bool automatic = false, bool random = false) {
+        advance = false;
+        if (random || (!automatic && playing.isEmpty()))
+            source = view;
+        auto &tracks = items(source);
+        if (tracks.isEmpty()) {
+            stop();
+            return;
+        }
+        int i =
+            current >= 0 && tracks.value(current) == playing ? current : tracks.indexOf(playing);
+        if (automatic && mode == 2) {
+            audio.play(audio.file, audio.song);
+            return;
+        }
+        if (i < 0 && automatic) {
+            stop();
+            return;
+        }
+        int count = tracks.size();
+        if ((random || mode == 3) && count > 1)
+            i = (i + 1 + QRandomGenerator::global()->bounded(count - 1)) % count;
+        else
+            i = i < 0 ? (source == view ? selected : 0) : i + delta;
+        for (int tries = 0; tries < count; ++tries, i += delta) {
+            if (automatic && mode == 0 && i >= count)
+                break;
+            i = (i + count) % count;
+            if (!divider(tracks[i]) && !(source == 2 && QFileInfo(tracks[i]).isDir())) {
+                startTrack(i);
+                return;
+            }
+        }
+        if (automatic)
+            stop();
+    }
+    void favourite() {
+        auto path = list().value(selected);
+        if (path.isEmpty() || divider(path) || QFileInfo(path).isDir())
+            return;
+        if (!favourites.removeAll(path)) {
+            favourites << path;
+            if (playing == path)
+                favouriteSongs[path] = audio.song;
+        } else
+            favouriteSongs.remove(path);
+        select(selected);
+    }
+    void find(bool again = false) {
+        if (!again || lastFind.isEmpty())
+            lastFind =
+                QInputDialog::getText(this, "Find", "Name contains:", QLineEdit::Normal, lastFind);
+        if (lastFind.isEmpty())
+            return;
+        for (int j = 1; j <= list().size(); j++) {
+            int i = (selected + j) % list().size();
+            if (nameOf(list()[i]).contains(lastFind, Qt::CaseInsensitive)) {
+                select(i);
+                return;
+            }
+        }
+    }
+    void toggle(Window &win) {
+        if (win.isVisible())
+            win.hide();
+        else {
+            win.show();
+            win.raise();
+        }
+    }
+    // HippoPlayer 2.59 rightButtonActionsList. Keep the marker and tooltip
+    // tied to the same secondary action, including mode-specific availability.
+    QString alternateAction(int i) {
+        switch (i) {
+        case 3: return "Play a random track";
+        case 4: return "Skip forward one minute";
+        case 9: return "About HippoPlayer";
+        case 10: return "Clear main list";
+        case 11: return view == 0 ? "Insert files after selection" : "";
+        case 12:
+            if (view != 0 || queue.value(selected).startsWith("http"))
+                return {};
+            return divider(queue.value(selected)) ? "Remove section from playlist"
+                                                   : "Move local file to Trash...";
+        case 13: return "Save playlist";
+        case 14: return view == 0 ? "Add divider" : "";
+        case 15: return "Find in list";
+        case 16: return "Hide or show playlist";
+        default: return {};
+        }
+    }
+    void removeSectionOrTrash() {
+        if (queue.isEmpty())
+            return;
+        const QString path = queue.at(selected);
+        if (divider(path)) {
+            int end = selected + 1;
+            while (end < queue.size() && !divider(queue[end]))
+                ++end;
+            if (QMessageBox::question(this, "Remove section", "Remove this section from the playlist?",
+                                      QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+                return;
+            queue.remove(selected, end - selected);
+        } else {
+            if (!QFileInfo(path).isFile())
+                return;
+            if (QMessageBox::question(this, "Move file to Trash",
+                                      "Remove this file from the playlist and move it to Trash?\n" + path,
+                                      QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+                return;
+            QFile file(path);
+            if (!file.moveToTrash()) {
+                QMessageBox::warning(this, "Could not move file to Trash", file.errorString());
+                return;
+            }
+            if (playing == path)
+                stop();
+            queue.removeAll(path);
+            favourites.removeAll(path);
+            favouriteSongs.remove(path);
+        }
+        moveFrom = -1;
+        select(selected);
+    }
+    void action(int i, bool right = false) {
+        if (right && alternateAction(i).isEmpty())
+            return;
+        switch (i) {
+        case 0:
+            step(-1);
+            break;
+        case 1:
+        case 5:
+            if (audio.songs > 1)
+                audio.play(audio.file,
+                           (audio.song + audio.songs + (i == 1 ? -1 : 1)) % audio.songs);
+            break;
+        case 2:
+        case 4:
+            audio.seek(audio.position + (i == 2 ? -1 : 1) * (right ? 60000 : 10000));
+            break;
+        case 3:
+            if (right)
+                step(1, false, true);
+            else
+                play();
+            break;
+        case 6:
+            step(1);
+            break;
+        case 7:
+            audio.pause();
+            break;
+        case 8:
+            stop();
+            break;
+        case 9:
+            if (right)
+                QMessageBox::about(this, "About HippoPlayer",
+                                   "HippoPlayer v0.1\nLinux recreation of the Amiga player by K-P Koljonen.");
+            else
+                toggle(info);
+            break;
+        case 10:
+            if (right) {
+                queue.clear();
+                setView(0);
+                stop();
+            } else
+                choose(true);
+            break;
+        case 11:
+            if (right)
+                add(QFileDialog::getOpenFileNames(this, "Insert music", directory), false, false, true);
+            else if (view && !list().isEmpty())
+                add({list()[selected]});
+            else if (QApplication::keyboardModifiers() & Qt::ShiftModifier) {
+                auto dir = QFileDialog::getExistingDirectory(this, "Add directory", directory);
+                if (!dir.isEmpty())
+                    add({dir});
+            } else
+                choose();
+            break;
+        case 12:
+            if (right)
+                removeSectionOrTrash();
+            else if (view == 2)
+                browse(QDir(directory).absoluteFilePath(".."));
+            else if (!list().isEmpty()) {
+                if (view == 1)
+                    favouriteSongs.remove(list()[selected]);
+                list().removeAt(selected);
+                moveFrom = -1;
+                select(selected);
+            }
+            break;
+        case 13:
+            program(right);
+            break;
+        case 14:
+            if (view == 2 || list().isEmpty())
+                break;
+            if (right) {
+                bool ok = false;
+                auto label = QInputDialog::getText(this, "Add divider", "Section name:",
+                                                   QLineEdit::Normal, {}, &ok);
+                if (ok) {
+                    queue.insert(selected + 1, dividerPrefix + label);
+                    if (source == 0 && current > selected)
+                        ++current;
+                    moveFrom = -1;
+                    select(selected + 1);
+                }
+                break;
+            }
+            if (moveFrom >= 0 && moveFrom < list().size()) {
+                list().move(moveFrom, selected);
+                moveFrom = -1;
+            } else
+                moveFrom = selected;
+            break;
+        case 15:
+            if (right)
+                find();
+            else if (view != 2) {
+                auto &entries = list();
+                int first = 0;
+                for (int j = 0; j <= entries.size(); ++j) {
+                    if (j < entries.size() && !divider(entries[j]))
+                        continue;
+                    std::sort(entries.begin() + first, entries.begin() + j,
+                              [](const QString &a, const QString &b) {
+                                  return a.compare(b, Qt::CaseInsensitive) < 0;
+                              });
+                    first = j + 1;
+                }
+                moveFrom = -1;
+            }
+            break;
+        case 16:
+            if (right)
+                toggleListBox();
+            else
+                toggle(prefs);
+            break;
+        }
+    }
+    int volumeId = -1, seekId = -1, scrollId = -1;
+    void mainPanel(QPainter &p, int w, int h) {
+        int extra = w - 264;
+        static const auto texture = [] {
+            QImage tile(2, 2, QImage::Format_RGB32);
+            tile.fill(grey);
+            tile.setPixelColor(0, 0, blue);
+            tile.setPixelColor(1, 1, blue);
+            return QBrush(tile);
+        }();
+        p.fillRect(4, titleHeight, w - 9, h - titleHeight - 3, texture);
+        constexpr int transportY = titleHeight + 25;
+        constexpr int toolsY = transportY + 14;
+        constexpr int seekY = toolsY + 15;
+        bevel(p, {7, titleHeight + 1, w - 14, 22}, true);
+        int chars = (w - 24) / 8;
+        QString first = audio.file.isEmpty() ? "HippoPlayer v0.1" : nameOf(playing);
+        QString second = audio.file.isEmpty()
+                             ? QString("List: %1  Vol: %2%").arg(queue.size()).arg(audio.volume)
+                             : (audio.paused ? "Paused  " : "") + clockText(audio.position) +
+                                   " / " + clockText(audio.duration) +
+                                   QString("  %1/%2").arg(audio.song + 1).arg(audio.songs);
+        if (queue.isEmpty() && view == 0 && audio.file.isEmpty())
+            second = "Amiga original by K-P Koljonen";
+        if (!audio.title.isEmpty())
+            first = audio.title;
+        if (audio.mod && !audio.file.isEmpty() && !audio.paused) {
+            auto &m = *audio.mod;
+            second = QString("Pos:%1/%2  Row:%3  Song:%4/%5")
+                         .arg(m.get_current_order() + 1)
+                         .arg(m.get_num_orders())
+                         .arg(m.get_current_row())
+                         .arg(audio.song + 1)
+                         .arg(audio.songs);
+        }
+        if (view == 2)
+            first = directory.right(chars);
+        if (view == 3)
+            second = catalogue.status;
+        if (!download.status.isEmpty())
+            second = download.status;
+        if (!audio.error.isEmpty()) {
+            first = "Playback error";
+            second = audio.error;
+            setStatusTip(second);
+        }
+        if (held == volumeId && held >= 0)
+            second = QString("Volume: %1%").arg(audio.volume);
+        text(p, 12, titleHeight + 3, first.left(chars));
+        text(p, 12, titleHeight + 12, second.left(chars));
+        const char *hints[] = {"Previous track",
+                               "Previous subsong",
+                               "Back 10s",
+                               "Play",
+                               "Forward 10s",
+                               "Next subsong",
+                               "Next track",
+                               "Pause / continue",
+                               "Eject (stop)",
+                               "Information",
+                               "New list",
+                               "Add / Shift: add folder",
+                               "Remove from list",
+                               "Load program",
+                               "Move: mark, select destination, press again",
+                               "Sort",
+                               "Preferences and scopes"};
+        int xs[] = {8, 34, 62, 88, 114, 140, 166, 192, 218, 244, 68, 102, 136, 170, 204, 220, 236};
+        int widths[] = {24, 26, 24, 24, 24, 24, 24, 24, 24, 12, 32, 32, 32, 32, 14, 14, 20};
+        int offsets[] = {4, 8, 5, 9, 5, 8, 4, 7, 6, 3};
+        QStringList labels{"New", "Add", "Del", "Prg", "M", "S", "Pr"};
+        for (int i = 0; i < 17; i++) {
+            int x = xs[i] + (i < 10 ? extra * i / 10 : extra);
+            int width = widths[i] + (i < 10 ? extra * (i + 1) / 10 - extra * i / 10 : 0);
+            gadget(
+                p, {x, i < 10 ? transportY : toolsY, width, 13}, i < 10 ? "" : labels[i - 10], hints[i],
+                [this, i](bool r) { action(i, r); },
+                (i == 7 && audio.paused) || (i == 14 && moveFrom >= 0), alternateAction(i));
+            if (i < 10) {
+                p.setPen(black);
+                for (int y = 0; y < 9; y++)
+                    for (int j = 0; j < 16; j++)
+                        if (buttons[i][y] & (0x8000 >> j))
+                            p.drawPoint(x + offsets[i] + (width - widths[i]) / 2 + j,
+                                        transportY + (i == 9 ? 2 : 3) + y);
+            }
+        }
+        auto slider = [&](QRect r, double value, QString hint) {
+            int idx = gadgets.size();
+            gadgets.append({r, hint, {}});
+            sliderFrame(p, r);
+            p.setPen(black);
+            for (int y = r.top() + 2; y < r.bottom() - 1; ++y)
+                for (int x = r.left() + 2 + (y & 1); x < r.right() - 1; x += 2)
+                    p.drawPoint(x, y);
+            bevel(p, {r.x() + 2 + qRound((r.width() - 15) * value), r.y() + 2, 11, r.height() - 4},
+                  idx == held);
+            return idx;
+        };
+        volumeId = slider({7, toolsY, 58 + extra, 13}, audio.volume / 100., "Volume");
+        seekId = -1;
+        if (!audio.file.isEmpty()) {
+            seekId = slider({7, seekY, w - 54, 11},
+                            audio.duration ? qBound(0., double(audio.position) / audio.duration, 1.) : 0,
+                            "Position");
+            gadget(p, {w - 44, seekY, 36, 11}, modes[mode], "Play mode",
+                   [this](bool r) { mode = (mode + (r ? 3 : 1)) % 4; }, false, "Previous play mode");
+        }
+        scrollId = -1;
+        if (!allowResize)
+            return;
+        const int y0 = listY();
+        gadget(p, {9, y0, 18, 13}, "", "Cycle views", [this](bool r) {
+                    if (r)
+                        viewPopup();
+                    else
+                        setView((view + 1) % 4);
+                }, false, "Choose list view");
+        p.setPen(black);
+        for (int y = 0; y < 7; ++y)
+            for (int x = 0; x < 10; ++x)
+                if (listIcons[view][y] & (0x8000 >> x))
+                    p.drawPoint(13 + x, y0 + 3 + y);
+        QRect bar(8, y0 + 14, 20, h - y0 - 18);
+        scrollId = gadgets.size();
+        gadgets.append({bar, "Scroll", {}});
+        sliderFrame(p, bar);
+        // Loading a track inserts a seek row; keep the selection in the shorter viewport.
+        top = qBound(0, std::max(top, selected - rows() + 1),
+                     std::max(0, int(list().size()) - rows()));
+        int knob =
+            qBound(6, int((bar.height() - 4) * rows() / std::max<qsizetype>(rows(), list().size())),
+                   bar.height() - 4);
+        bevel(p,
+              {10, bar.y() + 2 + (bar.height() - 4 - knob) * top / std::max(1, int(list().size()) - rows()),
+               16, knob});
+        QRect pane(29, y0, w - 36, h - y0 - 4);
+        bevel(p, pane);
+        for (int i = 0; i < rows() && i + top < list().size(); i++) {
+            int j = top + i, y = y0 + 2 + i * 9;
+            auto &file = list()[j];
+            QString label = nameOf(file);
+            if (divider(file))
+                label = "-- " + file.mid(dividerPrefix.size()) + " --";
+            if (view == 2 && QFileInfo(file).isDir())
+                label = (j == 0 && !QDir(directory).isRoot()) ? "[..]" : "[" + label + "]";
+            if (j == selected)
+                p.fillRect(31, y - 1, w - 40, 9, blue);
+            text(p, 31, y,
+                 (file == playing             ? ">"
+                  : favourites.contains(file) ? "*"
+                                              : " ") +
+                     label.left((w - 48) / 8),
+                 j == selected ? white : black);
+            gadgets.append({{30, y - 1, w - 40, 9}, file, [this, j](bool right) {
+                                select(j);
+                                if (right)
+                                    favourite();
+                            }});
+        }
+        if (list().isEmpty() && view == 0) {
+            p.drawImage(pane.x() + (pane.width() - logo.width()) / 2,
+                        pane.y() + (pane.height() - logo.height()) / 2, logo);
+        } else if (list().isEmpty()) {
+            text(p, 32, y0 + 4,
+                 view == 1   ? "No favourites"
+                 : view == 3 ? "Ctrl+S: Search Modland"
+                             : "Drop files here or use Add");
+        }
+    }
+    void resizeAll(qreal z) {
+        if (!allowResize)
+            toggleListBox();
+        dimensions(264, titleHeight + 126, z);
+        info.dimensions(264, 100, z);
+        prefs.dimensions(264, 141, z);
+        for (int i = 0; i < 4; i++)
+            scopes[i].dimensions(i == 2 ? 360 : 264, 96, z);
+    }
+    void preferences(QPainter &p, int, int) {
+        text(p, 9, titleHeight + 5, "Scale");
+        for (int i = 0; i < int(scales.size()); ++i) {
+            const auto factor = scales[i];
+            prefs.gadget(
+                p, {57 + 40 * i, titleHeight + 2, 38, 13}, QString::number(factor) + "x", "Pixel scale",
+                [this, factor](bool) { resizeAll(factor); }, factor == scale);
+        }
+        prefs.gadget(p, {9, 34, 120, 13}, audio.amiga ? "Paula: On" : "Paula: Off",
+                     "Amiga resampling", [this](bool) { audio.filter(!audio.amiga); });
+        prefs.gadget(p, {132, 34, 123, 13}, restore ? "Keep list: Yes" : "Keep list: No",
+                     "Restore playlist on startup", [this](bool) { restore = !restore; });
+        for (int i = 0; i < 4; i++)
+            prefs.gadget(
+                p, {9 + (i % 2) * 123, 50 + (i / 2) * 16, 120, 14}, scopes[i].caption,
+                "Toggle scope", [this, i](bool) { toggle(scopes[i]); }, scopes[i].isVisible());
+        prefs.gadget(p, {9, 85, 120, 14}, "Open URL", "HTTP(S) radio stream",
+                     [this](bool) { url(); });
+        prefs.gadget(p, {132, 85, 123, 14}, "Browse", "Open directory",
+                     [this](bool) { setView(2); });
+        prefs.gadget(p, {9, 102, 120, 14}, "Play: " + modes[mode], "Playback mode",
+                     [this](bool) { mode = (mode + 1) % 4; });
+        prefs.gadget(p, {132, 102, 123, 14}, "Save", "Save settings", [this](bool) {
+            save();
+            prefs.hide();
+        });
+        prefs.gadget(p, {9, 119, 120, 14}, "Modland", "Search for modules",
+                     [this](bool) { search(); });
+        prefs.gadget(p, {132, 119, 123, 14}, "Download", "Save Modland selection",
+                     [this](bool) { saveModule(); });
+    }
+    void url() {
+        auto address = QInputDialog::getText(this, "Open stream", "HTTP or HTTPS URL:").trimmed();
+        if (address.startsWith("http://") || address.startsWith("https://"))
+            add({address}, false, true);
+    }
+    void information(QPainter &p, int w, int h) {
+        QStringList lines;
+        if (audio.file.isEmpty())
+            lines << "HippoPlayer" << "Amiga original: K-P Koljonen" << ""
+                  << "A: Add    Space: Pause" << "F: Find   I: Info   R: Prefs"
+                  << "1-4: Toggle scopes" << "Shift+M: Cycle lists" << "Ctrl+F: Favourite"
+                  << "Ctrl+U: Stream" << "Ctrl+S: Modland search";
+        else
+            lines << nameOf(playing) << audio.title
+                  << QString("Subsong %1 / %2").arg(audio.song + 1).arg(audio.songs)
+                  << audio.description.split('\n');
+        int visible = (h - titleHeight - 5) / 9;
+        infoTop = qBound(0, infoTop, std::max(0, int(lines.size()) - visible));
+        for (int i = 0; i < visible; i++)
+            text(p, 6, titleHeight + 2 + i * 9, lines.value(i + infoTop).left((w - 12) / 8));
+    }
+    void scope(QPainter &p, int w, int h, int type) {
+        p.translate(3, titleHeight);
+        w -= 6;
+        h -= titleHeight + 3;
+        p.fillRect(0, 0, w, h, black);
+        if (audio.file.isEmpty()) {
+            p.drawImage((w - logo.width()) / 2, (h - logo.height()) / 2, logo);
+            return;
+        }
+        auto m = audio.mod.get();
+        if (type == 1) {
+            spectrum(p, audio.pcm, w, h);
+            return;
+        }
+        if (type == 2) {
+            if (!m) {
+                text(p, 6, 8, "PatternScope needs a module", white);
+                return;
+            }
+            int pattern = m->get_current_pattern(), current = m->get_current_row();
+            int channels = std::min(m->get_num_channels(), std::max(1, (w - 25) / 72));
+            int len = std::min(14, (w - 25) / (8 * channels));
+            for (int y = 0; y < h / 9; y++) {
+                int row = current + y - h / 18;
+                if (row < 0 || row >= m->get_pattern_num_rows(pattern))
+                    continue;
+                QString line = QString("%1 ").arg(row, 2, 16, QChar('0'));
+                for (int ch = 0; ch < channels; ch++)
+                    line += QString::fromStdString(
+                                m->format_pattern_row_channel(pattern, row, ch, len - 1, true)) +
+                            " ";
+                if (row == current)
+                    p.fillRect(0, y * 9, w, 9, blue);
+                text(p, 0, y * 9 + 1, line, row == current ? white : grey);
+            }
+            return;
+        }
+        if (type == 3) {
+            int n = m ? m->get_num_channels() : 2;
+            for (int i = 0; i < n; i++) {
+                float peak = 0;
+                if (m)
+                    peak = m->get_current_channel_vu_mono(i);
+                else
+                    for (int j = i; j < 2048; j += 2)
+                        peak = std::max(peak, std::abs(audio.pcm[j] / 32768.f));
+                for (int y = 1; y < h * std::min(peak, 1.f); y += 4)
+                    p.fillRect(i * w / n + 1, h - y - 2, std::max(1, w / n - 2), 3,
+                               y > h * .8 ? Qt::red : Qt::green);
+            }
+            return;
+        }
+        p.setPen(QColor("#66ff88"));
+        for (int channel = 0; channel < 2; channel++) {
+            int base = h * (1 + 2 * channel) / 4;
+            int prev = base;
+            for (int x = 0; x < w; x++) {
+                int y = base - int(audio.pcm[(x * 1024 / w) * 2 + channel] * double(h) / 131072.);
+                p.drawLine(std::max(0, x - 1), prev, x, y);
+                prev = y;
+            }
+        }
+    }
+    QImage logo{QCoreApplication::applicationDirPath() + "/hippo.png"};
+    Hippo() : Window("HippoPlayer") {
+        hasZoomButton = true;
+        setAcceptDrops(true);
+#ifdef WITH_MPRIS
+        auto keys = new MediaKeys(this, audio);
+        keys->action = [this](int n) {
+            if (n != 3 || !list().isEmpty())
+                action(n);
+        };
+        keys->open = [this](QString path) { add({path}, false, true); };
+#endif
+        audio.finished = [this] { advance = true; };
+        audio.setVolume(settings.value("volume", 80).toInt());
+        audio.filter(settings.value("amiga", true).toBool());
+        restore = settings.value("restore", true).toBool();
+        directory = settings.value("directory", QDir::homePath()).toString();
+        mode = qBound(0, settings.value("mode", 0).toInt(), 3);
+        favourites = settings.value("favourites").toStringList();
+        favouriteSongs = settings.value("subSongs").toMap();
+        if (restore)
+            queue = settings.value("queue").toStringList();
+        // The old geometry included a permanently visible seek bar and oversized default.
+        const auto factor = settings.value("compact/scale", 1).toDouble();
+        resizeAll(std::find(scales.begin(), scales.end(), factor) != scales.end() ? factor : 1);
+        resize(settings.value("compact/size", size()).toSize());
+        select(settings.value("selected", 0).toInt());
+        draw = [this](auto &p, int w, int h) { mainPanel(p, w, h); };
+        prefs.draw = [this](auto &p, int w, int h) { preferences(p, w, h); };
+        info.draw = [this](auto &p, int w, int h) { information(p, w, h); };
+        for (int i = 0; i < 4; i++)
+            scopes[i].draw = [this, i](auto &p, int w, int h) { scope(p, w, h, i); };
+        info.scroll = [this](int delta) {
+            infoTop += delta;
+            info.update();
+        };
+        scroll = [this](int n) { select(selected + n); };
+        drag = [this](QPoint pt) {
+            if (held < 0 || held >= gadgets.size())
+                return;
+            auto rect = gadgets[held].rect;
+            if (held == volumeId || held == seekId) {
+                auto fraction = qBound(0., (pt.x() - rect.x() - 7.) / (rect.width() - 15), 1.);
+                if (held == volumeId)
+                    audio.setVolume(qRound(fraction * 100));
+                else
+                    audio.seek(qRound64(fraction * audio.duration));
+            } else if (held == scrollId)
+                select(qRound(double(pt.y() - rect.y()) / rect.height() * list().size()));
+            update();
+        };
+        connect(&timer, &QTimer::timeout, this, [this] {
+            if (advance)
+                step(1, true);
+            if (!allowResize && height() != qCeil((listY() + 3) * scale))
+                setFixedHeight(qCeil((listY() + 3) * scale));
+            caption = clockText(audio.position);
+            if (!audio.file.isEmpty())
+                caption += " / " +
+                           (audio.duration ? clockText(audio.duration) : "--:--");
+            update();
+            if (info.isVisible())
+                info.update();
+            if (prefs.isVisible())
+                prefs.update();
+            for (auto &s : scopes)
+                if (s.isVisible())
+                    s.update();
+        });
+        timer.start(33);
+    }
+    void save() {
+        settings.setValue("volume", audio.volume);
+        settings.setValue("compact/scale", scale);
+        settings.setValue("amiga", audio.amiga);
+        settings.setValue("compact/size", allowResize ? size() : QSize(width(), expandedHeight));
+        settings.setValue("mode", mode);
+        settings.setValue("directory", directory);
+        settings.setValue("restore", restore);
+        settings.setValue("favourites", favourites);
+        settings.setValue("subSongs", favouriteSongs);
+        settings.setValue("queue", restore ? queue : QStringList{});
+        settings.setValue("selected", view == 0 ? selected : 0);
+        settings.sync();
+    }
+    void closeEvent(QCloseEvent *) override {
+        save();
+        QApplication::quit();
+    }
+    void mouseDoubleClickEvent(QMouseEvent *e) override {
+        auto pos = pixel(e->position());
+        if (pos.y() > listY() && pos.x() >= 30) {
+            int i = (pos.y() - listY() - 1) / 9 + top;
+            if (i < list().size()) {
+                select(i);
+                play();
+            }
+            return;
+        }
+        Window::mouseDoubleClickEvent(e);
+    }
+    void dragEnterEvent(QDragEnterEvent *e) override {
+        if (e->mimeData()->hasUrls())
+            e->acceptProposedAction();
+    }
+    void dropEvent(QDropEvent *e) override {
+        QStringList paths;
+        for (auto url : e->mimeData()->urls())
+            if (url.isLocalFile())
+                paths << url.toLocalFile();
+            else if (url.scheme().startsWith("http"))
+                paths << url.toString();
+        add(paths, false, audio.file.isEmpty());
+        e->acceptProposedAction();
+    }
+    void keyPressEvent(QKeyEvent *e) override {
+        bool ctrl = e->modifiers() & Qt::ControlModifier,
+             shift = e->modifiers() & Qt::ShiftModifier;
+        switch (e->key()) {
+        case Qt::Key_Return:
+        case Qt::Key_Enter:
+            play();
+            break;
+        case Qt::Key_Space:
+        case Qt::Key_MediaPlay:
+        case Qt::Key_MediaTogglePlayPause:
+            if (audio.file.isEmpty())
+                play();
+            else
+                audio.pause();
+            break;
+        case Qt::Key_Up:
+            select(selected - 1);
+            break;
+        case Qt::Key_Down:
+            select(selected + 1);
+            break;
+        case Qt::Key_Home:
+            select(0);
+            break;
+        case Qt::Key_End:
+            select(list().size() - 1);
+            break;
+        case Qt::Key_PageUp:
+            select(selected - rows());
+            break;
+        case Qt::Key_PageDown:
+            select(selected + rows());
+            break;
+        case Qt::Key_Left:
+            action(shift || audio.songs <= 1 ? 2 : 1);
+            break;
+        case Qt::Key_Right:
+            action(shift || audio.songs <= 1 ? 4 : 5);
+            break;
+        case Qt::Key_Comma:
+            action(2);
+            break;
+        case Qt::Key_Period:
+            action(4);
+            break;
+        case Qt::Key_Z:
+            toggle(scopes[0]);
+            break;
+        case Qt::Key_Tab:
+            action(8);
+            break;
+        case Qt::Key_W:
+            program(true);
+            break;
+        case Qt::Key_R:
+            action(16);
+            break;
+        case Qt::Key_Plus:
+        case Qt::Key_Equal:
+            audio.setVolume(audio.volume + 5);
+            break;
+        case Qt::Key_Minus:
+            audio.setVolume(audio.volume - 5);
+            break;
+        case Qt::Key_1:
+        case Qt::Key_2:
+        case Qt::Key_3:
+        case Qt::Key_4:
+            toggle(scopes[e->key() - Qt::Key_1]);
+            break;
+        case Qt::Key_MediaNext:
+        case Qt::Key_L:
+            action(6);
+            break;
+        case Qt::Key_MediaPrevious:
+        case Qt::Key_K:
+        case Qt::Key_B:
+            action(0);
+            break;
+        case Qt::Key_N:
+            action(10);
+            break;
+        case Qt::Key_I:
+            action(9);
+            break;
+        case Qt::Key_P:
+            program(false);
+            break;
+        case Qt::Key_A:
+            action(11);
+            break;
+        case Qt::Key_Delete:
+        case Qt::Key_Backspace:
+        case Qt::Key_D:
+            action(12);
+            break;
+        case Qt::Key_O:
+            choose(true);
+            break;
+        case Qt::Key_M:
+            if (ctrl)
+                search();
+            else if (shift)
+                setView((view + 1) % 4);
+            else
+                action(14);
+            break;
+        case Qt::Key_F:
+            if (ctrl)
+                favourite();
+            else
+                find(shift);
+            break;
+        case Qt::Key_U:
+            if (ctrl)
+                url();
+            break;
+        case Qt::Key_S:
+            if (ctrl)
+                search();
+            else
+                action(15);
+            break;
+        case Qt::Key_G:
+            if (ctrl)
+                saveModule();
+            break;
+        case Qt::Key_Escape:
+        case Qt::Key_MediaStop:
+            action(8);
+            break;
+        case Qt::Key_Q:
+            if (ctrl)
+                close();
+            break;
+        }
+    }
+};
+
+int main(int argc, char **argv) {
+    QApplication app(argc, argv);
+    app.setOrganizationName("HippoPlayer");
+    app.setApplicationName("HippoPlayer");
+    Hippo hip;
+    app.setDesktopFileName("hippoplayer");
+    app.setWindowIcon(QIcon(QCoreApplication::applicationDirPath() + "/hippo-blue.png"));
+    hip.show();
+    if (argc > 1)
+        hip.add(app.arguments().mid(1), false, true);
+    return app.exec();
+}
