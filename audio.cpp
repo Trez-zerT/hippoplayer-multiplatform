@@ -3,6 +3,7 @@
 #include <QMediaMetaData>
 #include <QMediaDevices>
 #include <QAudioBuffer>
+#include <QMimeDatabase>
 #ifdef WITH_SID
 #include <sidplayfp/SidInfo.h>
 #include <sidplayfp/SidTuneInfo.h>
@@ -14,7 +15,14 @@ bool isModule(const QFileInfo &file) {
         return std::find(extensions.begin(), extensions.end(), ext.toLower().toStdString()) !=
                extensions.end();
     };
-    return has(file.suffix()) || has(file.fileName().section('.', 0, 0));
+    if (has(file.suffix()))
+        return true;
+    // Amiga files may use mod.title instead of title.mod. Don't mistake
+    // cover art or an ordinary audio file named e.g. "it.mp3" for a module.
+    if (!has(file.fileName().section('.', 0, 0)))
+        return false;
+    const auto mime = QMimeDatabase().mimeTypeForFile(file, QMimeDatabase::MatchExtension).name();
+    return !mime.startsWith("image/") && !mime.startsWith("text/") && !mime.startsWith("audio/");
 }
 
 Audio::Audio() {
@@ -54,7 +62,13 @@ Audio::Audio() {
             fail(message);
     });
     connect(&player, &QMediaPlayer::mediaStatusChanged, this, [this](auto s) {
-        if (s == QMediaPlayer::EndOfMedia && !file.isEmpty() && finished)
+        if (file.isEmpty() || sink)
+            return;
+        if (s == QMediaPlayer::InvalidMedia)
+            return fail(player.errorString());
+        if (s == QMediaPlayer::LoadedMedia && !player.hasAudio())
+            return fail("No audio track");
+        if (s == QMediaPlayer::EndOfMedia && finished)
             finished();
     });
     pump.setTimerType(Qt::PreciseTimer);
@@ -94,6 +108,8 @@ void Audio::fail(QString why) {
     error = why.isEmpty() ? "Cannot play this file" : why;
     pump.stop();
     file.clear();
+    if (finished)
+        finished();
 }
 void Audio::filter(bool on) {
     amiga = on;
@@ -114,7 +130,8 @@ void Audio::play(QString path, int sub) {
 #endif
     if (remote || (!chip && !tracker)) {
         player.setSource(remote ? QUrl(path) : QUrl::fromLocalFile(path));
-        player.play();
+        if (!file.isEmpty())
+            player.play();
         return;
     }
     QFile f(path);

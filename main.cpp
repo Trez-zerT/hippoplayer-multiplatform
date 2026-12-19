@@ -15,6 +15,7 @@
 #include <QRandomGenerator>
 #include <QSaveFile>
 #include <QSettings>
+#include <QSet>
 #include <QWindow>
 #include <QMouseEvent>
 #include <QMenu>
@@ -313,6 +314,8 @@ class Hippo : public Window {
     QString directory, lastFind;
     int view = 0, selected = 0, top = 0, mode = 0, moveFrom = -1, infoTop = 0;
     bool restore = true, advance = false;
+    QSet<QString> failedTracks;
+    int direction = 1;
     const QStringList modes{"Once", "Loop", "Song", "Rand"};
     QStringList &items(int n) {
         return n == 1 ? favourites : n == 2 ? browser : n == 3 ? results : queue;
@@ -404,16 +407,36 @@ class Hippo : public Window {
     static bool supported(const QFileInfo &f) {
         static const QStringList exts =
             QString("mp3 mp2 ogg oga opus aac m4a flac wav aiff aif wma alac wv ape ac3 mka au caf "
-                    "mp4 webm ay gbs gym hes kss nsf nsfe sap spc vgm vgz sid")
+                    "mp4 webm ay gbs gym hes kss nsf nsfe sap spc vgm vgz"
+#ifdef WITH_SID
+                    " sid"
+#endif
+                    )
                 .split(' ');
         auto ext = f.suffix().toLower();
         return exts.contains(ext) || isModule(f);
     }
+    static bool byName(const QString &a, const QString &b) {
+        const int order = nameOf(a).compare(nameOf(b), Qt::CaseInsensitive);
+        return order == 0 ? a < b : order < 0;
+    }
     void add(QStringList paths, bool replace = false, bool start = false, bool insert = false) {
         QStringList items;
+        // File pickers and drops may deliver a directory as an unordered
+        // selection of files. Sort both forms, but keep playlists and URLs in place.
+        qsizetype batchStart = 0;
+        auto sortBatch = [&] {
+            std::sort(items.begin() + batchStart, items.end(), byName);
+        };
+        auto appendFile = [&](const QFileInfo &file) {
+            if (supported(file) && file.isFile() && file.isReadable())
+                items << file.absoluteFilePath();
+        };
         for (auto path : paths) {
             if (path.startsWith("http://") || path.startsWith("https://")) {
+                sortBatch();
                 items << path;
+                batchStart = items.size();
                 continue;
             }
             QFileInfo fi(path);
@@ -421,13 +444,13 @@ class Hippo : public Window {
                 QDirIterator it(path, QDir::Files, QDirIterator::Subdirectories);
                 while (it.hasNext()) {
                     it.next();
-                    if (supported(it.fileInfo()))
-                        items << it.filePath();
+                    appendFile(it.fileInfo());
                 }
             } else if (QStringList{"m3u", "m3u8", "pls"}.contains(fi.suffix().toLower())) {
                 QFile f(path);
                 if (!f.open(QFile::ReadOnly))
                     continue;
+                sortBatch();
                 while (!f.atEnd()) {
                     QString line = QString::fromUtf8(f.readLine()).trimmed();
                     if (fi.suffix().toLower() == "pls") {
@@ -443,12 +466,16 @@ class Hippo : public Window {
                         continue;
                     if (line.startsWith("http://") || line.startsWith("https://"))
                         items << line;
+                    else if (line.startsWith("file:", Qt::CaseInsensitive))
+                        appendFile(QFileInfo(QUrl(line).toLocalFile()));
                     else
-                        items << fi.dir().absoluteFilePath(line);
+                        appendFile(QFileInfo(fi.dir(), line));
                 }
+                batchStart = items.size();
             } else
-                items << fi.absoluteFilePath();
+                appendFile(fi);
         }
+        sortBatch();
         if (items.isEmpty())
             return;
         if (replace) {
@@ -524,10 +551,22 @@ class Hippo : public Window {
             return;
         }
         source = view;
+        failedTracks.clear();
+        direction = 1;
         startTrack(selected);
     }
     void step(int delta, bool automatic = false, bool random = false) {
         advance = false;
+        const QString error = automatic ? audio.error : QString();
+        // A failed item must not repeat in Song mode, or trap a loop/shuffle
+        // playlist containing nothing playable. Reset after a real track ends.
+        if (error.isEmpty()) {
+            failedTracks.clear();
+            direction = delta;
+        } else {
+            failedTracks.insert(playing);
+            delta = direction;
+        }
         if (random || (!automatic && playing.isEmpty()))
             source = view;
         auto &tracks = items(source);
@@ -537,7 +576,7 @@ class Hippo : public Window {
         }
         int i =
             current >= 0 && tracks.value(current) == playing ? current : tracks.indexOf(playing);
-        if (automatic && mode == 2) {
+        if (automatic && mode == 2 && error.isEmpty()) {
             audio.play(audio.file, audio.song);
             return;
         }
@@ -551,16 +590,19 @@ class Hippo : public Window {
         else
             i = i < 0 ? (source == view ? selected : 0) : i + delta;
         for (int tries = 0; tries < count; ++tries, i += delta) {
-            if (automatic && mode == 0 && i >= count)
+            if (automatic && mode == 0 && (i >= count || i < 0))
                 break;
             i = (i + count) % count;
-            if (!divider(tracks[i]) && !(source == 2 && QFileInfo(tracks[i]).isDir())) {
+            if (!failedTracks.contains(tracks[i]) && !divider(tracks[i]) &&
+                !(source == 2 && QFileInfo(tracks[i]).isDir())) {
                 startTrack(i);
                 return;
             }
         }
-        if (automatic)
+        if (automatic) {
             stop();
+            audio.error = error;
+        }
     }
     void favourite() {
         auto path = list().value(selected);
@@ -756,10 +798,7 @@ class Hippo : public Window {
                 for (int j = 0; j <= entries.size(); ++j) {
                     if (j < entries.size() && !divider(entries[j]))
                         continue;
-                    std::sort(entries.begin() + first, entries.begin() + j,
-                              [](const QString &a, const QString &b) {
-                                  return a.compare(b, Qt::CaseInsensitive) < 0;
-                              });
+                    std::sort(entries.begin() + first, entries.begin() + j, byName);
                     first = j + 1;
                 }
                 moveFrom = -1;

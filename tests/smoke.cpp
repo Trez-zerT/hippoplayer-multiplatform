@@ -4,6 +4,60 @@
 #define QT_WIDGETS_LIB
 #define QT_GUI_LIB
 #include <QtTest/QTest>
+#include <QTemporaryDir>
+
+static bool checkImports(Hippo &hip, const QString &track) {
+    QTemporaryDir temp;
+    QDir folder(temp.path());
+    if (!temp.isValid() || !folder.mkdir("sub"))
+        return false;
+    const auto first = folder.filePath("sub/alpha.MP3");
+    const auto last = folder.filePath("Bravo.mp3");
+    const auto cover = folder.filePath("mod.cover.png");
+    const auto fake = folder.filePath("fake.mp4");
+    const auto broken = folder.filePath("bad.mod");
+    QImage image(32, 32, QImage::Format_RGB32);
+    image.fill(Qt::red);
+    if (!QFile::copy(track, last) || !QFile::copy(track, first) || !image.save(cover) ||
+        !QFile::copy(cover, fake) || !QFile::copy(cover, broken))
+        return false;
+    hip.add({folder.path()}, true);
+    if (hip.queue != QStringList{first, broken, last, fake})
+        return false;
+    QFile playlist(folder.filePath("order.m3u"));
+    if (!playlist.open(QFile::WriteOnly))
+        return false;
+    playlist.write("Bravo.mp3\nmod.cover.png\nsub/alpha.MP3\n");
+    playlist.close();
+    hip.add({playlist.fileName(), cover}, true);
+    if (hip.queue != QStringList{last, first})
+        return false;
+    // A saved queue can contain old image entries. A misleading extension
+    // can also reach the decoder even after filtering at import time.
+    hip.queue = {cover, fake, broken, first};
+    hip.mode = 2;
+    hip.play();
+    if (!QTest::qWaitFor([&]{ return hip.audio.file == first && hip.audio.position > 100; }, 4000))
+        return false;
+    hip.mode = 1;
+    hip.add({fake, broken}, true, true);
+    if (!QTest::qWaitFor([&]{ return hip.playing.isEmpty() && !hip.audio.error.isEmpty(); }, 4000))
+        return false;
+
+    QStringList album;
+    for (int n = 1; n <= 6; ++n) {
+        auto file = folder.filePath(QString("Artist - VOL.1 - 0%1 Track.mp3").arg(n));
+        if (!QFile::copy(track, file))
+            return false;
+        album << file;
+    }
+    hip.add({album[5], album[1], album[0], album[2], album[3], album[4]}, true, true);
+    if (hip.queue != album || hip.playing != album.first())
+        return false;
+    hip.add({last, first, playlist.fileName(), album[5], album[2]});
+    return hip.queue == album + QStringList{first, last, last, first, album[2], album[5]};
+}
+
 int main(int argc,char**argv){
  QApplication app(argc,argv);
  app.setOrganizationName("HippoSmoke");app.setApplicationName("Smoke");
@@ -37,6 +91,11 @@ int main(int argc,char**argv){
  rightClick(27,hip.listY()+1);
  if(hip.view!=1)failures++;
  hip.setView(0);
+ if(!checkImports(hip, QFileInfo(app.arguments().at(1)).dir().filePath("tone.mp3"))) {
+     fprintf(stderr, "Folder ordering or invalid-track handling failed\n");
+     return 1;
+ }
+ hip.stop();hip.queue.clear();hip.mode=0;
  hip.add(app.arguments().mid(1));
  if(hip.queue.size()<2)return 1;
  QTimer::singleShot(0, []{
@@ -76,6 +135,9 @@ int main(int argc,char**argv){
  hip.select(0);QTest::keyClick(&hip,Qt::Key_F,Qt::ControlModifier);
  if(hip.favourites.size()!=1)failures++;
  QTest::mouseClick(&hip,Qt::LeftButton,{},QPoint(100,45)*hip.scale);
+ // Filename sorting puts the longer test.mod before the two-second tones.
+ if(!QTest::qWaitFor([&]{return hip.audio.duration>0;},2000))return 1;
+ hip.audio.seek(hip.audio.duration-500);
  if(!QTest::qWaitFor([&]{return hip.audio.file==hip.queue[1];},4500))failures++;
  hip.stop();
  bool done=false;
