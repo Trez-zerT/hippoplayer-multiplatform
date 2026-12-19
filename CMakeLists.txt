@@ -18,7 +18,7 @@
 # Portions adapted from HippoPlayer by Kari-Pekka Koljonen remain under
 # the MIT notice in assets/LICENSE.md.
 cmake_minimum_required(VERSION 3.21)
-project(HippoPlayer VERSION 0.1.0 LANGUAGES C CXX)
+project(HippoPlayer VERSION 1.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -29,8 +29,8 @@ set(HIPPO_VERSION_MINOR ${PROJECT_VERSION_MINOR})
 set(HIPPO_VERSION_PATCH ${PROJECT_VERSION_PATCH})
 
 if(APPLE)
-    # Homebrew's current Qt and support libraries target macOS 14+. Building
-    # for an older deployment target does not make the bundled bottles load.
+    # The release DMGs are built with a macOS 14.0 deployment target (both
+    # packaging/macos/build-deps.sh and the Info.plist use 14.0).
     if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
         set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "Minimum macOS version" FORCE)
     endif()

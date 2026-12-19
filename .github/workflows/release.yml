@@ -76,19 +76,22 @@ jobs:
         run: |
           git submodule update --init --depth 1 third_party/furnace
           git -C third_party/furnace submodule update --init --depth 1 extern/fmt extern/adpcm
-      - name: Install dependencies
-        run: |
-          brew install ninja qt libarchive libopenmpt game-music-emu libsidplayfp
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          modules: "qtmultimedia"
+          cache: true
+          cache-key-prefix: qt-6.8.3-macos-${{ matrix.label }}
+      - name: Build static dependencies
+        run: bash packaging/macos/build-deps.sh
       - name: Configure and build
         run: |
-          DEPS_PREFIX="$(brew --prefix qt);$(brew --prefix libarchive);$(brew --prefix libopenmpt);$(brew --prefix game-music-emu);$(brew --prefix libsidplayfp);$(brew --prefix)"
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="$DEPS_PREFIX"
+            -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR;$PWD/build/macos-deps"
           cmake --build build --parallel
       - name: Package DMG
-        run: |
-          export QT_PREFIX="$(brew --prefix qt)"
-          bash packaging/macos/package.sh build
+        run: bash packaging/macos/package.sh build
       - name: Upload macOS disk image
         uses: actions/upload-artifact@v4
         with:

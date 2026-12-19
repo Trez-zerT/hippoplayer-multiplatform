@@ -48,7 +48,7 @@
 #include <cstring>
 
 #ifndef HIPPO_VERSION
-#define HIPPO_VERSION "0.1.0"
+#define HIPPO_VERSION "1.0"
 #endif
 
 const QColor grey("#aaaaaa"), blue("#6688bb"), black("#000000"), white("#ffffff");

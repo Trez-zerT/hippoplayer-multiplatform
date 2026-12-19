@@ -5,6 +5,11 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BUILD_DIR="${1:-$ROOT/build}"
+if [ ! -d "$BUILD_DIR" ]; then
+    echo "Build directory not found: $BUILD_DIR" >&2
+    exit 1
+fi
+BUILD_DIR="$(cd "$BUILD_DIR" && pwd)"
 CMAKE="${CMAKE:-cmake}"
 VERSION="${HIPPO_VERSION:-$(sed -nE 's/^project\(HippoPlayer VERSION ([0-9.]+).*/\1/p' "$ROOT/CMakeLists.txt")}"
 DIST_ROOT="$BUILD_DIR/dist"
