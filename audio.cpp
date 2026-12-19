@@ -35,9 +35,21 @@
 #include <memory>
 #include <zlib.h>
 #ifdef WITH_SID
+#include <sidplayfp/sidplayfp.h>
+#include <sidplayfp/SidTune.h>
 #include <sidplayfp/SidInfo.h>
 #include <sidplayfp/SidTuneInfo.h>
 #include <sidplayfp/SidConfig.h>
+#include <sidplayfp/builders/residfp.h>
+struct Sid {
+    ReSIDfpBuilder builder{"reSIDfp"};
+    SidTune tune;
+    sidplayfp engine;
+    std::vector<short> samples;
+    size_t sampleOffset = 0;
+    explicit Sid(const QByteArray &bytes)
+        : tune(reinterpret_cast<const uint8_t *>(bytes.constData()), bytes.size()) {}
+};
 #endif
 bool isModule(const QFileInfo &file) {
     static const auto extensions = openmpt::get_supported_extensions();
@@ -316,27 +328,281 @@ bool isFamiTrackerFile(const QString &path) {
            matches(QByteArray(reinterpret_cast<char *>(output), count));
 }
 
+// The engine runs on its own high-priority thread. QAudioSink and all
+// tracker/chiptune engines live here; the GUI thread only sends commands and
+// reads thread-safe snapshots for the timer and visualisers.
+class PlaybackWorker : public QObject {
+    Audio *owner;
+    QAudioFormat format;
+    QAudioSink *sink = nullptr;
+    QIODevice *device = nullptr;
+    QTimer *pump = nullptr;
+    std::unique_ptr<FurnaceBackend> furnace;
+#ifdef WITH_SID
+    std::unique_ptr<Sid> sid;
+#endif
+    std::unique_ptr<Music_Emu, decltype(&gme_delete)> game{nullptr, gme_delete};
+    openmpt::module *mod = nullptr;
+    bool paused = false;
+    bool draining = false;
+    bool finishedReported = false;
+    bool errorReported = false;
+    quint64 serial = 0;
+    QString startError;
+
+    void clearEngines() {
+        furnace.reset();
+#ifdef WITH_SID
+        sid.reset();
+#endif
+        game.reset();
+        mod = nullptr;
+    }
+
+    void publishPcm(const short *pcm, int count) {
+        std::lock_guard<std::mutex> lock(owner->pcmMutex);
+        auto &dst = owner->workerPcm;
+        const int len = std::min(count, int(dst.size()));
+        std::move(dst.begin() + len, dst.end(), dst.begin());
+        std::copy_n(pcm + count - len, len, dst.end() - len);
+    }
+
+    void reportError(const QString &why) {
+        if (errorReported)
+            return;
+        errorReported = true;
+        if (pump)
+            pump->stop();
+        const quint64 s = serial;
+        if (s)
+            QMetaObject::invokeMethod(owner, [o = owner, s, why] { o->workerError(s, why); },
+                                      Qt::QueuedConnection);
+    }
+
+    void reportFinished() {
+        if (finishedReported)
+            return;
+        finishedReported = true;
+        if (pump)
+            pump->stop();
+        const quint64 s = serial;
+        if (s)
+            QMetaObject::invokeMethod(owner, [o = owner, s] { o->workerFinished(s); },
+                                      Qt::QueuedConnection);
+    }
+
+    void feed() {
+        if (!sink || !pump || paused || serial == 0)
+            return;
+        if (draining) {
+            if (sink->state() == QAudio::IdleState)
+                reportFinished();
+            return;
+        }
+        short block[4096];
+        int frames = int(std::min<qint64>(sink->bytesFree() / 4, 2048));
+        if (frames <= 0)
+            return;
+        if (furnace) {
+            frames = furnace->process(block, frames);
+            owner->sharedPosition.store(qRound64(furnace->position() * 1000));
+            draining = !frames || !furnace->playing();
+        }
+#ifdef WITH_SID
+        else if (sid) {
+            // libsidplayfp 2.15+ and 3.x share play(cycles)/mix(), unlike the
+            // deprecated play(buffer, samples) call removed in 3.0. Each call
+            // produces an arbitrary number of samples, so retain leftovers
+            // rather than discarding part of every batch between callbacks.
+            int have = 0;
+            while (have < frames) {
+                const size_t available = (sid->samples.size() - sid->sampleOffset) / 2;
+                if (available > 0) {
+                    const int take = std::min<int>(available, frames - have);
+                    std::copy_n(sid->samples.data() + sid->sampleOffset, take * 2, block + have * 2);
+                    sid->sampleOffset += size_t(take) * 2;
+                    have += take;
+                    if (sid->sampleOffset == sid->samples.size()) {
+                        sid->samples.clear();
+                        sid->sampleOffset = 0;
+                    }
+                    continue;
+                }
+                const int produced = sid->engine.play(5000);
+                if (produced < 0)
+                    return reportError(sid->engine.error());
+                if (produced == 0)
+                    break;
+                sid->samples.resize(size_t(produced) * 2);
+                const int count = int(sid->engine.mix(sid->samples.data(), produced)) / 2;
+                sid->samples.resize(size_t(count) * 2);
+                sid->sampleOffset = 0;
+                if (count == 0)
+                    break;
+            }
+            frames = have;
+            owner->sharedPosition.store(sid->engine.timeMs());
+            draining = !frames;
+        }
+#endif
+        else if (mod) {
+            qint64 ms = 0;
+            {
+                std::lock_guard<std::recursive_mutex> lock(owner->modMutex);
+                frames = mod->read_interleaved_stereo(48000, frames, block);
+                ms = qRound64(mod->get_position_seconds() * 1000);
+            }
+            owner->sharedPosition.store(ms);
+            draining = !frames;
+        } else if (game) {
+            if (auto e = gme_play(game.get(), frames * 2, block))
+                return reportError(e);
+            owner->sharedPosition.store(gme_tell(game.get()));
+            draining = gme_track_ended(game.get());
+        } else {
+            draining = true;
+            return;
+        }
+        if (frames > 0) {
+            publishPcm(block, frames * 2);
+            if (!device || device->write(reinterpret_cast<char *>(block), frames * 4) < 0)
+                reportError("Audio output failed");
+        }
+    }
+
+  public:
+    explicit PlaybackWorker(Audio *o) : owner(o) {}
+    ~PlaybackWorker() override { stop(); }
+    void initialize() {
+        pump = new QTimer(this);
+        pump->setTimerType(Qt::PreciseTimer);
+        connect(pump, &QTimer::timeout, this, [this] { feed(); });
+    }
+    QString lastError() const {
+        return startError.isEmpty() ? QString("Audio output unavailable") : startError;
+    }
+    void stop() {
+        if (pump)
+            pump->stop();
+        if (sink) {
+            sink->stop();
+            sink->reset();
+            delete sink;
+            sink = nullptr;
+        }
+        device = nullptr;
+        clearEngines();
+        paused = draining = finishedReported = errorReported = false;
+        serial = 0;
+    }
+    bool start(const QAudioFormat &fmt, quint64 s, FurnaceBackend *f, void *sidPtr,
+               Music_Emu *g, openmpt::module *m, int initialVolume) {
+        stop();
+        format = fmt;
+        serial = s;
+        furnace.reset(f);
+#ifdef WITH_SID
+        sid.reset(static_cast<Sid *>(sidPtr));
+#else
+        Q_UNUSED(sidPtr);
+#endif
+        game.reset(g);
+        mod = m;
+        startError.clear();
+        owner->sharedPosition.store(0);
+        {
+            std::lock_guard<std::mutex> lock(owner->pcmMutex);
+            owner->workerPcm.fill(0);
+        }
+        sink = new QAudioSink(format, this);
+        sink->setBufferSize(16384);
+        sink->setVolume(qBound(0, initialVolume, 100) / 100.f);
+        device = sink->start();
+        if (!device) {
+            startError = "Audio output unavailable";
+            stop();
+            return false;
+        }
+        pump->start(5);
+        feed();
+        return true;
+    }
+    void setPaused(bool p) {
+        if (!sink)
+            return;
+        paused = p;
+        if (paused)
+            sink->suspend();
+        else {
+            sink->resume();
+            feed();
+        }
+    }
+    void setVolume(int v) {
+        if (sink)
+            sink->setVolume(qBound(0, v, 100) / 100.f);
+    }
+    qint64 seek(qint64 ms) {
+        if (!pump)
+            return -1;
+        qint64 result = -1;
+        if (furnace) {
+            const double actual = furnace->seek(ms / 1000.);
+            if (actual < 0)
+                return -1;
+            result = qRound64(actual * 1000);
+        } else if (mod) {
+            std::lock_guard<std::recursive_mutex> lock(owner->modMutex);
+            mod->set_position_seconds(ms / 1000.);
+            result = ms;
+        } else if (game) {
+            if (gme_seek(game.get(), int(ms)) != 0)
+                return -1;
+            result = ms;
+        } else {
+            return -1;
+        }
+        owner->sharedPosition.store(result);
+        draining = false;
+        finishedReported = false;
+        errorReported = false;
+        if (!pump->isActive())
+            pump->start(5);
+        if (!paused)
+            feed();
+        return result;
+    }
+};
+
 Audio::Audio() {
     format.setSampleRate(48000);
     format.setChannelCount(2);
     format.setSampleFormat(QAudioFormat::Int16);
+
+    audioThread.setObjectName("HippoPlayerAudio");
+    worker = new PlaybackWorker(this);
+    worker->moveToThread(&audioThread);
+    connect(&audioThread, &QThread::finished, worker, &QObject::deleteLater);
+    audioThread.start(QThread::HighPriority);
+    QMetaObject::invokeMethod(worker, [this] { worker->initialize(); }, Qt::BlockingQueuedConnection);
+
     auto tap = new QAudioBufferOutput(format, this);
     player.setAudioOutput(&output);
     player.setAudioBufferOutput(tap);
     connect(tap, &QAudioBufferOutput::audioBufferReceived, this, [this](const QAudioBuffer &buf) {
-        if (!sink && buf.isValid())
+        if (!custom && buf.isValid())
             samples(buf.constData<short>(), buf.sampleCount());
     });
     connect(&player, &QMediaPlayer::positionChanged, this, [this](qint64 p) {
-        if (!sink)
+        if (!custom)
             position = p;
     });
     connect(&player, &QMediaPlayer::durationChanged, this, [this](qint64 d) {
-        if (!sink)
+        if (!custom)
             duration = d;
     });
     connect(&player, &QMediaPlayer::metaDataChanged, this, [this] {
-        if (sink || file.isEmpty() || streaming)
+        if (custom || file.isEmpty() || streaming)
             return;
         auto md = player.metaData();
         QStringList lines;
@@ -349,11 +615,11 @@ Audio::Audio() {
         title = md.stringValue(QMediaMetaData::Title);
     });
     connect(&player, &QMediaPlayer::errorOccurred, this, [this](auto, QString message) {
-        if (!file.isEmpty() && !sink)
+        if (!file.isEmpty() && !custom)
             fail(message);
     });
     connect(&player, &QMediaPlayer::mediaStatusChanged, this, [this](auto s) {
-        if (file.isEmpty() || sink)
+        if (file.isEmpty() || custom)
             return;
         if (s == QMediaPlayer::InvalidMedia)
             return fail(player.errorString());
@@ -362,8 +628,21 @@ Audio::Audio() {
         if (s == QMediaPlayer::EndOfMedia && finished)
             finished();
     });
-    pump.setTimerType(Qt::PreciseTimer);
-    connect(&pump, &QTimer::timeout, this, &Audio::feed);
+
+    // Poll the audio thread's latest PCM snapshot on the GUI thread. If a
+    // resize or paint blocks the GUI, only the visualisers pause updating;
+    // the playback thread keeps feeding QAudioSink and advancing playback.
+    visualRefresh.setTimerType(Qt::PreciseTimer);
+    connect(&visualRefresh, &QTimer::timeout, this, [this] {
+        if (!custom)
+            return;
+        if (!paused)
+            position = sharedPosition.load();
+        std::lock_guard<std::mutex> lock(pcmMutex);
+        pcm = workerPcm;
+    });
+    visualRefresh.start(16);
+
     streamInfo.updated = [this](const StreamMetadata &m) {
         if (!streaming)
             return;
@@ -408,6 +687,77 @@ Audio::Audio() {
     setVolume(volume);
 }
 
+Audio::~Audio() {
+    ++playbackSerial;
+    visualRefresh.stop();
+    stopWorker();
+    if (audioThread.isRunning()) {
+        audioThread.quit();
+        audioThread.wait();
+    }
+    worker = nullptr;
+}
+
+void Audio::stopWorker() {
+    if (!worker || !audioThread.isRunning())
+        return;
+    QMetaObject::invokeMethod(worker, [w = worker] { w->stop(); }, Qt::BlockingQueuedConnection);
+}
+
+bool Audio::startTracker(const QAudioFormat &fmt, FurnaceBackend *furnace, void *sid,
+                         Music_Emu *game, openmpt::module *module) {
+    custom = true;
+    paused = false;
+    pcm.fill(0);
+    {
+        std::lock_guard<std::mutex> lock(pcmMutex);
+        workerPcm.fill(0);
+    }
+    sharedPosition.store(0);
+    bool started = false;
+    QString why;
+    const quint64 serial = playbackSerial;
+    const int initialVolume = volume;
+    const bool invoked =
+        worker && QMetaObject::invokeMethod(
+                      worker,
+                      [this, serial, fmt, furnace, sid, game, module, initialVolume, &started, &why] {
+                          started = worker->start(fmt, serial, furnace, sid, game, module, initialVolume);
+                          if (!started)
+                              why = worker->lastError();
+                      },
+                      Qt::BlockingQueuedConnection);
+    if (!invoked) {
+        why = "Playback thread unavailable";
+        delete furnace;
+#ifdef WITH_SID
+        delete static_cast<Sid *>(sid);
+#else
+        Q_UNUSED(sid);
+#endif
+        if (game)
+            gme_delete(game);
+    }
+    if (!started) {
+        fail(why);
+        return false;
+    }
+    return true;
+}
+
+void Audio::workerFinished(quint64 s) {
+    if (s != playbackSerial || !custom)
+        return;
+    if (finished)
+        finished();
+}
+
+void Audio::workerError(quint64 s, const QString &why) {
+    if (s != playbackSerial || !custom)
+        return;
+    fail(why);
+}
+
 void Audio::samples(const short *p, int n) {
     if (n <= 0)
         return;
@@ -415,42 +765,55 @@ void Audio::samples(const short *p, int n) {
     std::move(pcm.begin() + len, pcm.end(), pcm.begin());
     std::copy_n(p + n - len, len, pcm.end() - len);
 }
+
 void Audio::stop() {
+    ++playbackSerial;
+    stopWorker();
+    custom = false;
     streamInfo.stop();
     streaming = false;
     streamSubtitle.clear();
-    pump.stop();
     file.clear();
     player.stop();
     player.setSource({});
-    if (sink)
-        sink->reset();
-    sink.reset();
-    furnace.reset();
+    {
+        std::lock_guard<std::recursive_mutex> lock(modMutex);
+        mod.reset();
+    }
+    {
+        std::lock_guard<std::mutex> lock(pcmMutex);
+        workerPcm.fill(0);
+    }
     format.setSampleRate(48000);
-    mod.reset();
-    game.reset();
     pcm.fill(0);
-#ifdef WITH_SID
-    sid.reset();
-#endif
+    sharedPosition.store(0);
     position = duration = song = 0;
     songs = 1;
-    paused = draining = false;
+    paused = false;
     description.clear();
     title.clear();
     error.clear();
 }
+
 void Audio::fail(QString why) {
     error = why.isEmpty() ? "Cannot play this file" : why;
+    ++playbackSerial;
+    stopWorker();
+    custom = false;
+    paused = false;
     streamInfo.stop();
     streaming = false;
     streamSubtitle.clear();
-    pump.stop();
+    format.setSampleRate(48000);
+    {
+        std::lock_guard<std::recursive_mutex> lock(modMutex);
+        mod.reset();
+    }
     file.clear();
     if (finished)
         finished();
 }
+
 void Audio::playMediaFile(const QString &path) {
     file = path;
     const bool remote = path.startsWith("http://") || path.startsWith("https://");
@@ -458,11 +821,14 @@ void Audio::playMediaFile(const QString &path) {
     if (!file.isEmpty())
         player.play();
 }
+
 void Audio::filter(bool on) {
     amiga = on;
+    std::lock_guard<std::recursive_mutex> lock(modMutex);
     if (mod)
         mod->ctl_set_boolean("render.resampler.emulate_amiga", on);
 }
+
 void Audio::play(QString path, int sub) {
     stop();
     file = path;
@@ -488,7 +854,6 @@ void Audio::play(QString path, int sub) {
         auto engine = std::make_unique<FurnaceBackend>();
         if (!engine->open(data, fi.fileName(), 48000)) {
             const auto why = engine->error;
-            furnace.reset();
             format.setSampleRate(48000);
             return fail(why.isEmpty() ? "Furnace could not load this module" : why);
         }
@@ -503,18 +868,7 @@ void Audio::play(QString path, int sub) {
         duration = qRound64(engine->duration() * 1000);
         songs = 1;
         song = 0;
-        furnace = std::move(engine);
-        sink = std::make_unique<QAudioSink>(format);
-        sink->setBufferSize(16384);
-        setVolume(volume);
-        device = sink->start();
-        if (!device) {
-            furnace.reset();
-            format.setSampleRate(48000);
-            return fail("Audio output unavailable");
-        }
-        pump.start(10);
-        feed();
+        startTracker(format, engine.release(), nullptr, nullptr, nullptr);
         return;
     }
     if (ext == "ftm" && !remote)
@@ -549,35 +903,37 @@ void Audio::play(QString path, int sub) {
     try {
 #ifdef WITH_SID
         if (ext == "sid") {
-            sid = std::make_unique<Sid>(data);
-            if (!sid->tune.getStatus())
-                return fail(sid->tune.statusString());
-            auto &engine = sid->engine;
+            auto sidEngine = std::make_unique<Sid>(data);
+            if (!sidEngine->tune.getStatus())
+                return fail(sidEngine->tune.statusString());
+            auto &engine = sidEngine->engine;
 #if LIBSIDPLAYFP_VERSION_MAJ < 3
             // libsidplayfp 2.x needs the emulation pool pre-created. Version 3
             // creates SID instances lazily when the engine is configured.
-            sid->builder.create(engine.info().maxsids());
+            sidEngine->builder.create(engine.info().maxsids());
 #endif
             auto config = engine.config();
             config.frequency = 48000;
 #if LIBSIDPLAYFP_VERSION_MAJ < 3
             config.playback = SidConfig::STEREO;
 #endif
-            config.sidEmulation = &sid->builder;
+            config.sidEmulation = &sidEngine->builder;
             if (!engine.config(config))
                 return fail(engine.error());
-            songs = sid->tune.getInfo()->songs();
-            song = sid->tune.selectSong(sub + 1) - 1;
-            if (!engine.load(&sid->tune))
+            songs = sidEngine->tune.getInfo()->songs();
+            song = sidEngine->tune.selectSong(sub + 1) - 1;
+            if (!engine.load(&sidEngine->tune))
                 return fail(engine.error());
             engine.initMixer(true);
-            auto info = sid->tune.getInfo();
+            auto info = sidEngine->tune.getInfo();
             title = QString::fromLatin1(info->infoString(0));
             description = "Commodore 64 / reSIDfp\n" + QString::fromLatin1(info->infoString(1)) +
                           "\n" + QString::fromLatin1(info->infoString(2));
-        } else
+            startTracker(format, nullptr, sidEngine.release(), nullptr, nullptr);
+            return;
+        }
 #endif
-            if (tracker && !chip) {
+        if (tracker && !chip) {
             mod = std::make_unique<openmpt::module>(data.constData(), size_t(data.size()));
             filter(amiga);
             songs = std::max(1, mod->get_num_subsongs());
@@ -595,148 +951,107 @@ void Audio::play(QString path, int sub) {
             for (auto &s : mod->get_instrument_names())
                 if (!s.empty())
                     description += QString::fromStdString(s) + "\n";
-        } else {
-            Music_Emu *raw = nullptr;
-            if (auto e = gme_open_data(data.data(), data.size(), &raw, 48000))
-                return fail(e);
-            game.reset(raw);
-            songs = gme_track_count(raw);
-            song = qBound(0, sub, songs - 1);
-            if (auto e = gme_start_track(raw, song))
-                return fail(e);
-            gme_info_t *info = nullptr;
-            duration = 150000;
-            if (!gme_track_info(raw, &info, song)) {
-                title = QString::fromUtf8(info->song);
-                description = QString("%1\n%2\n%3").arg(info->system, info->game, info->author);
-                if (info->play_length > 0)
-                    duration = info->play_length;
-                gme_free_info(info);
-            }
-            gme_set_fade(raw, std::max(0, int(duration) - 8000));
+            startTracker(format, nullptr, nullptr, nullptr, mod.get());
+            return;
         }
-        sink = std::make_unique<QAudioSink>(format);
-        sink->setBufferSize(16384);
-        setVolume(volume);
-        device = sink->start();
-        if (!device)
-            return fail("Audio output unavailable");
-        pump.start(10);
-        feed();
+        Music_Emu *raw = nullptr;
+        if (auto e = gme_open_data(data.data(), data.size(), &raw, 48000))
+            return fail(e);
+        std::unique_ptr<Music_Emu, decltype(&gme_delete)> game{raw, gme_delete};
+        songs = gme_track_count(raw);
+        song = qBound(0, sub, songs - 1);
+        if (auto e = gme_start_track(raw, song))
+            return fail(e);
+        gme_info_t *info = nullptr;
+        duration = 150000;
+        if (!gme_track_info(raw, &info, song)) {
+            title = QString::fromUtf8(info->song);
+            description = QString("%1\n%2\n%3").arg(info->system, info->game, info->author);
+            if (info->play_length > 0)
+                duration = info->play_length;
+            gme_free_info(info);
+        }
+        gme_set_fade(raw, std::max(0, int(duration) - 8000));
+        startTracker(format, nullptr, nullptr, game.release(), nullptr);
+        return;
     } catch (const std::exception &e) {
         fail(e.what());
     }
 }
 
-void Audio::feed() {
-    if (paused || !sink)
-        return;
-    if (draining) {
-        if (sink->state() == QAudio::IdleState) {
-            pump.stop();
-            if (finished)
-                finished();
-        }
-        return;
-    }
-    short block[2048];
-    int frames = std::min<qint64>(sink->bytesFree() / 4, 1024);
-    if (frames <= 0)
-        return;
-    if (furnace) {
-        frames = furnace->process(block, frames);
-        position = qRound64(furnace->position() * 1000);
-        draining = !frames || !furnace->playing();
-    }
-#ifdef WITH_SID
-    else if (sid) {
-        // libsidplayfp 2.15+ and 3.x share play(cycles)/mix(), unlike the
-        // deprecated play(buffer, samples) call removed in 3.0. Each call
-        // produces an arbitrary number of samples, so retain leftovers rather
-        // than discarding part of every batch between audio callbacks.
-        int have = 0;
-        while (have < frames) {
-            const size_t available = (sid->samples.size() - sid->sampleOffset) / 2;
-            if (available > 0) {
-                const int take = std::min<int>(available, frames - have);
-                std::copy_n(sid->samples.data() + sid->sampleOffset, take * 2, block + have * 2);
-                sid->sampleOffset += size_t(take) * 2;
-                have += take;
-                if (sid->sampleOffset == sid->samples.size()) {
-                    sid->samples.clear();
-                    sid->sampleOffset = 0;
-                }
-                continue;
-            }
-            const int produced = sid->engine.play(5000);
-            if (produced < 0)
-                return fail(sid->engine.error());
-            if (produced == 0)
-                break;
-            sid->samples.resize(size_t(produced) * 2);
-            const int count = int(sid->engine.mix(sid->samples.data(), produced)) / 2;
-            sid->samples.resize(size_t(count) * 2);
-            sid->sampleOffset = 0;
-            if (count == 0)
-                break;
-        }
-        frames = have;
-        position = sid->engine.timeMs();
-        draining = !frames;
-    }
-#endif
-    else if (mod) {
-        frames = mod->read_interleaved_stereo(48000, frames, block);
-        position = qRound64(mod->get_position_seconds() * 1000);
-        draining = !frames;
-    } else {
-        if (auto e = gme_play(game.get(), frames * 2, block))
-            return fail(e);
-        position = gme_tell(game.get());
-        draining = gme_track_ended(game.get());
-    }
-    if (frames) {
-        samples(block, frames * 2);
-        if (device->write(reinterpret_cast<char *>(block), frames * 4) < 0)
-            fail("Audio output failed");
-    }
+ModuleStatus Audio::moduleStatus() const {
+    std::lock_guard<std::recursive_mutex> lock(modMutex);
+    ModuleStatus s;
+    if (!mod)
+        return s;
+    s.available = true;
+    s.order = mod->get_current_order();
+    s.orders = mod->get_num_orders();
+    s.pattern = mod->get_current_pattern();
+    s.row = mod->get_current_row();
+    s.speed = mod->get_current_speed();
+    s.tempo = mod->get_current_tempo();
+    s.rows = mod->get_pattern_num_rows(s.pattern);
+    s.channels = mod->get_num_channels();
+    return s;
 }
+
+QString Audio::patternLine(int pattern, int row, int channels, int length) const {
+    std::lock_guard<std::recursive_mutex> lock(modMutex);
+    if (!mod)
+        return {};
+    QString line = QString("%1 ").arg(row, 2, 16, QChar('0'));
+    for (int ch = 0; ch < channels; ++ch)
+        line += QString::fromStdString(
+                    mod->format_pattern_row_channel(pattern, row, ch, length - 1, true)) +
+                " ";
+    return line;
+}
+
+float Audio::channelPeak(int channel) const {
+    std::lock_guard<std::recursive_mutex> lock(modMutex);
+    return mod ? mod->get_current_channel_vu_mono(channel) : 0.f;
+}
+
 void Audio::seek(qint64 ms) {
     if (file.isEmpty() || duration <= 0)
         return;
     ms = qBound<qint64>(0, ms, duration);
-    if (furnace) {
-        const double actual = furnace->seek(ms / 1000.);
-        if (actual < 0)
-            return;
-        position = qRound64(actual * 1000);
-    } else if (mod)
-        mod->set_position_seconds(ms / 1000.);
-    else if (game)
-        gme_seek(game.get(), ms);
-    else
-        player.setPosition(ms);
-    draining = false;
-    if (!furnace)
-        position = ms;
+    if (custom) {
+        qint64 actual = -1;
+        if (worker && audioThread.isRunning())
+            QMetaObject::invokeMethod(worker, [this, ms, &actual] { actual = worker->seek(ms); },
+                                      Qt::BlockingQueuedConnection);
+        if (actual >= 0)
+            position = actual;
+        return;
+    }
+    player.setPosition(ms);
+    position = ms;
 }
+
 void Audio::pause() {
     if (file.isEmpty())
         return;
     paused = !paused;
-    if (sink) {
-        if (paused)
-            sink->suspend();
-        else
-            sink->resume();
-    } else if (paused)
+    if (custom) {
+        if (worker && audioThread.isRunning()) {
+            const bool p = paused;
+            QMetaObject::invokeMethod(worker, [this, p] { worker->setPaused(p); },
+                                      Qt::BlockingQueuedConnection);
+        }
+    } else if (paused) {
         player.pause();
-    else
+    } else {
         player.play();
+    }
 }
+
 void Audio::setVolume(int n) {
     volume = qBound(0, n, 100);
     output.setVolume(volume / 100.f);
-    if (sink)
-        sink->setVolume(volume / 100.f);
+    if (custom && worker && audioThread.isRunning()) {
+        const int v = volume;
+        QMetaObject::invokeMethod(worker, [this, v] { worker->setVolume(v); }, Qt::QueuedConnection);
+    }
 }

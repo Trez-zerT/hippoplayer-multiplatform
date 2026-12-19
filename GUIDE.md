@@ -51,6 +51,8 @@ Download `HippoPlayer-<version>-windows-x64.zip`, extract the whole archive to a
 
 Drop music onto the player. Double-click a row or press Enter to play it. A single click selects. Drag the title bar to move a window and the lower right corner to resize it. Hover over a control for help. The left slider adjusts volume. The seek slider and play-mode button appear when a track is loaded. The compact window defaults to 1× (264 × 143 logical pixels); use **Pr → Scale** for 1×, 1.5×, 2×, 3× or 4×. At 1.5× the player is 396 × 215 logical pixels before desktop scaling.
 
+The overlapping-window gadget on the main title bar zooms the window to the available desktop area and back; double-clicking an empty part of the title bar does the same. The rear-window gadget at the far right sends that window behind other windows (on macOS it also deactivates HippoPlayer; clicking the window or its Dock icon brings it forward again).
+
 | Control | Action |
 |---|---|
 | Space / eject | Pause or resume / stop and unload |
@@ -101,7 +103,7 @@ The Furnace engine is a large part of the build; compiling it takes a few minute
 - **macOS DMG:** install Qt 6.8.3 with the Qt Online Installer (the macOS package is universal) and make its Qt root available as `QT_ROOT_DIR` (for example `<Qt install>/6.8.3/macos`). CMake and Ninja are included with the Xcode command-line tools or can be installed separately. Run `bash packaging/macos/build-deps.sh` to download and build static libarchive, libopenmpt and Game Music Emu plus a local shared libsidplayfp 2.16.1 for the current architecture with a macOS 14.0 deployment target. Then configure with `-G Ninja -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR;$PWD/build/macos-deps"`, build, and run `bash packaging/macos/package.sh`. The script runs `macdeployqt`, copies Qt, its plugins and FFmpeg into `HippoPlayer.app`, checks that no dylib points outside the bundle, ad-hoc signs it and builds the DMG. Building the support libraries from source avoids Homebrew, whose current Intel formula updates no longer ship macOS bottles. The resulting DMG targets macOS 14 or newer.
 - **Windows portable ZIP:** build in an MSYS2 UCRT64 shell with `git zip mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,qt6-base,qt6-multimedia,qt6-multimedia-ffmpeg,libarchive,libopenmpt,libgme,libsidplayfp,zlib}`. Run `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$MINGW_PREFIX"`, `cmake --build build --parallel`, then `bash packaging/windows/package.sh`. The script runs `windeployqt`, copies the remaining UCRT64 DLLs and adds `qt.conf` so the folder runs without MSYS2 installed.
 
-Linux also gets a `.desktop` launcher, icon and MPRIS media controls. macOS and Windows have their own window management; MPRIS is Linux-only, and system media-control integration is not yet available there. The GitHub release workflow runs on Ubuntu 22.04, macOS 15 (arm64 and Intel) and Windows Server 2022 (MSYS2 UCRT64). Pushing a tag such as `v1.0` publishes the AppImage, both DMGs and the ZIP in a GitHub Release.
+Linux also gets a `.desktop` launcher, icon and MPRIS media controls. macOS and Windows have their own window management; MPRIS is Linux-only, and system media-control integration is not yet available there. The GitHub release workflow runs on Ubuntu 22.04, macOS 15 (arm64 and Intel) and Windows Server 2022 (MSYS2 UCRT64). Pushing a tag such as `v1.0.1` publishes the AppImage, both DMGs and the ZIP in a GitHub Release.
 
 ## Compatibility
 

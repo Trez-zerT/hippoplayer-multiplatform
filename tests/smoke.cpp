@@ -27,6 +27,7 @@
 #include <QtTest/QTest>
 #include <QTemporaryDir>
 #include <QElapsedTimer>
+#include <QThread>
 
 static bool checkImports(Hippo &hip, const QString &track) {
     QTemporaryDir temp;
@@ -204,6 +205,27 @@ int main(int argc,char**argv){
   bool played=QTest::qWaitFor([&]{return hip.audio.position>150&&std::any_of(hip.audio.pcm.begin(),hip.audio.pcm.end(),[](auto s){return s!=0;});},10000);
   fprintf(stderr,"FamiTracker FTM: played=%d error=%s position=%lld duration=%lld\n",played,qPrintable(hip.audio.error),hip.audio.position,hip.audio.duration);
   if(!played||hip.audio.duration<500||hip.audio.file!=ftm)failures++;
+  hip.stop();
+ }
+ // The audio thread must keep rendering while the GUI thread is blocked,
+ // as happens during a window resize or a heavy repaint.
+ {
+  hip.stop();hip.queue.clear();
+  const auto module=QFileInfo(app.arguments().at(1)).dir().filePath("test.mod");
+  hip.add({module},true,true);
+  if(!QTest::qWaitFor([&]{return hip.audio.position>100;},2500)){
+   fprintf(stderr,"audio thread test did not start\n");failures++;
+  }else{
+   const qint64 before=hip.audio.renderedPosition();
+   QThread::msleep(350);
+   const qint64 after=hip.audio.renderedPosition();
+   if(after-before<200){
+    fprintf(stderr,"audio thread stalled while GUI was blocked: before=%lld after=%lld\n",
+            before,after);failures++;
+   }
+   QTest::qWait(80);
+   if(hip.audio.position<200){fprintf(stderr,"audio snapshot did not refresh: %lld\n",hip.audio.position);failures++;}
+  }
   hip.stop();
  }
  fprintf(stderr,"Failures: %d\n",failures);

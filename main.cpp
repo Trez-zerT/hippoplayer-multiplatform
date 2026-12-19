@@ -21,6 +21,9 @@
  */
 #include "audio.h"
 #include "modland.h"
+#ifdef Q_OS_MACOS
+#include "macos_window.h"
+#endif
 #ifdef WITH_MPRIS
 #include "media.h"
 #endif
@@ -48,7 +51,7 @@
 #include <cstring>
 
 #ifndef HIPPO_VERSION
-#define HIPPO_VERSION "1.0"
+#define HIPPO_VERSION "1.0.1"
 #endif
 
 const QColor grey("#aaaaaa"), blue("#6688bb"), black("#000000"), white("#ffffff");
@@ -192,7 +195,13 @@ class Window : public QWidget {
         QWidget::showEvent(e);
         // Re-apply after the window is mapped so X11 window managers use the
         // restored position rather than their default placement policy.
-        QTimer::singleShot(0, this, [this] { restoreWindowState(); });
+        QTimer::singleShot(0, this, [this] {
+            restoreWindowState();
+#ifdef Q_OS_MACOS
+            MacWindow::prepare(this);
+            MacWindow::restoreLevel(this);
+#endif
+        });
     }
     void hideEvent(QHideEvent *e) override {
         saveWindowState();
@@ -202,10 +211,30 @@ class Window : public QWidget {
         saveWindowState();
         QWidget::closeEvent(e);
     }
+    bool event(QEvent *e) override {
+        const bool handled = QWidget::event(e);
+#ifdef Q_OS_MACOS
+        if ((e->type() == QEvent::WindowActivate || e->type() == QEvent::ActivationChange) &&
+            isActiveWindow())
+            MacWindow::restoreLevel(this);
+#endif
+        return handled;
+    }
     void sendToBack() {
+#ifdef Q_OS_MACOS
+        MacWindow::sendToBack(this);
+#else
         // Wayland has no protocol to lower a top-level window behind other
         // applications; Qt ignores this request there. Never substitute minimize.
         lower();
+#endif
+    }
+    void zoomWindow() {
+        if (isMaximized())
+            showNormal();
+        else
+            showMaximized();
+        update();
     }
     void dimensions(int x, int y, qreal z) {
         scale = z;
@@ -266,7 +295,8 @@ class Window : public QWidget {
         if (hasZoomButton) {
             int x = depthX - titleButtonWidth;
             captionEnd = x;
-            bool down = button(x, "Minimize", [this](bool) { showMinimized(); });
+            bool down = button(x, isMaximized() ? "Restore" : "Zoom",
+                               [this](bool) { zoomWindow(); });
             titleOutline(p, {x + 5, 3, 13, 11}, face, !down);
             titleOutline(p, {x + 6, 4, 6, 5}, face, down);
         }
@@ -316,6 +346,9 @@ class Window : public QWidget {
     }
     void mousePressEvent(QMouseEvent *e) override {
         auto pos = pixel(e->position());
+#ifdef Q_OS_MACOS
+        MacWindow::restoreLevel(this);
+#endif
         if (allowResize && pos.x() >= width() / scale - 9 && pos.y() >= height() / scale - 9) {
             windowHandle()->startSystemResize(Qt::BottomEdge | Qt::RightEdge);
             return;
@@ -327,7 +360,14 @@ class Window : public QWidget {
             drag(pos);
         update();
     }
-    void mouseDoubleClickEvent(QMouseEvent *e) override { mousePressEvent(e); }
+    void mouseDoubleClickEvent(QMouseEvent *e) override {
+        const auto pos = pixel(e->position());
+        if (hasZoomButton && pos.y() < titleHeight && hit(pos) < 0) {
+            zoomWindow();
+            return;
+        }
+        mousePressEvent(e);
+    }
     void mouseReleaseEvent(QMouseEvent *e) override {
         int i = held;
         held = -1;
@@ -939,12 +979,12 @@ class Hippo : public Window {
             second = "Amiga original by K-P Koljonen";
         if (!audio.title.isEmpty())
             first = audio.title;
-        if (audio.mod && !audio.file.isEmpty() && !audio.paused) {
-            auto &m = *audio.mod;
+        const auto module = audio.moduleStatus();
+        if (module.available && !audio.file.isEmpty() && !audio.paused) {
             second = QString("Pos:%1/%2  Row:%3  Song:%4/%5")
-                         .arg(m.get_current_order() + 1)
-                         .arg(m.get_num_orders())
-                         .arg(m.get_current_row())
+                         .arg(module.order + 1)
+                         .arg(module.orders)
+                         .arg(module.row)
                          .arg(audio.song + 1)
                          .arg(audio.songs);
         }
@@ -1162,28 +1202,24 @@ class Hippo : public Window {
             p.drawImage((w - logo.width()) / 2, (h - logo.height()) / 2, logo);
             return;
         }
-        auto m = audio.mod.get();
         if (type == 1) {
             spectrum(p, audio.pcm, w, h);
             return;
         }
+        const auto module = audio.moduleStatus();
         if (type == 2) {
-            if (!m) {
+            if (!module.available) {
                 text(p, 6, 8, "PatternScope needs a module", white);
                 return;
             }
-            int pattern = m->get_current_pattern(), current = m->get_current_row();
-            int channels = std::min(m->get_num_channels(), std::max(1, (w - 25) / 72));
-            int len = std::min(14, (w - 25) / (8 * channels));
+            const int pattern = module.pattern, current = module.row;
+            const int channels = std::min(module.channels, std::max(1, (w - 25) / 72));
+            const int len = std::min(14, (w - 25) / (8 * channels));
             for (int y = 0; y < h / 9; y++) {
                 int row = current + y - h / 18;
-                if (row < 0 || row >= m->get_pattern_num_rows(pattern))
+                if (row < 0 || row >= module.rows)
                     continue;
-                QString line = QString("%1 ").arg(row, 2, 16, QChar('0'));
-                for (int ch = 0; ch < channels; ch++)
-                    line += QString::fromStdString(
-                                m->format_pattern_row_channel(pattern, row, ch, len - 1, true)) +
-                            " ";
+                const QString line = audio.patternLine(pattern, row, channels, len);
                 if (row == current)
                     p.fillRect(0, y * 9, w, 9, blue);
                 text(p, 0, y * 9 + 1, line, row == current ? white : grey);
@@ -1191,11 +1227,11 @@ class Hippo : public Window {
             return;
         }
         if (type == 3) {
-            int n = m ? m->get_num_channels() : 2;
+            int n = module.available ? module.channels : 2;
             for (int i = 0; i < n; i++) {
                 float peak = 0;
-                if (m)
-                    peak = m->get_current_channel_vu_mono(i);
+                if (module.available)
+                    peak = audio.channelPeak(i);
                 else
                     for (int j = i; j < 2048; j += 2)
                         peak = std::max(peak, std::abs(audio.pcm[j] / 32768.f));

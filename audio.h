@@ -1,5 +1,5 @@
 /*
- * HippoPlayer for Linux
+ * HippoPlayer
  * Copyright (C) 2026 HippoPlayer contributors
  *
  * This program is free software; you can redistribute it and/or modify
@@ -24,48 +24,56 @@
 #include <QtMultimedia/QAudioSink>
 #include <QtMultimedia/QAudioOutput>
 #include <QtMultimedia/QMediaPlayer>
+#include <QThread>
 #include <QTimer>
 #include <QFileInfo>
 #include "furnace_backend.h"
 #include "streaminfo.h"
+#include <array>
+#include <atomic>
+#include <memory>
+#include <mutex>
 #include <vector>
 #include <libopenmpt/libopenmpt.hpp>
 #include <gme/gme.h>
-#ifdef WITH_SID
-#include <sidplayfp/sidplayfp.h>
-#include <sidplayfp/SidTune.h>
-#include <sidplayfp/builders/residfp.h>
-struct Sid {
-    ReSIDfpBuilder builder{"reSIDfp"};
-    SidTune tune;
-    sidplayfp engine;
-    std::vector<short> samples;
-    size_t sampleOffset = 0;
-    explicit Sid(const QByteArray &bytes)
-        : tune(reinterpret_cast<const uint8_t *>(bytes.constData()), bytes.size()) {}
-};
-#endif
+
 bool isModule(const QFileInfo &file);
 bool isFamiTrackerFile(const QString &path);
 
+struct ModuleStatus {
+    bool available = false;
+    int order = 0, orders = 0, pattern = 0, row = 0;
+    int speed = 1, tempo = 125, rows = 0, channels = 0;
+};
+
+class PlaybackWorker;
+
 class Audio : public QObject {
-#ifdef WITH_SID
-    std::unique_ptr<Sid> sid;
-#endif
+    friend class PlaybackWorker;
     QAudioFormat format;
     QAudioOutput output;
     QMediaPlayer player;
-    QTimer pump;
-    std::unique_ptr<QAudioSink> sink;
-    std::unique_ptr<Music_Emu, decltype(&gme_delete)> game{nullptr, gme_delete};
-    QIODevice *device = nullptr;
-    bool draining = false;
-    std::unique_ptr<FurnaceBackend> furnace;
+    QTimer visualRefresh;
     StreamInfo streamInfo;
-    void feed();
+    QThread audioThread;
+    PlaybackWorker *worker = nullptr;
+    // libopenmpt playback runs on the audio thread while pattern/scope
+    // readouts run on the GUI thread. Serialize access to the module.
+    mutable std::recursive_mutex modMutex;
+    // Audio-thread PCM is published to the GUI-side snapshot by visualRefresh.
+    std::mutex pcmMutex;
+    std::array<short, 2048> workerPcm{};
+    std::atomic<qint64> sharedPosition{0};
+    bool custom = false;
+    quint64 playbackSerial = 0;
     void samples(const short *pcm, int count);
     void fail(QString why);
     void playMediaFile(const QString &path);
+    void stopWorker();
+    bool startTracker(const QAudioFormat &fmt, FurnaceBackend *furnace, void *sid,
+                      Music_Emu *game, openmpt::module *module);
+    void workerFinished(quint64 serial);
+    void workerError(quint64 serial, const QString &why);
 
   public:
     std::unique_ptr<openmpt::module> mod;
@@ -76,10 +84,17 @@ class Audio : public QObject {
     bool paused = false, amiga = true, streaming = false;
     std::array<short, 2048> pcm{};
     Audio();
+    ~Audio() override;
     void play(QString path, int sub = 0);
     void stop();
     void pause();
     void seek(qint64 ms);
     void setVolume(int n);
     void filter(bool on);
+    ModuleStatus moduleStatus() const;
+    QString patternLine(int pattern, int row, int channels, int length) const;
+    float channelPeak(int channel) const;
+    // Rendered position updated directly by the audio thread. Used by tests
+    // to verify playback continues while the GUI thread is blocked.
+    qint64 renderedPosition() const { return sharedPosition.load(); }
 };

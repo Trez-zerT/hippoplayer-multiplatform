@@ -18,7 +18,7 @@
 # Portions adapted from HippoPlayer by Kari-Pekka Koljonen remain under
 # the MIT notice in assets/LICENSE.md.
 cmake_minimum_required(VERSION 3.21)
-project(HippoPlayer VERSION 1.0 LANGUAGES C CXX)
+project(HippoPlayer VERSION 1.0.1 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -42,6 +42,9 @@ if(APPLE)
 endif()
 if(WIN32)
     enable_language(RC)
+endif()
+if(APPLE)
+    enable_language(OBJCXX)
 endif()
 
 find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Multimedia Network Concurrent)
@@ -135,6 +138,9 @@ if(APPLE)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 ${HIPPO_LICENSE_FILES}
                 "$<TARGET_BUNDLE_CONTENT_DIR:hippo>/Resources/licenses")
+    target_sources(hippo PRIVATE macos_window.mm)
+    find_library(APPKIT_FRAMEWORK AppKit REQUIRED)
+    target_link_libraries(hippo PRIVATE ${APPKIT_FRAMEWORK})
     target_compile_definitions(hippo PRIVATE HIPPO_BUNDLE_RESOURCES)
 else()
     if(WIN32)
