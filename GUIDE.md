@@ -53,6 +53,8 @@ Drop music onto the player. Double-click a row or press Enter to play it. A sing
 
 The overlapping-window gadget on the main title bar zooms the window to the available desktop area and back; double-clicking an empty part of the title bar does the same. The rear-window gadget at the far right sends that window behind other windows (on macOS it also deactivates HippoPlayer; clicking the window or its Dock icon brings it forward again).
 
+In the Open dialogs for New, Add, Insert and Load program, you can highlight files, folders or a mixture of both and press **Open**. Selected folders are added recursively with all supported music inside them; double-click a folder to browse into it instead. Shift-clicking **Add** still opens the dedicated folder chooser.
+
 | Control | Action |
 |---|---|
 | Space / eject | Pause or resume / stop and unload |

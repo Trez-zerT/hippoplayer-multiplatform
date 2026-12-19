@@ -397,6 +397,45 @@ class Window : public QWidget {
     }
 };
 
+// A non-native dialog is used so files and folders can be selected together
+// on every platform. Native "Open" panels treat a selected folder as a place
+// to browse into rather than something that can be accepted. Here, single
+// clicking a folder highlights it and Open imports everything inside it;
+// double-clicking still enters the folder for browsing.
+class HippoOpenDialog : public QFileDialog {
+    QStringList acceptedPaths;
+
+  public:
+    HippoOpenDialog(QWidget *parent, const QString &caption, const QString &directory)
+        : QFileDialog(parent, caption, directory) {
+        setOption(QFileDialog::DontUseNativeDialog);
+        setAcceptMode(QFileDialog::AcceptOpen);
+        setFileMode(QFileDialog::ExistingFiles);
+        setViewMode(QFileDialog::Detail);
+        setLabelText(QFileDialog::Accept, "Open");
+        setLabelText(QFileDialog::FileName, "File or folder:");
+        resize(760, 500);
+    }
+    QStringList paths() const { return acceptedPaths; }
+    void accept() override {
+        QStringList valid;
+        for (const auto &path : selectedFiles()) {
+            QFileInfo info(path);
+            if (!info.isAbsolute())
+                info = QFileInfo(directory().absoluteFilePath(path));
+            if (!info.exists())
+                return;
+            const auto absolute = info.absoluteFilePath();
+            if (!valid.contains(absolute))
+                valid << absolute;
+        }
+        if (valid.isEmpty())
+            return;
+        acceptedPaths = valid;
+        QDialog::accept();
+    }
+};
+
 void spectrum(QPainter &p, const std::array<short, 2048> &pcm, int w, int h) {
     constexpr int n = 1024;
     std::array<std::complex<double>, n> a;
@@ -632,16 +671,30 @@ class Hippo : public Window {
         if (start)
             play();
     }
+    QStringList pickPaths(const QString &caption, const QStringList &filters = {}) {
+        HippoOpenDialog dialog(this, caption, directory);
+        if (!filters.isEmpty())
+            dialog.setNameFilters(filters);
+        if (dialog.exec() != QDialog::Accepted)
+            return {};
+        const auto paths = dialog.paths();
+        if (!paths.isEmpty()) {
+            const QFileInfo first(paths.first());
+            directory = first.isDir() ? first.absoluteFilePath() : first.absolutePath();
+        }
+        return paths;
+    }
     void choose(bool replace = false) {
-        add(QFileDialog::getOpenFileNames(this, replace ? "New list" : "Add music", directory),
-            replace, replace);
+        const auto paths = pickPaths(replace ? "New list" : "Add music");
+        if (!paths.isEmpty())
+            add(paths, replace, replace);
     }
     void program(bool save) {
         if (!save) {
-            auto path = QFileDialog::getOpenFileName(this, "Load program", directory,
-                                                     "Playlists (*.m3u *.m3u8 *.pls)");
-            if (!path.isEmpty())
-                add({path}, true);
+            const auto paths = pickPaths("Load program",
+                                         {"Playlists (*.m3u *.m3u8 *.pls)", "All files (*)"});
+            if (!paths.isEmpty())
+                add(paths, true);
             return;
         }
         auto path = QFileDialog::getSaveFileName(this, "Save program", directory + "/Hippo.m3u8",
@@ -882,7 +935,7 @@ class Hippo : public Window {
             break;
         case 11:
             if (right)
-                add(QFileDialog::getOpenFileNames(this, "Insert music", directory), false, false, true);
+                add(pickPaths("Insert music"), false, false, true);
             else if (view && !list().isEmpty())
                 add({list()[selected]});
             else if (QApplication::keyboardModifiers() & Qt::ShiftModifier) {

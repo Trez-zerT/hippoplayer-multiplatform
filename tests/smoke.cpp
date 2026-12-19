@@ -28,6 +28,62 @@
 #include <QTemporaryDir>
 #include <QElapsedTimer>
 #include <QThread>
+#include <QAbstractItemView>
+#include <QDialogButtonBox>
+#include <QFileSystemModel>
+#include <QItemSelectionModel>
+#include <QPushButton>
+
+// A folder highlighted in the open dialog must be accepted directly (rather
+// than entered) and expand recursively through the normal import path.
+static bool checkFolderDialog(Hippo &hip, const QString &track) {
+    QTemporaryDir temp;
+    QDir root(temp.path());
+    if (!temp.isValid() || !root.mkdir("Album") || !root.mkdir("Album/Disc 2"))
+        return false;
+    if (!QFile::copy(track, root.filePath("Album/z.mp3")) ||
+        !QFile::copy(track, root.filePath("Album/Disc 2/a.mp3")))
+        return false;
+    const auto folder = root.filePath("Album");
+    HippoOpenDialog dialog(&hip, "Add music", temp.path());
+    dialog.show();
+    QAbstractItemView *view = nullptr;
+    QModelIndex target;
+    const bool found = QTest::qWaitFor([&] {
+        if (!view) {
+            view = dialog.findChild<QAbstractItemView *>("treeView");
+            if (!view || !view->isVisible())
+                view = dialog.findChild<QAbstractItemView *>("listView");
+        }
+        if (!view || !view->model())
+            return false;
+        const auto *model = view->model();
+        for (int row = 0; row < model->rowCount(view->rootIndex()); ++row) {
+            const auto index = model->index(row, 0, view->rootIndex());
+            if (index.data(QFileSystemModel::FilePathRole).toString() == folder) {
+                target = index;
+                return true;
+            }
+        }
+        return false;
+    }, 4000);
+    if (!found)
+        return false;
+    view->selectionModel()->select(target, QItemSelectionModel::ClearAndSelect |
+                                               QItemSelectionModel::Rows);
+    view->selectionModel()->setCurrentIndex(target, QItemSelectionModel::NoUpdate);
+    QTest::qWait(50);
+    auto *buttons = dialog.findChild<QDialogButtonBox *>();
+    if (!buttons || !buttons->button(QDialogButtonBox::Open) ||
+        !buttons->button(QDialogButtonBox::Open)->isEnabled())
+        return false;
+    dialog.accept();
+    if (dialog.result() != QDialog::Accepted || dialog.paths() != QStringList{folder})
+        return false;
+    hip.add(dialog.paths(), true);
+    return hip.queue == QStringList{root.filePath("Album/Disc 2/a.mp3"),
+                                    root.filePath("Album/z.mp3")};
+}
 
 static bool checkImports(Hippo &hip, const QString &track) {
     QTemporaryDir temp;
@@ -126,6 +182,10 @@ int main(int argc,char**argv){
  hip.setView(0);
  if(!checkImports(hip, QFileInfo(app.arguments().at(1)).dir().filePath("tone.mp3"))) {
      fprintf(stderr, "Folder ordering or invalid-track handling failed\n");
+     return 1;
+ }
+ if(!checkFolderDialog(hip, QFileInfo(app.arguments().at(1)).dir().filePath("tone.mp3"))) {
+     fprintf(stderr, "Selecting a folder in the open dialog failed\n");
      return 1;
  }
  hip.stop();hip.queue.clear();hip.mode=0;
