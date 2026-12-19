@@ -23,7 +23,7 @@ cmake --build out --parallel
 ./out/hippo
 ```
 
-HippoPlayer is licensed under **GPL-2.0-or-later**; see [LICENSE.md](LICENSE.md).
+HippoPlayer is licensed under **GPL-2.0-or-later**; see [COPYING](COPYING) for the license and [NOTICE.md](NOTICE.md) for copyright and third-party notices.
 
 ## Getting started
 

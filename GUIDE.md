@@ -46,7 +46,7 @@ cmake --build out --parallel
 cmake --install out
 ```
 
-The Furnace engine is a large part of the build; compiling it takes a few minutes on a typical machine. The project is licensed under GPL-2.0-or-later.
+The Furnace engine is a large part of the build; compiling it takes a few minutes on a typical machine. The project is licensed under GPL-2.0-or-later; see [COPYING](COPYING) and [NOTICE.md](NOTICE.md).
 
 The current build targets Linux. Linux launcher and MPRIS integration are conditional; other platforms have not been tested.
 

@@ -1,3 +1,22 @@
+# HippoPlayer for Linux
+# Copyright (C) 2026 HippoPlayer contributors
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, write to the Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+#
+# Portions adapted from HippoPlayer by Kari-Pekka Koljonen remain under
+# the MIT notice in assets/LICENSE.md.
 cmake_minimum_required(VERSION 3.21)
 project(HippoPlayer VERSION 0.1 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
@@ -54,7 +73,7 @@ add_custom_command(TARGET hippo POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_d
     ${CMAKE_CURRENT_SOURCE_DIR}/assets/hippo-blue.png $<TARGET_FILE_DIR:hippo>)
 install(TARGETS hippo RUNTIME DESTINATION bin BUNDLE DESTINATION .)
 install(FILES assets/hippo.png assets/hippo-blue.png assets/Topaz_a1200_v1.0.raw DESTINATION bin)
-install(FILES LICENSE.md assets/LICENSE.md assets/Topaz-README.txt assets/GPL-2.0.txt
+install(FILES COPYING NOTICE.md assets/LICENSE.md assets/Topaz-README.txt assets/GPL-2.0.txt
         assets/Font-exception-2.0.txt third_party/furnace/LICENSE third_party/furnace/LICENSE.GPLv2
         third_party/furnace/LICENSE.GPLv3 DESTINATION share/licenses/hippo)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

@@ -1,4 +1,6 @@
-// HippoPlayer 2.45, puu016.s. See LICENSE.md
+// SPDX-License-Identifier: MIT
+// Adapted from HippoPlayer 2.45/2.59 (puu016.s). See assets/LICENSE.md.
+// HippoPlayer 2.45/2.59 (puu016.s). See assets/LICENSE.md.
 constexpr unsigned short buttons[10][9]={
 {0xc183,0xc78f,0xdfbf,0xffff,0xdfbf,0xc78f,0xc183,0x0},
 {0xc180,0xc780,0xdf80,0xff80,0xdf80,0xc780,0xc180,0x0},
