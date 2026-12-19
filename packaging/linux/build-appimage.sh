@@ -46,6 +46,9 @@ export VERSION="$VERSION"
 # The bundled strip from older linuxdeploy releases cannot handle newer ELF
 # relocation sections (e.g. .relr.dyn), so leave libraries unstripped.
 export NO_STRIP=1
+# linuxdeploy-plugin-qt bundles only libqxcb by default. Include the Wayland
+# platform plugins too so HIPPO_NATIVE_WAYLAND=1 works in the AppImage.
+export EXTRA_PLATFORM_PLUGINS="${EXTRA_PLATFORM_PLUGINS:-libqwayland-egl.so;libqwayland-generic.so}"
 
 rm -f "$DIST"/*.AppImage
 (
@@ -58,6 +61,12 @@ rm -f "$DIST"/*.AppImage
         --plugin qt \
         --output appimage
 )
+
+if [ "${REQUIRE_WAYLAND_PLUGIN:-0}" = "1" ] &&
+   [ ! -f "$APPDIR/usr/plugins/platforms/libqwayland-generic.so" ]; then
+    echo "The Wayland platform plugin was not bundled into the AppImage" >&2
+    exit 1
+fi
 
 OUTPUT="$(find "$DIST" -maxdepth 1 -name '*.AppImage' -print | head -n 1)"
 if [ -z "$OUTPUT" ]; then
