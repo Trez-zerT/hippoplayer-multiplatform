@@ -27,6 +27,11 @@ set(HIPPO_VERSION ${PROJECT_VERSION})
 set(HIPPO_VERSION_MAJOR ${PROJECT_VERSION_MAJOR})
 set(HIPPO_VERSION_MINOR ${PROJECT_VERSION_MINOR})
 set(HIPPO_VERSION_PATCH ${PROJECT_VERSION_PATCH})
+if("${HIPPO_VERSION_PATCH}" STREQUAL "")
+    # project(... VERSION 1.0) leaves the patch component empty; Windows
+    # FILEVERSION still needs a numeric fourth field.
+    set(HIPPO_VERSION_PATCH 0)
+endif()
 
 if(APPLE)
     # The release DMGs are built with a macOS 14.0 deployment target (both
@@ -136,8 +141,11 @@ else()
         set(HIPPO_OUTPUT_NAME "HippoPlayer")
         set(HIPPO_RUNTIME_DESTINATION ".")
         set(HIPPO_LICENSE_DESTINATION "licenses")
-        set(HIPPO_RC_ICON "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/hippo.ico")
-        file(TO_CMAKE_PATH "${HIPPO_RC_ICON}" HIPPO_RC_ICON)
+        # Keep the icon beside the generated resource file so windres sees a
+        # simple relative path instead of a drive-letter absolute path.
+        configure_file(packaging/windows/hippo.ico
+                       ${CMAKE_CURRENT_BINARY_DIR}/hippo.ico COPYONLY)
+        set(HIPPO_RC_ICON "hippo.ico")
         configure_file(packaging/windows/hippo.rc.in
                        ${CMAKE_CURRENT_BINARY_DIR}/hippo.rc @ONLY)
         target_sources(hippo PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/hippo.rc)

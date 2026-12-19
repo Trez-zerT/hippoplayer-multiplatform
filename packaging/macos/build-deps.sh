@@ -109,7 +109,8 @@ echo "Building static libsidplayfp $SIDPLAYFP_VERSION ($ARCH)..."
 (
     cd "$SIDPLAYFP_SRC"
     ./configure --prefix="$PREFIX" --libdir="$PREFIX/lib" \
-        --disable-shared --enable-static --disable-dependency-tracking
+        --disable-shared --enable-static --disable-dependency-tracking \
+        --without-gcrypt --without-exsid --without-usbsid
     make -j"$JOBS"
     make install
 )

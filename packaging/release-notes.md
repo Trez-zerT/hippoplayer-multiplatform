@@ -29,4 +29,8 @@ The Windows build is self-contained and includes Qt, FFmpeg, libopenmpt, Game Mu
 
 The AppImage bundles Qt 6.8 and all codec libraries. It is built on Ubuntu 22.04, so it requires glibc 2.35 or newer (for example Ubuntu 22.04+, Debian 12+, Fedora 36+). The depth gadget and saved window positions work through X11/XWayland; set `HIPPO_NATIVE_WAYLAND=1` to force native Wayland.
 
+## Codec credits
+
+Modern audio formats (MP3, AAC/M4A, FLAC, Ogg Vorbis, Opus, WAV and others) are decoded by **Qt Multimedia** with its **FFmpeg** backend. Tracker modules use **libopenmpt**, console chiptunes use **Game Music Emu**, SID tunes use **libsidplayfp** with reSIDfp, and DMF/FTM files use the embedded **Furnace** engine. See [NOTICE.md](https://github.com/Trez-zerT/hippoplayer-multiplatform/blob/main/NOTICE.md) for details.
+
 See [GUIDE.md](https://github.com/Trez-zerT/hippoplayer-multiplatform/blob/main/GUIDE.md) for controls, supported formats and build instructions.

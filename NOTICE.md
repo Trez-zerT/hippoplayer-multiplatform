@@ -20,6 +20,26 @@ The A1200 Topaz bitmap font is © AmigaInc.; the raw conversion is © dMG/t!s^dS
 
 DefleMask DMF and FamiTracker FTM playback uses the embedded Furnace engine, Copyright © tildearrow and contributors, under GPL-2.0-or-later. Its license files are [third_party/furnace/LICENSE](third_party/furnace/LICENSE), [LICENSE.GPLv2](third_party/furnace/LICENSE.GPLv2) and [LICENSE.GPLv3](third_party/furnace/LICENSE.GPLv3). Furnace includes the fmt library (MIT), {fmt} contributors, FFTW (GPL-2.0-or-later), klattsch and other emulation cores; their license texts are in the respective directories under `third_party/furnace/extern/`.
 
-## Libraries linked from the system
+## Modern audio formats: Qt Multimedia and FFmpeg
 
-Qt 6, libarchive, zlib, libopenmpt, Game Music Emu, FFmpeg (through Qt Multimedia) and optionally libsidplayfp are linked at build time and keep their own licenses. Release packages bundle their runtime libraries alongside HippoPlayer; the corresponding license texts are available from those projects. The embedded Furnace engine is built from the bundled submodule and its sources are part of this repository.
+MP3, AAC/M4A, FLAC, Ogg Vorbis, Opus, WAV and the other modern audio formats supported by HippoPlayer are decoded by Qt Multimedia and its FFmpeg multimedia backend. Qt 6 is Copyright © The Qt Company and contributors and is available under the LGPLv3/GPLv3 with Qt's GPL exception and other licenses; see [qt.io/licensing](https://www.qt.io/licensing/). FFmpeg is Copyright © the FFmpeg developers and is available under its LGPL/GPL licenses; see [ffmpeg.org/legal.html](https://ffmpeg.org/legal.html). Release packages bundle Qt and FFmpeg runtime libraries, including the FFmpeg codec libraries shipped with Qt Multimedia. These components are separate works and retain their own copyrights and licenses.
+
+## Tracker modules: libopenmpt
+
+MOD, XM, S3M, IT, MED and X-Tracker DMF playback uses [libopenmpt](https://lib.openmpt.org/), Copyright © OpenMPT contributors, under the BSD 3-Clause license. Linux and Windows release packages link the system/MSYS2 libopenmpt shared library; the macOS package links a static build of the upstream release.
+
+## Console chiptunes: Game Music Emu
+
+NSF, NSFE, SPC, GBS, VGM, AY, SAP, KSS, GYM and HES playback uses [Game Music Emu](https://github.com/libgme/game-music-emu), Copyright © Game Music Emu contributors, under the GNU Lesser General Public License v2.1 or later.
+
+## SID playback: libsidplayfp and reSIDfp
+
+SID playback uses [libsidplayfp](https://github.com/libsidplayfp/libsidplayfp) with its reSIDfp emulation engine, Copyright © libsidplayfp contributors, under the GNU General Public License v2.0 or later. SID playback is optional at build time and is included in the release packages.
+
+## Archive and compression support
+
+Modland catalogue indexing uses [libarchive](https://www.libarchive.org/), Copyright © libarchive contributors, under the BSD 2-Clause license, and [zlib](https://zlib.net/), Copyright © zlib contributors, under the zlib License.
+
+## Bundled libraries
+
+Qt 6, FFmpeg, libarchive, zlib, libopenmpt, Game Music Emu and libsidplayfp are linked at build time and keep their own licenses. Release packages bundle their runtime libraries alongside HippoPlayer; the corresponding license texts are available from those projects. The embedded Furnace engine is built from the bundled submodule and its sources are part of this repository.
