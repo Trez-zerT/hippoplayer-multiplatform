@@ -31,6 +31,8 @@
 #include <QFile>
 #include <QApplication>
 #include <QDir>
+#include <QFutureWatcher>
+#include <QtConcurrentRun>
 #include <QDirIterator>
 #include <QFileDialog>
 #include <QInputDialog>
@@ -51,7 +53,7 @@
 #include <cstring>
 
 #ifndef HIPPO_VERSION
-#define HIPPO_VERSION "1.0.1"
+#define HIPPO_VERSION "1.0.2"
 #endif
 
 const QColor grey("#aaaaaa"), blue("#6688bb"), black("#000000"), white("#ffffff");
@@ -486,7 +488,8 @@ class Hippo : public Window {
     int source = 0, current = -1;
     QString playing;
     QVariantMap favouriteSongs;
-    QString directory, lastFind;
+    QString directory, lastFind, scanStatus;
+    int scanCount = 0;
     int view = 0, selected = 0, top = 0, mode = 0, moveFrom = -1, infoTop = 0;
     bool restore = true, advance = false;
     QSet<QString> failedTracks;
@@ -542,7 +545,35 @@ class Hippo : public Window {
                                          QDir::DirsFirst | QDir::Name | QDir::IgnoreCase))
             if (f.isDir() || supported(f))
                 browser << f.absoluteFilePath();
-        select(0);
+        // Select the first real entry rather than the "[..]" parent row.
+        select((!dir.isRoot() && browser.size() > 1) ? 1 : 0);
+    }
+    static QStringList scanFolder(const QString &path) {
+        QStringList files;
+        QDirIterator it(path, QDir::Files, QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            it.next();
+            const auto info = it.fileInfo();
+            if (supported(info) && info.isFile() && info.isReadable())
+                files << info.absoluteFilePath();
+        }
+        return files;
+    }
+    void addFolderAsync(const QString &path) {
+        ++scanCount;
+        scanStatus = "Scanning folder...";
+        update();
+        auto *watcher = new QFutureWatcher<QStringList>(this);
+        connect(watcher, &QFutureWatcher<QStringList>::finished, this, [this, watcher] {
+            const auto files = watcher->result();
+            watcher->deleteLater();
+            if (--scanCount == 0)
+                scanStatus.clear();
+            if (!files.isEmpty())
+                add(files);
+            update();
+        });
+        watcher->setFuture(QtConcurrent::run([path] { return scanFolder(path); }));
     }
     void setView(int n) {
         view = n;
@@ -582,9 +613,9 @@ class Hippo : public Window {
     static bool supported(const QFileInfo &f) {
         static const QStringList exts =
             QString("mp3 mp2 ogg oga opus aac m4a flac wav aiff aif wma alac wv ape ac3 mka au caf "
-                    "mp4 webm ay gbs gym hes kss nsf nsfe sap spc vgm vgz"
+                    "mp4 webm ay gbs gym hes kss nsf nsfe sap spc vgm vgz fur"
 #ifdef WITH_SID
-                    " sid"
+                    " sid rsid"
 #endif
                     )
                 .split(' ');
@@ -675,13 +706,19 @@ class Hippo : public Window {
         HippoOpenDialog dialog(this, caption, directory);
         if (!filters.isEmpty())
             dialog.setNameFilters(filters);
-        if (dialog.exec() != QDialog::Accepted)
-            return {};
-        const auto paths = dialog.paths();
+        const bool accepted = dialog.exec() == QDialog::Accepted;
+        const auto paths = accepted ? dialog.paths() : QStringList{};
         if (!paths.isEmpty()) {
             const QFileInfo first(paths.first());
             directory = first.isDir() ? first.absoluteFilePath() : first.absolutePath();
+        } else {
+            // Remember where the dialog was left even when it was cancelled.
+            const QDir viewed(dialog.directory());
+            if (viewed.exists() && QFileInfo(viewed.absolutePath()).isDir())
+                directory = viewed.absolutePath();
         }
+        settings.setValue("directory", directory);
+        settings.sync();
         return paths;
     }
     void choose(bool replace = false) {
@@ -936,12 +973,29 @@ class Hippo : public Window {
         case 11:
             if (right)
                 add(pickPaths("Insert music"), false, false, true);
-            else if (view && !list().isEmpty())
+            else if (view == 2 && !list().isEmpty()) {
+                const auto path = list().at(selected);
+                const QFileInfo info(path);
+                const auto parent = QDir(directory).absoluteFilePath("..");
+                if (info.isDir()) {
+                    // Never recursively import the "[..]" parent entry. Real
+                    // folders are scanned off the GUI thread so large trees
+                    // cannot freeze the window while Add is pressed.
+                    if (info.absoluteFilePath() != QFileInfo(parent).absoluteFilePath())
+                        addFolderAsync(path);
+                } else {
+                    add({path});
+                }
+            } else if (view && !list().isEmpty())
                 add({list()[selected]});
             else if (QApplication::keyboardModifiers() & Qt::ShiftModifier) {
                 auto dir = QFileDialog::getExistingDirectory(this, "Add directory", directory);
-                if (!dir.isEmpty())
+                if (!dir.isEmpty()) {
+                    directory = QDir(dir).absolutePath();
+                    settings.setValue("directory", directory);
+                    settings.sync();
                     add({dir});
+                }
             } else
                 choose();
             break;
@@ -1047,6 +1101,8 @@ class Hippo : public Window {
             second = catalogue.status;
         if (!download.status.isEmpty())
             second = download.status;
+        if (!scanStatus.isEmpty())
+            second = scanStatus;
         if (audio.streaming) {
             if (!audio.title.isEmpty())
                 first = audio.title;

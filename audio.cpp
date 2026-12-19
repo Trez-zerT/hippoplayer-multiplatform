@@ -43,21 +43,28 @@
 #include <sidplayfp/builders/residfp.h>
 struct Sid {
     ReSIDfpBuilder builder{"reSIDfp"};
-    SidTune tune;
+    std::unique_ptr<SidTune> tune;
     sidplayfp engine;
     std::vector<short> samples;
     size_t sampleOffset = 0;
     explicit Sid(const QByteArray &bytes)
-        : tune(reinterpret_cast<const uint8_t *>(bytes.constData()), bytes.size()) {}
+        : tune(std::make_unique<SidTune>(reinterpret_cast<const uint8_t *>(bytes.constData()),
+                                         bytes.size())) {}
+    explicit Sid(const QString &path)
+        : tune(std::make_unique<SidTune>(QFile::encodeName(path).constData())) {}
 };
 #endif
 bool isModule(const QFileInfo &file) {
     static const auto extensions = openmpt::get_supported_extensions();
+    // libopenmpt loads these by content, but its extension list only advertises
+    // one extension per format ("med" for OctaMED and "okt" for Oktalyzer).
+    static const QStringList aliases{"okta", "mmd0", "mmd1", "mmd2", "mmd3"};
     auto has = [](QString ext) {
         return std::find(extensions.begin(), extensions.end(), ext.toLower().toStdString()) !=
                extensions.end();
     };
-    if (has(file.suffix()))
+    const auto suffix = file.suffix().toLower();
+    if (has(suffix) || aliases.contains(suffix))
         return true;
     // Amiga files may use mod.title instead of title.mod. Don't mistake
     // cover art or an ordinary audio file named e.g. "it.mp3" for a module.
@@ -297,6 +304,29 @@ static QByteArray recoverDefleMask(const QString &path) {
         return {};
     const auto repaired = repairDefleSamples(decoded);
     return repaired.isEmpty() ? decoded : repaired;
+}
+
+// C64 Sidplayer and Stereo Sidplayer modules share the .mus extension with
+// unrelated formats. Recognize the three HLT-terminated voice streams that
+// libsidplayfp's MUS loader expects.
+static bool isC64SidplayerMus(const QString &path) {
+    QFile file(path);
+    if (!file.open(QFile::ReadOnly) || file.size() < 8 || file.size() > 16 * 1024 * 1024)
+        return false;
+    const auto data = file.readAll();
+    const auto *p = reinterpret_cast<const unsigned char *>(data.constData());
+    auto le16 = [&](int offset) {
+        return quint32(p[offset]) | (quint32(p[offset + 1]) << 8);
+    };
+    const quint64 voice1 = 8u + le16(2);
+    const quint64 voice2 = voice1 + le16(4);
+    const quint64 voice3 = voice2 + le16(6);
+    if (voice3 > quint64(data.size()))
+        return false;
+    auto hlt = [&](quint64 end) {
+        return end >= 2 && ((quint32(p[end - 2]) << 8) | p[end - 1]) == 0x14F;
+    };
+    return hlt(voice1) && hlt(voice2) && hlt(voice3);
 }
 
 bool isFamiTrackerFile(const QString &path) {
@@ -839,7 +869,8 @@ void Audio::play(QString path, int sub) {
     bool tracker = isModule(fi);
     const bool defle = ext == "dmf" && !remote && isDefleMaskFile(path);
     const bool fami = ext == "ftm" && !remote && isFamiTrackerFile(path);
-    if (defle || fami) {
+    const bool furn = ext == "fur" && !remote;
+    if (defle || fami || furn) {
         QByteArray data;
         if (defle) {
             // Recover archived DMFs whose compressed stream or sample data is damaged.
@@ -857,7 +888,7 @@ void Audio::play(QString path, int sub) {
             format.setSampleRate(48000);
             return fail(why.isEmpty() ? "Furnace could not load this module" : why);
         }
-        const QString formatName = defle ? "DefleMask DMF" : "FamiTracker FTM";
+        const QString formatName = defle ? "DefleMask DMF" : fami ? "FamiTracker FTM" : "Furnace module";
         format.setSampleRate(engine->rate());
         title = engine->title.isEmpty() ? fi.fileName() : engine->title;
         description = formatName + "\nFurnace engine";
@@ -874,7 +905,8 @@ void Audio::play(QString path, int sub) {
     if (ext == "ftm" && !remote)
         return fail("Not a valid FamiTracker module");
 #ifdef WITH_SID
-    if (ext == "sid")
+    const bool c64mus = ext == "mus" && !remote && isC64SidplayerMus(path);
+    if (ext == "sid" || ext == "rsid" || c64mus)
         chip = true;
 #endif
     if (remote || (!chip && !tracker)) {
@@ -902,10 +934,15 @@ void Audio::play(QString path, int sub) {
     auto data = f.readAll();
     try {
 #ifdef WITH_SID
-        if (ext == "sid") {
-            auto sidEngine = std::make_unique<Sid>(data);
-            if (!sidEngine->tune.getStatus())
-                return fail(sidEngine->tune.statusString());
+        if (ext == "sid" || ext == "rsid" || c64mus) {
+            // File-based loading lets Stereo Sidplayer pair a .mus with its
+            // companion .str file. Fall back to the in-memory single file if
+            // the native path cannot be opened.
+            auto sidEngine = c64mus ? std::make_unique<Sid>(path) : std::make_unique<Sid>(data);
+            if (!sidEngine->tune->getStatus() && c64mus)
+                sidEngine = std::make_unique<Sid>(data);
+            if (!sidEngine->tune->getStatus())
+                return fail(sidEngine->tune->statusString());
             auto &engine = sidEngine->engine;
 #if LIBSIDPLAYFP_VERSION_MAJ < 3
             // libsidplayfp 2.x needs the emulation pool pre-created. Version 3
@@ -920,15 +957,20 @@ void Audio::play(QString path, int sub) {
             config.sidEmulation = &sidEngine->builder;
             if (!engine.config(config))
                 return fail(engine.error());
-            songs = sidEngine->tune.getInfo()->songs();
-            song = sidEngine->tune.selectSong(sub + 1) - 1;
-            if (!engine.load(&sidEngine->tune))
+            songs = sidEngine->tune->getInfo()->songs();
+            song = sidEngine->tune->selectSong(sub + 1) - 1;
+            if (!engine.load(sidEngine->tune.get()))
                 return fail(engine.error());
             engine.initMixer(true);
-            auto info = sidEngine->tune.getInfo();
+            auto info = sidEngine->tune->getInfo();
             title = QString::fromLatin1(info->infoString(0));
-            description = "Commodore 64 / reSIDfp\n" + QString::fromLatin1(info->infoString(1)) +
-                          "\n" + QString::fromLatin1(info->infoString(2));
+            description = c64mus
+                              ? "Commodore 64 / Sidplayer / reSIDfp\n" +
+                                    QString::fromLatin1(info->infoString(1)) + "\n" +
+                                    QString::fromLatin1(info->infoString(2))
+                              : "Commodore 64 / reSIDfp\n" +
+                                    QString::fromLatin1(info->infoString(1)) + "\n" +
+                                    QString::fromLatin1(info->infoString(2));
             startTracker(format, nullptr, sidEngine.release(), nullptr, nullptr);
             return;
         }

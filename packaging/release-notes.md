@@ -1,3 +1,11 @@
+## What's new in 1.0.2
+
+- Added Oktalyzer (`.okta`, `.okt`), OctaMED (`.mmd0`–`.mmd3`), RealSID (`.rsid`) and native Furnace (`.fur`) playback.
+- Added C64 Sidplayer and Stereo Sidplayer `.mus` playback through libsidplayfp; a nearby companion `.str` is loaded automatically for stereo tunes.
+- The Open dialogs accept highlighted files, folders, or a mix of both, and remember the most recently viewed folder even when the dialog is cancelled.
+- Fixed the built-in file browser freezing when **Add** was pressed on `[..]` or a large folder: parent entries are navigation-only and real folders are scanned in the background.
+- Fixed the transparent patch in the hippo icon's chin so it displays correctly on dark backgrounds.
+
 ## Downloads
 
 - **Linux x86_64:** `HippoPlayer-*-linux-x86_64.AppImage`. Make it executable and run it directly. AppImages normally use FUSE 2; on distributions that do not ship it (for example Ubuntu 24.04 without `libfuse2t64`), run `./HippoPlayer-*-linux-x86_64.AppImage --appimage-extract-and-run` instead. If your desktop does not mark it executable after downloading, run `chmod +x HippoPlayer-*.AppImage` first.

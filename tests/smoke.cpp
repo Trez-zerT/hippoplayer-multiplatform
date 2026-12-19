@@ -85,6 +85,66 @@ static bool checkFolderDialog(Hippo &hip, const QString &track) {
                                     root.filePath("Album/z.mp3")};
 }
 
+// Cancelling the Open dialog must still remember the folder being viewed.
+static bool checkOpenDialogCancel(Hippo &hip) {
+    QTemporaryDir temp;
+    QDir root(temp.path());
+    if (!temp.isValid() || !root.mkdir("Viewed"))
+        return false;
+    const auto viewed = QDir(root.filePath("Viewed")).absolutePath();
+    const auto previous = hip.directory;
+    hip.directory = temp.path();
+    QTimer closer;
+    closer.setInterval(20);
+    int attempts = 0;
+    QObject::connect(&closer, &QTimer::timeout, [&] {
+        if (auto *dialog = dynamic_cast<HippoOpenDialog *>(QApplication::activeModalWidget())) {
+            dialog->setDirectory(viewed);
+            dialog->reject();
+            closer.stop();
+        } else if (++attempts > 200) {
+            closer.stop();
+        }
+    });
+    closer.start();
+    const auto picked = hip.pickPaths("Test cancel");
+    closer.stop();
+    const bool remembered = picked.isEmpty() &&
+                            hip.settings.value("directory").toString() == viewed;
+    hip.directory = previous;
+    return remembered;
+}
+
+// Add in the built-in browser must ignore the "[..]" parent row and scan real
+// folders in the background instead of blocking the GUI thread.
+static bool checkBrowserAdd(Hippo &hip, const QString &track) {
+    QTemporaryDir temp;
+    QDir root(temp.path());
+    if (!temp.isValid() || !root.mkdir("Album") || !root.mkdir("Album/Disc 2"))
+        return false;
+    if (!QFile::copy(track, root.filePath("Album/z.mp3")) ||
+        !QFile::copy(track, root.filePath("Album/Disc 2/a.mp3")))
+        return false;
+    hip.stop();
+    hip.queue.clear();
+    hip.directory = root.filePath("Album");
+    hip.setView(2);
+    if (hip.browser.size() != 3)
+        return false;
+    hip.select(0); // "[..]" parent: Add must not import the parent tree.
+    hip.action(11);
+    QTest::qWait(100);
+    if (!hip.queue.isEmpty())
+        return false;
+    hip.select(1); // "Disc 2": Add scans it in the background.
+    hip.action(11);
+    const bool added = QTest::qWaitFor(
+        [&] { return hip.queue == QStringList{root.filePath("Album/Disc 2/a.mp3")}; }, 4000);
+    hip.stop();
+    hip.queue.clear();
+    return added && hip.scanStatus.isEmpty();
+}
+
 static bool checkImports(Hippo &hip, const QString &track) {
     QTemporaryDir temp;
     QDir folder(temp.path());
@@ -188,6 +248,27 @@ int main(int argc,char**argv){
      fprintf(stderr, "Selecting a folder in the open dialog failed\n");
      return 1;
  }
+ if(!checkBrowserAdd(hip, QFileInfo(app.arguments().at(1)).dir().filePath("tone.mp3"))) {
+     fprintf(stderr, "Browser Add folder handling failed\n");
+     return 1;
+ }
+ if(!checkOpenDialogCancel(hip)) {
+     fprintf(stderr, "Cancelled Open dialog did not remember viewed folder\n");
+     return 1;
+ }
+ if(!isModule(QFileInfo("song.okta")) || !isModule(QFileInfo("song.okt")) ||
+    !isModule(QFileInfo("song.mmd0")) || !isModule(QFileInfo("song.mmd1")) ||
+    !isModule(QFileInfo("song.mmd2")) || !isModule(QFileInfo("song.mmd3")) ||
+    !Hippo::supported(QFileInfo("song.fur"))) {
+     fprintf(stderr, "Module alias detection failed\n");
+     failures++;
+ }
+#ifdef WITH_SID
+ if(!Hippo::supported(QFileInfo("tune.rsid"))) {
+     fprintf(stderr, "RealSID detection failed\n");
+     failures++;
+ }
+#endif
  hip.stop();hip.queue.clear();hip.mode=0;
  hip.add(app.arguments().mid(1));
  if(hip.queue.size()<2)return 1;
@@ -267,6 +348,40 @@ int main(int argc,char**argv){
   if(!played||hip.audio.duration<500||hip.audio.file!=ftm)failures++;
   hip.stop();
  }
+ auto testTracker = [&](const char *envName, const char *label, qint64 minDuration) {
+  const auto path=qEnvironmentVariable(envName);
+  if(path.isEmpty())return;
+  hip.stop();hip.queue.clear();
+  hip.add({path},true,true);
+  bool played=QTest::qWaitFor([&]{return hip.audio.position>150&&std::any_of(hip.audio.pcm.begin(),hip.audio.pcm.end(),[](auto s){return s!=0;});},10000);
+  fprintf(stderr,"%s: played=%d error=%s position=%lld duration=%lld\n",label,played,qPrintable(hip.audio.error),hip.audio.position,hip.audio.duration);
+  if(!played||hip.audio.duration<minDuration||hip.audio.file!=path)failures++;
+  hip.stop();
+ };
+ testTracker("HIPPO_TEST_FUR","Furnace FUR",500);
+ testTracker("HIPPO_TEST_OKTA","Oktalyzer OKTA",5000);
+ testTracker("HIPPO_TEST_MMD","OctaMED MMD",5000);
+ const auto rsid=qEnvironmentVariable("HIPPO_TEST_RSID");
+ if(!rsid.isEmpty()){
+  hip.stop();hip.queue.clear();
+  hip.add({rsid},true,true);
+  bool played=QTest::qWaitFor([&]{return hip.audio.position>150&&std::any_of(hip.audio.pcm.begin(),hip.audio.pcm.end(),[](auto s){return s!=0;});},10000);
+  fprintf(stderr,"RealSID RSID: played=%d error=%s position=%lld\n",played,qPrintable(hip.audio.error),hip.audio.position);
+  if(!played||hip.audio.file!=rsid)failures++;
+  hip.stop();
+ }
+ auto testSidMus = [&](const char *envName, const char *label) {
+  const auto path=qEnvironmentVariable(envName);
+  if(path.isEmpty())return;
+  hip.stop();hip.queue.clear();
+  hip.add({path},true,true);
+  bool played=QTest::qWaitFor([&]{return hip.audio.position>150&&std::any_of(hip.audio.pcm.begin(),hip.audio.pcm.end(),[](auto s){return s!=0;});},10000);
+  fprintf(stderr,"%s: played=%d error=%s position=%lld\n",label,played,qPrintable(hip.audio.error),hip.audio.position);
+  if(!played||hip.audio.file!=path||!hip.audio.description.startsWith("Commodore 64 / Sidplayer"))failures++;
+  hip.stop();
+ };
+ testSidMus("HIPPO_TEST_MUS","C64 Sidplayer MUS");
+ testSidMus("HIPPO_TEST_STEREOMUS","Stereo Sidplayer MUS");
  // The audio thread must keep rendering while the GUI thread is blocked,
  // as happens during a window resize or a heavy repaint.
  {

@@ -4,7 +4,7 @@ A desktop recreation of K-P Koljonen’s [HippoPlayer](https://github.com/koobo/
 
 ![HippoPlayer](assets/player.png)
 
-Play MOD, XM, S3M, IT, DefleMask DMF, FamiTracker FTM, MP3, Ogg Vorbis, AAC, FLAC, Opus and more. Search Modland, save playlists and favourites, or watch tracker patterns scroll as the music plays.
+Play MOD, XM, S3M, IT, Oktalyzer, OctaMED, C64 Sidplayer, DefleMask DMF, FamiTracker FTM, Furnace modules, MP3, Ogg Vorbis, AAC, FLAC, Opus and more. Search Modland, save playlists and favourites, or watch tracker patterns scroll as the music plays.
 
 **Codec credits:** modern audio formats (MP3, AAC/M4A, FLAC, Ogg Vorbis, Opus, WAV and others) are decoded by [Qt Multimedia](https://doc.qt.io/qt-6/qtmultimedia-index.html) using its [FFmpeg](https://ffmpeg.org/) backend. Tracker modules use [libopenmpt](https://lib.openmpt.org/), console chiptunes use [Game Music Emu](https://github.com/libgme/game-music-emu), SID tunes use [libsidplayfp](https://github.com/libsidplayfp/libsidplayfp) with reSIDfp, and DMF/FTM files use the embedded [Furnace](https://github.com/tildearrow/furnace) engine. See [NOTICE.md](NOTICE.md) and the [guide’s credits](GUIDE.md#credits) for license details.
 

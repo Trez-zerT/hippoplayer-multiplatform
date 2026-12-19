@@ -119,7 +119,9 @@ static QStringList matches(QString path, QString query) {
                          [&](const QString &t) { return name.contains(t, Qt::CaseInsensitive); }))
             continue;
         if (!isModule(QFileInfo(name)) && !name.endsWith(".sid", Qt::CaseInsensitive) &&
-            !name.endsWith(".ftm", Qt::CaseInsensitive))
+            !name.endsWith(".rsid", Qt::CaseInsensitive) &&
+            !name.endsWith(".ftm", Qt::CaseInsensitive) &&
+            !name.endsWith(".fur", Qt::CaseInsensitive))
             continue;
         result << Modland::base + QString::fromLatin1(QUrl::toPercentEncoding(name, "/"));
     }
