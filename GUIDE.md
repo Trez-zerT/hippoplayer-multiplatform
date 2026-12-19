@@ -117,27 +117,15 @@ Internet radio streams show the current track title and station name in the play
 
 **Once** stops at the end of the list. **Loop** wraps, **Song** repeats the current song, **Rand** picks another item. Click the mode button to cycle, or right-click to cycle backwards. The first Modland search downloads an index (about 6 MB), cached for a week. Matching paths must contain all entered words; results are limited to 2,000. Played modules are cached under the Qt user cache directory.
 
-## Build
+## Desktop integration
 
-Use CMake 3.21+, a C++20 toolchain, Qt 6.8+ (Widgets, Multimedia, Network, Concurrent, plus DBus on Linux), libarchive, zlib, libopenmpt and Game Music Emu development packages. libsidplayfp 2.15+ or 3.x with reSIDfp is optional. Install Qt's FFmpeg multimedia backend for modern audio. On a Fedora development host the relevant packages include `gcc-c++ cmake qt6-qtbase-devel qt6-qtmultimedia-devel libarchive-devel zlib-devel libopenmpt-devel game-music-emu-devel libsidplayfp-devel`. DefleMask `.dmf` and FamiTracker `.ftm` playback comes from the embedded Furnace engine, built from `third_party/furnace`. Fetch it and its `extern/fmt` and `extern/adpcm` submodules before configuring; CMake applies `third_party/patches/furnace-engine-lib.patch` automatically.
+Linux gets a `.desktop` launcher, icon and MPRIS media controls. macOS and Windows have their own window management; MPRIS is Linux-only, and system media-control integration is not yet available there.
 
-```sh
-git submodule update --init --depth 1 third_party/furnace
-git -C third_party/furnace submodule update --init --depth 1 extern/fmt extern/adpcm
-cmake -S . -B out -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
-cmake --build out --parallel
-cmake --install out
-```
+## Building from source
 
-The Furnace engine is a large part of the build; compiling it takes a few minutes on a typical machine. The project is licensed under GPL-2.0-or-later; see [COPYING](COPYING) and [NOTICE.md](NOTICE.md).
+See [BUILDING.md](BUILDING.md) for build requirements, local installation, platform packaging (Linux AppImage, macOS DMG, Windows ZIP) and the release workflow.
 
-### Platform packaging
-
-- **Linux AppImage:** build, then run `bash packaging/linux/build-appimage.sh`. It installs into a temporary AppDir, downloads pinned `linuxdeploy` and its Qt plugin if needed, bundles Qt and the non-system libraries, and writes `out/appimage/HippoPlayer-<version>-linux-x86_64.AppImage`. The script needs `curl`, `cmake` and `qmake` for the Qt installation being bundled; set `QMAKE` if `qmake` is not on `PATH`.
-- **macOS DMG:** install Qt 6.8.3 with the Qt Online Installer (the macOS package is universal) and make its Qt root available as `QT_ROOT_DIR` (for example `<Qt install>/6.8.3/macos`). CMake and Ninja are included with the Xcode command-line tools or can be installed separately. Run `bash packaging/macos/build-deps.sh` to download and build static libarchive, libopenmpt and Game Music Emu plus a local shared libsidplayfp 2.16.1 for the current architecture with a macOS 14.0 deployment target. Then configure with `-G Ninja -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR;$PWD/build/macos-deps"`, build, and run `bash packaging/macos/package.sh`. The script runs `macdeployqt`, copies Qt, its plugins and FFmpeg into `HippoPlayer.app`, checks that no dylib points outside the bundle, ad-hoc signs it and builds the DMG. Building the support libraries from source avoids Homebrew, whose current Intel formula updates no longer ship macOS bottles. The resulting DMG targets macOS 14 or newer.
-- **Windows portable ZIP:** build in an MSYS2 UCRT64 shell with `git zip mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,qt6-base,qt6-multimedia,qt6-multimedia-ffmpeg,libarchive,libopenmpt,libgme,libsidplayfp,zlib}`. Run `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$MINGW_PREFIX"`, `cmake --build build --parallel`, then `bash packaging/windows/package.sh`. The script runs `windeployqt`, copies the remaining UCRT64 DLLs and adds `qt.conf` so the folder runs without MSYS2 installed.
-
-Linux also gets a `.desktop` launcher, icon and MPRIS media controls. macOS and Windows have their own window management; MPRIS is Linux-only, and system media-control integration is not yet available there. The GitHub release workflow runs on Ubuntu 22.04, macOS 15 (arm64 and Intel) and Windows Server 2022 (MSYS2 UCRT64). Pushing a tag such as `v1.0.4` publishes the AppImage, both DMGs and the ZIP in a GitHub Release.
+HippoPlayer is licensed under GPL-2.0-or-later; see [COPYING](COPYING) and [NOTICE.md](NOTICE.md).
 
 ## Compatibility
 

@@ -1,0 +1,67 @@
+# Building and releasing HippoPlayer
+
+This document covers building HippoPlayer from source, installing a local build, packaging native release artifacts and publishing a release. For end-user installation, see the [download and install section of the user guide](GUIDE.md#download-and-install).
+
+## Source build
+
+### Requirements
+
+- CMake 3.21 or newer and a C++20 compiler
+- Qt 6.8+ with Widgets, Multimedia, Network, Concurrent and, on Linux, DBus
+- Qt's FFmpeg multimedia backend for modern audio formats
+- libarchive, zlib, libopenmpt and Game Music Emu development packages
+- libsidplayfp 2.15+ or 3.x with reSIDfp (optional, for SID playback)
+
+On Fedora the development packages are `gcc-c++ cmake qt6-qtbase-devel qt6-qtmultimedia-devel libarchive-devel zlib-devel libopenmpt-devel game-music-emu-devel libsidplayfp-devel`. On Debian/Ubuntu use the equivalent `-dev` packages and Qt 6.8 or newer.
+
+DefleMask `.dmf`, FamiTracker `.ftm` and Furnace `.fur` playback uses the embedded [Furnace](https://github.com/tildearrow/furnace) engine from `third_party/furnace`. Fetch it and its `extern/fmt` and `extern/adpcm` submodules before configuring. CMake applies `third_party/patches/furnace-engine-lib.patch` automatically.
+
+```sh
+git submodule update --init --depth 1 third_party/furnace
+git -C third_party/furnace submodule update --init --depth 1 extern/fmt extern/adpcm
+```
+
+The Furnace engine is a large part of the build; compiling it takes a few minutes on a typical machine.
+
+### Build and install
+
+Linux and other Unix-like systems:
+
+```sh
+cmake -S . -B out -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
+cmake --build out --parallel
+./out/hippo
+```
+
+To install locally, including the `hippo` binary, `.desktop` launcher and icon on Linux:
+
+```sh
+cmake --install out
+```
+
+## Platform packaging
+
+Packaging scripts for the release artifacts are in `packaging/`:
+
+- **Linux AppImage:** build locally, then run `bash packaging/linux/build-appimage.sh`. It installs into a temporary AppDir, downloads pinned `linuxdeploy` and its Qt plugin if needed, bundles Qt and the non-system libraries, and writes `out/appimage/HippoPlayer-<version>-linux-x86_64.AppImage`. The script needs `curl`, `cmake` and `qmake` for the Qt installation being bundled; set `QMAKE` if `qmake` is not on `PATH`.
+- **macOS DMG:** install Qt 6.8.3 with the Qt Online Installer (the macOS package is universal) and make its Qt root available as `QT_ROOT_DIR` (for example `<Qt install>/6.8.3/macos`). CMake and Ninja are included with the Xcode command-line tools or can be installed separately. Run `bash packaging/macos/build-deps.sh` to download and build static libarchive, libopenmpt and Game Music Emu plus a local shared libsidplayfp 2.16.1 for the current architecture with a macOS 14.0 deployment target. Then configure with `-G Ninja -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR;$PWD/build/macos-deps"`, build, and run `bash packaging/macos/package.sh`. The script runs `macdeployqt`, copies Qt, its plugins and FFmpeg into `HippoPlayer.app`, checks that no dylib points outside the bundle, ad-hoc signs it and builds the DMG. Building the support libraries from source avoids Homebrew, whose current Intel formula updates no longer ship macOS bottles. The resulting DMG targets macOS 14 or newer.
+- **Windows portable ZIP:** build in an MSYS2 UCRT64 shell with `git zip mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,qt6-base,qt6-multimedia,qt6-multimedia-ffmpeg,libarchive,libopenmpt,libgme,libsidplayfp,zlib}`. Run `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$MINGW_PREFIX"`, `cmake --build build --parallel`, then `bash packaging/windows/package.sh`. The script runs `windeployqt`, copies the remaining UCRT64 DLLs and adds `qt.conf` so the folder runs without MSYS2 installed.
+
+## Release workflow
+
+The GitHub release workflow `.github/workflows/release.yml` runs on Ubuntu 22.04, macOS 15 (arm64 and Intel) and Windows Server 2022 (MSYS2 UCRT64). Pushing a tag such as `v1.0.4` builds all four packages on native runners and publishes them as a GitHub Release:
+
+- `HippoPlayer-<version>-linux-x86_64.AppImage`
+- `HippoPlayer-<version>-macOS-arm64.dmg`
+- `HippoPlayer-<version>-macOS-x86_64.dmg`
+- `HippoPlayer-<version>-windows-x64.zip`
+
+Manual `workflow_dispatch` runs upload the packages as workflow artifacts without creating a release.
+
+Release notes are stored per version in `packaging/release-notes.md` (newest first). Before tagging a release, bump the version in `CMakeLists.txt`, `main.cpp`, `streaminfo.cpp` and the tag example in `GUIDE.md`, add a `## What's new in <version>` section containing only that release's changes, and push the tag:
+```sh
+git tag -a v1.0.X -m 'HippoPlayer 1.0.X'
+git push origin v1.0.X
+```
+
+The workflow extracts the matching release-notes section and fails if it is missing.
