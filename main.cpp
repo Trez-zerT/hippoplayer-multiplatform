@@ -53,7 +53,7 @@
 #include <cstring>
 
 #ifndef HIPPO_VERSION
-#define HIPPO_VERSION "1.0.2"
+#define HIPPO_VERSION "1.0.3"
 #endif
 
 const QColor grey("#aaaaaa"), blue("#6688bb"), black("#000000"), white("#ffffff");
@@ -490,7 +490,17 @@ class Hippo : public Window {
     QVariantMap favouriteSongs;
     QString directory, lastFind, scanStatus;
     int scanCount = 0;
-    int view = 0, selected = 0, top = 0, mode = 0, moveFrom = -1, infoTop = 0;
+    int view = 0, selected = 0, top = 0, mode = 0, infoTop = 0;
+    QSet<int> selection;
+    int selectionAnchor = 0;
+    QList<int> markedRows;
+    int listPressRow = -1;
+    Qt::MouseButton listPressButton = Qt::NoButton;
+    QPoint listPressPos;
+    bool listDragging = false;
+    QList<int> dragRows;
+    int dragGap = -1;
+    QPoint lastDragPoint;
     bool restore = true, advance = false;
     QSet<QString> failedTracks;
     int direction = 1;
@@ -499,6 +509,9 @@ class Hippo : public Window {
         return n == 1 ? favourites : n == 2 ? browser : n == 3 ? results : queue;
     }
     QStringList &list() { return items(view); }
+    const QStringList &list() const {
+        return view == 1 ? favourites : view == 2 ? browser : view == 3 ? results : queue;
+    }
     int listY() const { return titleHeight + (audio.file.isEmpty() ? 53 : 67); }
     int rows() const { return std::max(1, (qFloor(height() / scale) - listY() - 6) / 9); }
     int expandedHeight = 0;
@@ -517,23 +530,165 @@ class Hippo : public Window {
     }
     void viewPopup() {
         QMenu menu(this);
+        auto add = [&](const QString &label, bool enabled, std::function<void()> fn,
+                       bool checkable = false, bool checked = false) {
+            auto *item = menu.addAction(label);
+            item->setEnabled(enabled);
+            if (checkable) {
+                item->setCheckable(true);
+                item->setChecked(checked);
+            }
+            if (fn)
+                connect(item, &QAction::triggered, this, [fn] { fn(); });
+            return item;
+        };
         const QStringList names{"Main list", "Favorites", "File browser", "Search view"};
-        for (int i = 0; i < names.size(); ++i) {
-            auto item = menu.addAction(names[i]);
-            item->setCheckable(true);
-            item->setChecked(view == i);
-            item->setData(i);
-        }
-        if (auto item = menu.exec(mapToGlobal(QPoint(9, listY() + 14) * scale)))
-            setView(item->data().toInt());
+        for (int i = 0; i < names.size(); ++i)
+            add(names[i], true, [this, i] { setView(i); }, true, view == i);
+        const bool hasList = !list().isEmpty();
+        const bool canSelect = view != 2 && hasList;
+        const bool canMove = view != 2 && hasList;
+        menu.addSeparator();
+        add("Select all\tCtrl+A", canSelect, [this] { selectAllRows(); });
+        add("Select none\tCtrl+Shift+A", canSelect, [this] { selectNoneRows(); });
+        add("Invert selection\tCtrl+I", canSelect, [this] { invertSelection(); });
+        menu.addSeparator();
+        add("Move selected up\tAlt+Up", canMove, [this] { nudgeSelection(-1); });
+        add("Move selected down\tAlt+Down", canMove, [this] { nudgeSelection(1); });
+        menu.addSeparator();
+        add("Remove selected\tDel", canMove, [this] { if (view == 0 || view == 1 || view == 3) deleteSelection(); });
+        add("Crop to selection\tCtrl+Del", view == 0 && hasList, [this] { cropToSelection(); });
+        add("Remove duplicates", canMove, [this] { removeDuplicates(); });
+        add("Clear playlist\tCtrl+Shift+Del", view == 0 && !queue.isEmpty(), [this] { clearQueue(); });
+        menu.addSeparator();
+        add("Reverse order", canMove && list().size() > 1, [this] { reverseList(); });
+        add("Randomize order", canMove && list().size() > 1, [this] { randomizeList(); });
+        add("Sort by filename\tS", canMove, [this] { sortList(); });
+        menu.exec(mapToGlobal(QPoint(9, listY() + 14) * scale));
     }
     const QString dividerPrefix = "#HIPPO-DIVIDER:";
     bool divider(const QString &entry) const { return entry.startsWith(dividerPrefix); }
-    void select(int i) {
-        selected = qBound(0, i, std::max(0, int(list().size()) - 1));
+    void ensureCursorVisible() {
         top = qBound(std::max(0, selected - rows() + 1), top, selected);
         top = std::min(top, std::max(0, int(list().size()) - rows()));
+    }
+    void select(int i) {
+        if (list().isEmpty()) {
+            selected = selectionAnchor = 0;
+            selection.clear();
+            top = 0;
+            update();
+            return;
+        }
+        selected = qBound(0, i, int(list().size()) - 1);
+        selection.clear();
+        selection.insert(selected);
+        selectionAnchor = selected;
+        ensureCursorVisible();
         update();
+    }
+    void setCursorKeepSelection(int i) {
+        if (list().isEmpty())
+            return;
+        selected = qBound(0, i, int(list().size()) - 1);
+        ensureCursorVisible();
+        update();
+    }
+    QList<int> selectedRows() const {
+        QList<int> result;
+        for (int i : selection)
+            if (i >= 0 && i < list().size())
+                result << i;
+        std::sort(result.begin(), result.end());
+        return result;
+    }
+    QList<int> actionRows() const {
+        auto result = selectedRows();
+        if (result.isEmpty() && !list().isEmpty() && selected >= 0 && selected < list().size())
+            result << selected;
+        return result;
+    }
+    void applyRangeTo(int row, bool add) {
+        if (list().isEmpty())
+            return;
+        if (selectionAnchor < 0 || selectionAnchor >= list().size())
+            selectionAnchor = selected;
+        const int first = std::min(selectionAnchor, row);
+        const int last = std::max(selectionAnchor, row);
+        if (!add)
+            selection.clear();
+        for (int i = first; i <= last; ++i)
+            selection.insert(i);
+        selected = row;
+        ensureCursorVisible();
+        update();
+    }
+    void toggleRow(int row) {
+        if (selection.contains(row))
+            selection.remove(row);
+        else
+            selection.insert(row);
+        selected = row;
+        selectionAnchor = row;
+        ensureCursorVisible();
+        update();
+    }
+    void handleRowSelect(int row, Qt::KeyboardModifiers mods) {
+        if (view == 2) {
+            select(row);
+            return;
+        }
+        if (mods & Qt::ShiftModifier)
+            applyRangeTo(row, (mods & Qt::ControlModifier) != 0);
+        else if (mods & Qt::ControlModifier)
+            toggleRow(row);
+        else
+            select(row);
+    }
+    void extendSelectionTo(int row) {
+        if (view == 2) {
+            select(row);
+            return;
+        }
+        if (list().isEmpty())
+            return;
+        row = qBound(0, row, int(list().size()) - 1);
+        if (selectionAnchor < 0 || selectionAnchor >= list().size())
+            selectionAnchor = selected;
+        applyRangeTo(row, false);
+    }
+    void selectAllRows() {
+        if (view == 2 || list().isEmpty())
+            return;
+        selected = qBound(0, selected, int(list().size()) - 1);
+        selection.clear();
+        for (int i = 0; i < list().size(); ++i)
+            selection.insert(i);
+        selectionAnchor = selected;
+        update();
+    }
+    void selectNoneRows() {
+        if (view == 2)
+            return;
+        selection.clear();
+        selectionAnchor = selected;
+        update();
+    }
+    void invertSelection() {
+        if (view == 2 || list().isEmpty())
+            return;
+        QSet<int> inverted;
+        for (int i = 0; i < list().size(); ++i)
+            if (!selection.contains(i))
+                inverted.insert(i);
+        selection = inverted;
+        selectionAnchor = selected;
+        update();
+    }
+    void toggleCursorRow() {
+        if (view == 2 || list().isEmpty())
+            return;
+        toggleRow(selected);
     }
     void browse(QString path) {
         directory = QDir(path).absolutePath();
@@ -575,9 +730,240 @@ class Hippo : public Window {
         });
         watcher->setFuture(QtConcurrent::run([path] { return scanFolder(path); }));
     }
+    void moveRows(const QList<int> &rowsIn, int insertAt, int cursorInBlock = 0) {
+        auto &entries = list();
+        QList<int> rows;
+        for (int i : rowsIn)
+            if (i >= 0 && i < entries.size() && !rows.contains(i))
+                rows << i;
+        std::sort(rows.begin(), rows.end());
+        if (rows.isEmpty())
+            return;
+        QStringList block, remaining;
+        for (int i = 0; i < entries.size(); ++i) {
+            if (rows.contains(i))
+                block << entries.at(i);
+            else
+                remaining << entries.at(i);
+        }
+        insertAt = qBound(0, insertAt, int(remaining.size()));
+        QStringList result = remaining;
+        for (int k = 0; k < block.size(); ++k)
+            result.insert(insertAt + k, block.at(k));
+        markedRows.clear();
+        if (result == entries) {
+            update();
+            return;
+        }
+        entries = result;
+        selection.clear();
+        for (int k = 0; k < block.size(); ++k)
+            selection.insert(insertAt + k);
+        selected = qBound(0, insertAt + qBound(0, cursorInBlock, int(block.size()) - 1),
+                          std::max(0, int(entries.size()) - 1));
+        selectionAnchor = selected;
+        ensureCursorVisible();
+        update();
+    }
+    void nudgeSelection(int delta) {
+        if (view == 2 || list().isEmpty())
+            return;
+        auto rows = actionRows();
+        if (rows.isEmpty())
+            return;
+        auto &entries = list();
+        const int n = entries.size();
+        if ((delta < 0 && rows.first() == 0) || (delta > 0 && rows.last() == n - 1))
+            return;
+        QSet<int> rowSet, targets;
+        for (int r : rows) {
+            const int target = r + delta;
+            if (target < 0 || target >= n)
+                return;
+            rowSet.insert(r);
+            targets.insert(target);
+        }
+        const QStringList old = entries;
+        QStringList result(n);
+        int selectedItem = 0, unselectedItem = 0;
+        QList<int> sortedTargets;
+        for (int t : targets)
+            sortedTargets << t;
+        std::sort(sortedTargets.begin(), sortedTargets.end());
+        int targetIndex = 0;
+        for (int pos = 0; pos < n; ++pos) {
+            if (targetIndex < sortedTargets.size() && sortedTargets.at(targetIndex) == pos) {
+                result[pos] = old.at(rows.at(selectedItem++));
+                ++targetIndex;
+            } else {
+                while (rowSet.contains(unselectedItem))
+                    ++unselectedItem;
+                result[pos] = old.at(unselectedItem++);
+            }
+        }
+        entries = result;
+        selection = targets;
+        selected = qBound(0, selected + delta, n - 1);
+        selectionAnchor = selection.contains(selected) ? selected : sortedTargets.first();
+        markedRows.clear();
+        ensureCursorVisible();
+        update();
+    }
+    void deleteSelection() {
+        auto &entries = list();
+        const auto rows = actionRows();
+        if (rows.isEmpty())
+            return;
+        if (view == 1)
+            for (int i : rows)
+                favouriteSongs.remove(entries.at(i));
+        const int first = rows.first();
+        for (int k = rows.size() - 1; k >= 0; --k)
+            entries.removeAt(rows[k]);
+        markedRows.clear();
+        const int cursor = entries.isEmpty() ? 0 : qBound(0, first, int(entries.size()) - 1);
+        selection.clear();
+        if (!entries.isEmpty())
+            selection.insert(cursor);
+        selected = cursor;
+        selectionAnchor = cursor;
+        ensureCursorVisible();
+        update();
+    }
+    void cropToSelection() {
+        if (view != 0 || queue.isEmpty())
+            return;
+        const auto rows = actionRows();
+        if (rows.isEmpty())
+            return;
+        QStringList kept;
+        int newCursor = 0;
+        for (int i = 0; i < queue.size(); ++i) {
+            if (!rows.contains(i))
+                continue;
+            if (i == selected)
+                newCursor = kept.size();
+            kept << queue.at(i);
+        }
+        queue = kept;
+        selection.clear();
+        for (int i = 0; i < queue.size(); ++i)
+            selection.insert(i);
+        selected = qBound(0, newCursor, int(queue.size()) - 1);
+        selectionAnchor = selected;
+        markedRows.clear();
+        ensureCursorVisible();
+        update();
+    }
+    void clearQueue() {
+        stop();
+        queue.clear();
+        selection.clear();
+        markedRows.clear();
+        selected = selectionAnchor = top = 0;
+        setView(0);
+    }
+    void sortList() {
+        if (view == 2 || list().isEmpty())
+            return;
+        auto &entries = list();
+        const QString cursorPath = entries.value(selected);
+        int first = 0;
+        for (int j = 0; j <= entries.size(); ++j) {
+            if (j < entries.size() && !divider(entries[j]))
+                continue;
+            std::sort(entries.begin() + first, entries.begin() + j, byName);
+            first = j + 1;
+        }
+        markedRows.clear();
+        int cursor = entries.indexOf(cursorPath);
+        if (cursor < 0)
+            cursor = qBound(0, selected, int(entries.size()) - 1);
+        selection.clear();
+        selection.insert(cursor);
+        selected = selectionAnchor = cursor;
+        ensureCursorVisible();
+        update();
+    }
+    void reverseList() {
+        if (view == 2 || list().isEmpty())
+            return;
+        auto &entries = list();
+        const int n = entries.size();
+        std::reverse(entries.begin(), entries.end());
+        QSet<int> reversedSelection;
+        for (int i : selection)
+            if (i >= 0 && i < n)
+                reversedSelection.insert(n - 1 - i);
+        selection = reversedSelection;
+        selected = qBound(0, n - 1 - selected, n - 1);
+        selectionAnchor = qBound(0, n - 1 - selectionAnchor, n - 1);
+        markedRows.clear();
+        ensureCursorVisible();
+        update();
+    }
+    void randomizeList() {
+        if (view == 2 || list().isEmpty())
+            return;
+        auto &entries = list();
+        const int n = entries.size();
+        std::vector<int> order(n);
+        for (int i = 0; i < n; ++i)
+            order[i] = i;
+        for (int i = n - 1; i > 0; --i)
+            std::swap(order[i], order[QRandomGenerator::global()->bounded(i + 1)]);
+        const QStringList old = entries;
+        for (int i = 0; i < n; ++i)
+            entries[i] = old.at(order[i]);
+        std::vector<int> inverse(n);
+        for (int i = 0; i < n; ++i)
+            inverse[order[i]] = i;
+        QSet<int> newSelection;
+        for (int i : selection)
+            if (i >= 0 && i < n)
+                newSelection.insert(inverse[i]);
+        selection = newSelection;
+        selected = qBound(0, inverse[qBound(0, selected, n - 1)], n - 1);
+        selectionAnchor = qBound(0, inverse[qBound(0, selectionAnchor, n - 1)], n - 1);
+        markedRows.clear();
+        ensureCursorVisible();
+        update();
+    }
+    void removeDuplicates() {
+        if (view == 2 || list().isEmpty())
+            return;
+        auto &entries = list();
+        const int oldCount = entries.size();
+        QSet<QString> seen;
+        QSet<int> keep;
+        for (int i = 0; i < oldCount; ++i) {
+            const auto &path = entries.at(i);
+            if (divider(path) || !seen.contains(path)) {
+                if (!divider(path))
+                    seen.insert(path);
+                keep.insert(i);
+            }
+        }
+        if (keep.size() == oldCount)
+            return;
+        QStringList result;
+        for (int i = 0; i < oldCount; ++i)
+            if (keep.contains(i))
+                result << entries.at(i);
+        entries = result;
+        markedRows.clear();
+        const int cursor = qBound(0, selected, std::max(0, int(entries.size()) - 1));
+        selection.clear();
+        if (!entries.isEmpty())
+            selection.insert(cursor);
+        selected = selectionAnchor = cursor;
+        ensureCursorVisible();
+        update();
+    }
     void setView(int n) {
         view = n;
-        moveFrom = -1;
+        markedRows.clear();
+        cancelListInteraction();
         if (n == 2)
             browse(directory);
         else
@@ -749,6 +1135,7 @@ class Hippo : public Window {
         advance = false;
         playing.clear();
         current = -1;
+        markedRows.clear();
     }
     void startTrack(int index) {
         auto &tracks = items(source);
@@ -842,7 +1229,7 @@ class Hippo : public Window {
                 favouriteSongs[path] = audio.song;
         } else
             favouriteSongs.remove(path);
-        select(selected);
+        update();
     }
     void find(bool again = false) {
         if (!again || lastFind.isEmpty())
@@ -917,7 +1304,7 @@ class Hippo : public Window {
             favourites.removeAll(path);
             favouriteSongs.remove(path);
         }
-        moveFrom = -1;
+        markedRows.clear();
         select(selected);
     }
     void action(int i, bool right = false) {
@@ -963,11 +1350,9 @@ class Hippo : public Window {
                 toggle(info);
             break;
         case 10:
-            if (right) {
-                queue.clear();
-                setView(0);
-                stop();
-            } else
+            if (right)
+                clearQueue();
+            else
                 choose(true);
             break;
         case 11:
@@ -986,9 +1371,13 @@ class Hippo : public Window {
                 } else {
                     add({path});
                 }
-            } else if (view && !list().isEmpty())
-                add({list()[selected]});
-            else if (QApplication::keyboardModifiers() & Qt::ShiftModifier) {
+            } else if (view && !list().isEmpty()) {
+                QStringList paths;
+                for (int i : actionRows())
+                    if (!divider(list().at(i)))
+                        paths << list().at(i);
+                add(paths);
+            } else if (QApplication::keyboardModifiers() & Qt::ShiftModifier) {
                 auto dir = QFileDialog::getExistingDirectory(this, "Add directory", directory);
                 if (!dir.isEmpty()) {
                     directory = QDir(dir).absolutePath();
@@ -1004,13 +1393,8 @@ class Hippo : public Window {
                 removeSectionOrTrash();
             else if (view == 2)
                 browse(QDir(directory).absoluteFilePath(".."));
-            else if (!list().isEmpty()) {
-                if (view == 1)
-                    favouriteSongs.remove(list()[selected]);
-                list().removeAt(selected);
-                moveFrom = -1;
-                select(selected);
-            }
+            else
+                deleteSelection();
             break;
         case 13:
             program(right);
@@ -1026,31 +1410,49 @@ class Hippo : public Window {
                     queue.insert(selected + 1, dividerPrefix + label);
                     if (source == 0 && current > selected)
                         ++current;
-                    moveFrom = -1;
+                    markedRows.clear();
                     select(selected + 1);
                 }
                 break;
             }
-            if (moveFrom >= 0 && moveFrom < list().size()) {
-                list().move(moveFrom, selected);
-                moveFrom = -1;
-            } else
-                moveFrom = selected;
+            if (!markedRows.isEmpty()) {
+                QList<int> rows;
+                for (int r : markedRows)
+                    if (r >= 0 && r < list().size() && !rows.contains(r))
+                        rows << r;
+                std::sort(rows.begin(), rows.end());
+                markedRows.clear();
+                if (rows.isEmpty())
+                    break;
+                if (rows.size() == 1) {
+                    const int from = rows.first();
+                    const int to = qBound(0, selected, int(list().size()) - 1);
+                    if (from != to)
+                        list().move(from, to);
+                    selection.clear();
+                    selection.insert(to);
+                    selected = selectionAnchor = to;
+                    ensureCursorVisible();
+                    update();
+                } else {
+                    int before = 0;
+                    for (int r : rows)
+                        if (r < selected)
+                            ++before;
+                    const int insertAt =
+                        qBound(0, selected - before, int(list().size() - rows.size()));
+                    moveRows(rows, insertAt, 0);
+                }
+            } else {
+                markedRows = actionRows();
+                update();
+            }
             break;
         case 15:
             if (right)
                 find();
-            else if (view != 2) {
-                auto &entries = list();
-                int first = 0;
-                for (int j = 0; j <= entries.size(); ++j) {
-                    if (j < entries.size() && !divider(entries[j]))
-                        continue;
-                    std::sort(entries.begin() + first, entries.begin() + j, byName);
-                    first = j + 1;
-                }
-                moveFrom = -1;
-            }
+            else
+                sortList();
             break;
         case 16:
             if (right)
@@ -1109,6 +1511,10 @@ class Hippo : public Window {
             const QString info = audio.streamSubtitle.isEmpty() ? "Live stream" : audio.streamSubtitle;
             second = (audio.paused ? "Paused  " : "") + info + "  " + clockText(audio.position);
         }
+        if (!markedRows.isEmpty())
+            second = QString("%1 marked  M: move").arg(markedRows.size());
+        else if (selection.size() > 1)
+            second = QString("%1 selected").arg(selection.size());
         if (!audio.error.isEmpty()) {
             first = "Playback error";
             second = audio.error;
@@ -1145,7 +1551,8 @@ class Hippo : public Window {
             gadget(
                 p, {x, i < 10 ? transportY : toolsY, width, 13}, i < 10 ? "" : labels[i - 10], hints[i],
                 [this, i](bool r) { action(i, r); },
-                (i == 7 && audio.paused) || (i == 14 && moveFrom >= 0), alternateAction(i));
+                (i == 7 && audio.paused) || (i == 14 && !markedRows.isEmpty()),
+                alternateAction(i));
             if (i < 10) {
                 p.setPen(black);
                 for (int y = 0; y < 9; y++)
@@ -1195,9 +1602,11 @@ class Hippo : public Window {
         scrollId = gadgets.size();
         gadgets.append({bar, "Scroll", {}});
         sliderFrame(p, bar);
-        // Loading a track inserts a seek row; keep the selection in the shorter viewport.
-        top = qBound(0, std::max(top, selected - rows() + 1),
-                     std::max(0, int(list().size()) - rows()));
+        // Loading a track inserts a seek row; keep the selection in the shorter
+        // viewport, except while an internal drag is auto-scrolling.
+        if (!listDragging)
+            top = qBound(0, std::max(top, selected - rows() + 1),
+                         std::max(0, int(list().size()) - rows()));
         int knob =
             qBound(6, int((bar.height() - 4) * rows() / std::max<qsizetype>(rows(), list().size())),
                    bar.height() - 4);
@@ -1214,19 +1623,28 @@ class Hippo : public Window {
                 label = "-- " + file.mid(dividerPrefix.size()) + " --";
             if (view == 2 && QFileInfo(file).isDir())
                 label = (j == 0 && !QDir(directory).isRoot()) ? "[..]" : "[" + label + "]";
-            if (j == selected)
+            const bool rowSelected = selection.contains(j);
+            if (rowSelected) {
                 p.fillRect(31, y - 1, w - 40, 9, blue);
-            text(p, 31, y,
-                 (file == playing             ? ">"
-                  : favourites.contains(file) ? "*"
-                                              : " ") +
-                     label.left((w - 48) / 8),
-                 j == selected ? white : black);
-            gadgets.append({{30, y - 1, w - 40, 9}, file, [this, j](bool right) {
-                                select(j);
-                                if (right)
-                                    favourite();
-                            }});
+            } else if (j == selected) {
+                p.fillRect(31, y - 1, w - 40, 1, blue);
+                p.fillRect(31, y + 7, w - 40, 1, blue);
+                p.fillRect(31, y - 1, 1, 9, blue);
+                p.fillRect(w - 10, y - 1, 1, 9, blue);
+            }
+            const QChar marker = file == playing             ? QChar('>')
+                                 : markedRows.contains(j)     ? QChar('M')
+                                 : favourites.contains(file)  ? QChar('*')
+                                                              : QChar(' ');
+            text(p, 31, y, QString(marker) + label.left((w - 48) / 8),
+                 rowSelected ? white : black);
+            gadgets.append({{30, y - 1, w - 40, 9}, file, {}});
+        }
+        if (listDragging && dragGap >= top && dragGap <= top + rows() &&
+            dragGap <= list().size()) {
+            const int gy = y0 + 1 + (dragGap - top) * 9 - 1;
+            if (gy >= y0 && gy < h - 4)
+                p.fillRect(30, gy, w - 40, 2, blue);
         }
         if (list().isEmpty() && view == 0) {
             p.drawImage(pane.x() + (pane.width() - logo.width()) / 2,
@@ -1414,6 +1832,8 @@ class Hippo : public Window {
             update();
         };
         connect(&timer, &QTimer::timeout, this, [this] {
+            if (listDragging)
+                autoScrollListDrag();
             if (advance)
                 step(1, true);
             if (!allowResize && height() != qCeil((listY() + 3) * scale))
@@ -1477,14 +1897,179 @@ class Hippo : public Window {
         save();
         QApplication::quit();
     }
-    void mouseDoubleClickEvent(QMouseEvent *e) override {
-        auto pos = pixel(e->position());
-        if (pos.y() > listY() && pos.x() >= 30) {
-            int i = (pos.y() - listY() - 1) / 9 + top;
-            if (i < list().size()) {
-                select(i);
-                play();
+    bool listPanePoint(QPointF pos, int *row = nullptr) const {
+        if (row)
+            *row = -1;
+        if (!allowResize)
+            return false;
+        const QPoint pt = pixel(pos);
+        const int w = qFloor(width() / scale), h = qFloor(height() / scale), y0 = listY();
+        if (pt.x() < 29 || pt.x() >= w - 7 || pt.y() < y0 || pt.y() >= h - 4)
+            return false;
+        if (row) {
+            if (pt.x() < 30 || pt.x() >= w - 10)
+                return false;
+            const int rel = pt.y() - (y0 + 1);
+            if (rel < 0)
+                return false;
+            const int slot = rel / 9;
+            if (slot < 0 || slot >= rows())
+                return false;
+            const int index = top + slot;
+            if (index < 0 || index >= list().size())
+                return false;
+            *row = index;
+        }
+        return true;
+    }
+    void updateDragGap(QPoint pt) {
+        if (!listDragging)
+            return;
+        const int y0 = listY();
+        const double pos = (pt.y() - (y0 + 1)) / 9.0;
+        const int gapSlot = int(std::floor(pos + 0.5));
+        dragGap = qBound(0, top + qBound(0, gapSlot, rows()), std::max(0, int(list().size())));
+    }
+    void autoScrollListDrag() {
+        if (!listDragging)
+            return;
+        const int h = qFloor(height() / scale), y0 = listY();
+        const int topEdge = y0 + 1 + 9;
+        const int bottomEdge = h - 6 - 9;
+        bool changed = false;
+        if (lastDragPoint.y() < topEdge && top > 0) {
+            --top;
+            changed = true;
+        } else if (lastDragPoint.y() >= bottomEdge && top + rows() < list().size()) {
+            ++top;
+            changed = true;
+        }
+        if (changed) {
+            top = qBound(0, top, std::max(0, int(list().size()) - rows()));
+            updateDragGap(lastDragPoint);
+            update();
+        }
+    }
+    void cancelListInteraction() {
+        listDragging = false;
+        dragRows.clear();
+        dragGap = -1;
+        listPressButton = Qt::NoButton;
+        listPressRow = -1;
+    }
+    void finalizeListDrop(QPointF pos) {
+        updateDragGap(pixel(pos));
+        const auto rows = dragRows;
+        const int gap = dragGap;
+        const int pressed = listPressRow;
+        cancelListInteraction();
+        if (rows.isEmpty() || gap < 0) {
+            update();
+            return;
+        }
+        int before = 0;
+        for (int r : rows)
+            if (r < gap)
+                ++before;
+        const int insertAt =
+            qBound(0, gap - before, std::max(0, int(list().size() - rows.size())));
+        moveRows(rows, insertAt, std::max(0, int(rows.indexOf(pressed))));
+    }
+    void mousePressEvent(QMouseEvent *e) override {
+        int row = -1;
+        const QPointF pos = e->position();
+        if (listPanePoint(pos, &row)) {
+            held = -1;
+            listPressRow = row;
+            listPressButton = e->button();
+            listPressPos = pixel(pos);
+            listDragging = false;
+            dragRows.clear();
+            dragGap = -1;
+            if (e->button() == Qt::LeftButton) {
+                handleRowSelect(row, e->modifiers());
+            } else if (e->button() == Qt::RightButton) {
+                if (!selection.contains(row))
+                    select(row);
+                else
+                    setCursorKeepSelection(row);
+                update();
             }
+            return;
+        }
+        if (listPanePoint(pos)) {
+            if (e->button() == Qt::LeftButton) {
+                held = -1;
+                if (!selection.isEmpty()) {
+                    selection.clear();
+                    update();
+                }
+                return;
+            }
+            if (e->button() == Qt::RightButton) {
+                held = -1;
+                viewPopup();
+                return;
+            }
+        }
+        Window::mousePressEvent(e);
+    }
+    void mouseMoveEvent(QMouseEvent *e) override {
+        if (listPressButton == Qt::LeftButton) {
+            const QPoint pt = pixel(e->position());
+            if (!listDragging && (pt - listPressPos).manhattanLength() >= 4 &&
+                listPressRow >= 0 && listPressRow < list().size() &&
+                selection.contains(listPressRow)) {
+                dragRows = selectedRows();
+                if (dragRows.isEmpty())
+                    dragRows << listPressRow;
+                listDragging = true;
+                lastDragPoint = pt;
+                updateDragGap(pt);
+                update();
+            }
+            if (listDragging) {
+                lastDragPoint = pt;
+                updateDragGap(pt);
+                update();
+                return;
+            }
+        }
+        if (listPressButton == Qt::RightButton)
+            return;
+        Window::mouseMoveEvent(e);
+    }
+    void mouseReleaseEvent(QMouseEvent *e) override {
+        if (listPressButton != Qt::NoButton) {
+            const auto button = listPressButton;
+            const int pressed = listPressRow;
+            if (listDragging) {
+                if (button == Qt::LeftButton && e->button() == Qt::LeftButton)
+                    finalizeListDrop(e->position());
+                else {
+                    cancelListInteraction();
+                    update();
+                }
+                return;
+            }
+            int row = -1;
+            const bool onRow = listPanePoint(e->position(), &row);
+            cancelListInteraction();
+            if (button == Qt::RightButton && e->button() == Qt::RightButton && onRow &&
+                row == pressed)
+                favourite();
+            update();
+            return;
+        }
+        Window::mouseReleaseEvent(e);
+    }
+    void mouseDoubleClickEvent(QMouseEvent *e) override {
+        int row = -1;
+        if (e->button() == Qt::LeftButton && listPanePoint(e->position(), &row)) {
+            cancelListInteraction();
+            held = -1;
+            select(row);
+            play();
             return;
         }
         Window::mouseDoubleClickEvent(e);
@@ -1504,14 +2089,22 @@ class Hippo : public Window {
         e->acceptProposedAction();
     }
     void keyPressEvent(QKeyEvent *e) override {
-        bool ctrl = e->modifiers() & Qt::ControlModifier,
-             shift = e->modifiers() & Qt::ShiftModifier;
+        const bool ctrl = e->modifiers() & Qt::ControlModifier,
+                   shift = e->modifiers() & Qt::ShiftModifier,
+                   alt = e->modifiers() & Qt::AltModifier;
         switch (e->key()) {
         case Qt::Key_Return:
         case Qt::Key_Enter:
             play();
             break;
         case Qt::Key_Space:
+            if (ctrl)
+                toggleCursorRow();
+            else if (audio.file.isEmpty())
+                play();
+            else
+                audio.pause();
+            break;
         case Qt::Key_MediaPlay:
         case Qt::Key_MediaTogglePlayPause:
             if (audio.file.isEmpty())
@@ -1520,22 +2113,44 @@ class Hippo : public Window {
                 audio.pause();
             break;
         case Qt::Key_Up:
-            select(selected - 1);
+            if (alt)
+                nudgeSelection(-1);
+            else if (shift)
+                extendSelectionTo(selected - 1);
+            else
+                select(selected - 1);
             break;
         case Qt::Key_Down:
-            select(selected + 1);
+            if (alt)
+                nudgeSelection(1);
+            else if (shift)
+                extendSelectionTo(selected + 1);
+            else
+                select(selected + 1);
             break;
         case Qt::Key_Home:
-            select(0);
+            if (shift)
+                extendSelectionTo(0);
+            else
+                select(0);
             break;
         case Qt::Key_End:
-            select(list().size() - 1);
+            if (shift)
+                extendSelectionTo(list().size() - 1);
+            else
+                select(list().size() - 1);
             break;
         case Qt::Key_PageUp:
-            select(selected - rows());
+            if (shift)
+                extendSelectionTo(selected - rows());
+            else
+                select(selected - rows());
             break;
         case Qt::Key_PageDown:
-            select(selected + rows());
+            if (shift)
+                extendSelectionTo(selected + rows());
+            else
+                select(selected + rows());
             break;
         case Qt::Key_Left:
             action(shift || audio.songs <= 1 ? 2 : 1);
@@ -1587,16 +2202,34 @@ class Hippo : public Window {
             action(10);
             break;
         case Qt::Key_I:
-            action(9);
+            if (ctrl)
+                invertSelection();
+            else
+                action(9);
             break;
         case Qt::Key_P:
             program(false);
             break;
         case Qt::Key_A:
-            action(11);
+            if (ctrl) {
+                if (shift)
+                    selectNoneRows();
+                else
+                    selectAllRows();
+            } else
+                action(11);
             break;
         case Qt::Key_Delete:
         case Qt::Key_Backspace:
+            if (ctrl && shift) {
+                if (view == 0)
+                    clearQueue();
+            } else if (ctrl) {
+                if (view == 0)
+                    cropToSelection();
+            } else
+                action(12);
+            break;
         case Qt::Key_D:
             action(12);
             break;
@@ -1632,6 +2265,12 @@ class Hippo : public Window {
                 saveModule();
             break;
         case Qt::Key_Escape:
+            if (listDragging || listPressButton != Qt::NoButton) {
+                cancelListInteraction();
+                update();
+            } else
+                action(8);
+            break;
         case Qt::Key_MediaStop:
             action(8);
             break;

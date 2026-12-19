@@ -65,14 +65,14 @@ In the built-in file browser, **Add** on a real folder scans and appends its mus
 | `,` / `.` | Seek back / forward 10 seconds. Right-click Forward to skip a minute |
 | Play | Play the selected item; right-click to play a random track. O opens files |
 | New / N | Replace the list and play; right-click New to clear |
-| Add / A | Append files, or copy a selection from another view. Right-click to insert after the selection; Shift+Add adds a folder recursively |
-| Del / D | Remove from the list, or go up a folder in the browser. Right-click in the main list to request moving a local file to Trash, or removing a divider and its section from the playlist |
+| Add / A | Append files, or copy all selected tracks from another view. Right-click to insert after the selection; Shift+Add adds a folder recursively |
+| Del / D | Remove all selected rows, or go up a folder in the browser. Ctrl+Del crops the main playlist to the selection; Ctrl+Shift+Del clears the main playlist. Right-click Del to request moving the cursor file to Trash, or removing a divider and its section |
 | Prg | Load M3U, M3U8 or PLS; right-click to save M3U. P loads, W saves |
-| M | Mark item, select destination, press M again to move. Right-click to add a playlist divider |
-| S | Sort; right-click or F to find, Shift+F for next match |
+| M | Mark all selected rows, select the destination, press M again to move them as a block. Right-click to add a playlist divider |
+| S | Sort by filename; right-click or F to find, Shift+F for next match |
 | Pr / R | Preferences; right-click Pr to hide or restore the list |
 | i / I | Information and sample names; scroll with the mouse wheel. Right-click for About |
-| Shift+M | Cycle playlist, favourites, file browser and search results. Right-click the icon above the scrollbar to choose a view |
+| Shift+M | Cycle playlist, favourites, file browser and search results. Right-click the icon above the scrollbar (or right-click empty space in the list) for the list menu |
 | Ctrl+F / right-click row | Toggle favourite; stores the active subsong |
 | Ctrl+S or Ctrl+M | Search Modland by artist or title. Enter plays, A adds, Ctrl+G saves a local copy |
 | Ctrl+U | Open an HTTP(S) audio stream |
@@ -80,6 +80,36 @@ In the built-in file browser, **Add** on a real folder scans and appends its mus
 | Ctrl+Q | Save settings and quit |
 
 The folded upper-right corner on a button indicates a right-click action. Hover over it for details.
+
+### Playlist selection and ordering
+
+The playlist supports Winamp-style multi-selection across the main playlist, favourites and search results. The built-in file browser keeps single-row selection for folder navigation.
+
+- **Click** selects one row. **Ctrl/Cmd+click** toggles one row without clearing the others. **Shift+click** selects a contiguous range from the anchor row.
+- **Shift+Up/Down**, **Shift+Home/End** and **Shift+Page Up/Page Down** extend the selection from the anchor.
+- **Ctrl+A** selects all rows, **Ctrl+I** inverts the selection, **Ctrl+Shift+A** selects none, and **Ctrl+Space** toggles the cursor row.
+- **Up/Down**, **Home/End** and **Page Up/Page Down** move the cursor and collapse the selection to one row.
+- **Delete**, **Backspace** and **D** remove every selected row (or go up a folder in the browser).
+- **Ctrl+Delete** crops the main playlist to the selected rows; **Ctrl+Shift+Delete** clears the main playlist.
+- The display line shows `<n> selected` while multiple rows are selected, and `<n> marked  M: move` while an M move is pending.
+
+#### Moving selected tracks
+
+- **Alt+Up** and **Alt+Down** move every selected row one slot up or down in sync. Selected rows keep their relative order, unselected rows keep theirs, and the selection follows the moved rows. For example, selecting rows 2, 5 and 7 in `A B C D E F G H I` and pressing **Alt+Down** gives `A C B D F E H G I`; pressing **Alt+Up** restores the original order. A contiguous block shifts together across the next unselected row. If any selected row would cross the start or end of the list, the whole move is skipped so the selection stays in sync.
+- **Drag selected rows** up or down to move them together. A blue insertion line marks the drop position. Moving the pointer near the top or bottom edge auto-scrolls the list. The moved block stays selected and keeps its order; playback continues unaffected.
+- **Marking with M** remains available: press **M** (or click the M button) to mark all selected rows, move the cursor to the destination row, then press **M** again to insert the marked rows as a contiguous block. Marked source rows show `M` in the left margin and the M button is highlighted while marking. For a single marked track the original single-item move is preserved. Right-clicking M still adds a playlist divider.
+- Drag-and-drop of files or folders from the desktop still appends them normally; it is separate from row reordering.
+
+#### List menu
+
+Right-click the list-view icon above the scrollbar, or right-click empty space in the list, to open the list menu. Besides choosing the main list, favourites, file browser or search view, it offers:
+
+- Select all, select none and invert selection.
+- Move selected up/down.
+- Remove selected, crop to selection, remove duplicate tracks and clear the playlist.
+- Reverse order, randomize order and sort by filename.
+
+Right-clicking a track row still toggles it as a favourite, including while multiple rows are selected.
 
 HippoPlayer remembers each window's position and restores it on the next launch when it is still on a connected screen. On Wayland desktops that provide XWayland, HippoPlayer uses the X11 backend automatically so window positions and the depth gadget work. Set `HIPPO_NATIVE_WAYLAND=1` to force native Wayland; there the compositor controls top-level positions and the depth gadget cannot lower windows, so it does nothing rather than minimize. `1`–`4` toggle the visualisers from any HippoPlayer window, including active scopes, preferences and information.
 
@@ -107,12 +137,12 @@ The Furnace engine is a large part of the build; compiling it takes a few minute
 - **macOS DMG:** install Qt 6.8.3 with the Qt Online Installer (the macOS package is universal) and make its Qt root available as `QT_ROOT_DIR` (for example `<Qt install>/6.8.3/macos`). CMake and Ninja are included with the Xcode command-line tools or can be installed separately. Run `bash packaging/macos/build-deps.sh` to download and build static libarchive, libopenmpt and Game Music Emu plus a local shared libsidplayfp 2.16.1 for the current architecture with a macOS 14.0 deployment target. Then configure with `-G Ninja -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR;$PWD/build/macos-deps"`, build, and run `bash packaging/macos/package.sh`. The script runs `macdeployqt`, copies Qt, its plugins and FFmpeg into `HippoPlayer.app`, checks that no dylib points outside the bundle, ad-hoc signs it and builds the DMG. Building the support libraries from source avoids Homebrew, whose current Intel formula updates no longer ship macOS bottles. The resulting DMG targets macOS 14 or newer.
 - **Windows portable ZIP:** build in an MSYS2 UCRT64 shell with `git zip mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,qt6-base,qt6-multimedia,qt6-multimedia-ffmpeg,libarchive,libopenmpt,libgme,libsidplayfp,zlib}`. Run `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$MINGW_PREFIX"`, `cmake --build build --parallel`, then `bash packaging/windows/package.sh`. The script runs `windeployqt`, copies the remaining UCRT64 DLLs and adds `qt.conf` so the folder runs without MSYS2 installed.
 
-Linux also gets a `.desktop` launcher, icon and MPRIS media controls. macOS and Windows have their own window management; MPRIS is Linux-only, and system media-control integration is not yet available there. The GitHub release workflow runs on Ubuntu 22.04, macOS 15 (arm64 and Intel) and Windows Server 2022 (MSYS2 UCRT64). Pushing a tag such as `v1.0.2` publishes the AppImage, both DMGs and the ZIP in a GitHub Release.
+Linux also gets a `.desktop` launcher, icon and MPRIS media controls. macOS and Windows have their own window management; MPRIS is Linux-only, and system media-control integration is not yet available there. The GitHub release workflow runs on Ubuntu 22.04, macOS 15 (arm64 and Intel) and Windows Server 2022 (MSYS2 UCRT64). Pushing a tag such as `v1.0.3` publishes the AppImage, both DMGs and the ZIP in a GitHub Release.
 
 ## Compatibility
 
 - Qt Multimedia: MP3, Ogg Vorbis, AAC/M4A, FLAC, Opus, WAV and other codecs provided by the system backend.
-- libopenmpt: MOD, XM, S3M, IT, MED, OctaMED (`.med`, `.mmd0`–`.mmd3`), Oktalyzer (`.okt`, `.okta`), X-Tracker DMF and other supported tracker formats, including Amiga-style `mod.name` filenames. PatternScope and per-channel meters use the module's playback state.
+- libopenmpt: MOD, XM, S3M, IT, MED, OctaMED (`.med`, `.mmd0`–`.mmd3`), Oktalyzer (`.okt`, `.okta`, or any file beginning with `OKTASONG` regardless of extension), X-Tracker DMF and other supported tracker formats, including Amiga-style `mod.name` filenames. PatternScope and per-channel meters use the module's playback state.
 - DefleMask DMF: detected by file signature (raw or zlib-compressed) and played in real time by the embedded Furnace engine. Truncated zlib checksums and a missing byte inside sample data are repaired when the music data can be recovered. Seeking and waveform/spectrum scopes work; PatternScope is not available. Playback may differ slightly from DefleMask.
 - FamiTracker FTM: FamiTracker and Dn-FamiTracker modules (raw or zlib-compressed signatures) stream in real time through the embedded Furnace engine. Files without a FamiTracker signature are rejected. Waveform/spectrum scopes and seeking work; PatternScope is not available.
 - Furnace modules: native `.fur` modules (raw or zlib-compressed) stream through the same embedded Furnace engine, including title, system, author, duration, seeking and waveform/spectrum scopes. PatternScope is not available.

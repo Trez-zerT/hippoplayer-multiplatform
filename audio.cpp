@@ -54,6 +54,11 @@ struct Sid {
         : tune(std::make_unique<SidTune>(QFile::encodeName(path).constData())) {}
 };
 #endif
+static bool isOktalyzerFile(const QString &path) {
+    QFile file(path);
+    return file.open(QFile::ReadOnly) && file.read(8) == QByteArrayLiteral("OKTASONG");
+}
+
 bool isModule(const QFileInfo &file) {
     static const auto extensions = openmpt::get_supported_extensions();
     // libopenmpt loads these by content, but its extension list only advertises
@@ -65,6 +70,10 @@ bool isModule(const QFileInfo &file) {
     };
     const auto suffix = file.suffix().toLower();
     if (has(suffix) || aliases.contains(suffix))
+        return true;
+    // Oktalyzer's OKTASONG signature identifies the format regardless of the
+    // filename extension, including files with no extension or a misleading one.
+    if (file.exists() && file.isFile() && isOktalyzerFile(file.absoluteFilePath()))
         return true;
     // Amiga files may use mod.title instead of title.mod. Don't mistake
     // cover art or an ordinary audio file named e.g. "it.mp3" for a module.
@@ -865,11 +874,13 @@ void Audio::play(QString path, int sub) {
     QFileInfo fi(path);
     QString ext = fi.suffix().toLower();
     bool remote = path.startsWith("http://") || path.startsWith("https://");
-    bool chip = QString("ay gbs gym hes kss nsf nsfe sap spc vgm vgz").split(' ').contains(ext);
-    bool tracker = isModule(fi);
+    const bool oktalyzer = !remote && isOktalyzerFile(path);
+    bool chip = !oktalyzer &&
+                QString("ay gbs gym hes kss nsf nsfe sap spc vgm vgz").split(' ').contains(ext);
+    bool tracker = oktalyzer || isModule(fi);
     const bool defle = ext == "dmf" && !remote && isDefleMaskFile(path);
     const bool fami = ext == "ftm" && !remote && isFamiTrackerFile(path);
-    const bool furn = ext == "fur" && !remote;
+    const bool furn = ext == "fur" && !remote && !oktalyzer;
     if (defle || fami || furn) {
         QByteArray data;
         if (defle) {
@@ -902,11 +913,11 @@ void Audio::play(QString path, int sub) {
         startTracker(format, engine.release(), nullptr, nullptr, nullptr);
         return;
     }
-    if (ext == "ftm" && !remote)
+    if (ext == "ftm" && !remote && !oktalyzer)
         return fail("Not a valid FamiTracker module");
 #ifdef WITH_SID
-    const bool c64mus = ext == "mus" && !remote && isC64SidplayerMus(path);
-    if (ext == "sid" || ext == "rsid" || c64mus)
+    const bool c64mus = !oktalyzer && ext == "mus" && !remote && isC64SidplayerMus(path);
+    if (!oktalyzer && (ext == "sid" || ext == "rsid" || c64mus))
         chip = true;
 #endif
     if (remote || (!chip && !tracker)) {
@@ -934,7 +945,7 @@ void Audio::play(QString path, int sub) {
     auto data = f.readAll();
     try {
 #ifdef WITH_SID
-        if (ext == "sid" || ext == "rsid" || c64mus) {
+        if (!oktalyzer && (ext == "sid" || ext == "rsid" || c64mus)) {
             // File-based loading lets Stereo Sidplayer pair a .mus with its
             // companion .str file. Fall back to the in-memory single file if
             // the native path cannot be opened.

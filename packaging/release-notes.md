@@ -1,3 +1,11 @@
+## What's new in 1.0.3
+
+- Added Winamp-style playlist management: multi-selection with Ctrl/Cmd+click, Shift+click, Shift+arrows, Ctrl+A, Ctrl+I, Ctrl+Shift+A and Ctrl+Space.
+- Added synchronized **Alt+Up / Alt+Down** nudging for all selected rows, drag-and-drop block reordering with an insertion line and edge auto-scroll, and multi-row **M** mark-and-move.
+- Added multi-row delete, Ctrl+Del crop, Ctrl+Shift+Del clear, and an extended list menu with selection commands, remove duplicates, reverse, randomize and sort.
+- Oktalyzer files are now recognized by their `OKTASONG` header regardless of filename extension, including files with no extension.
+- Added the full playlist-management documentation to the user guide.
+
 ## What's new in 1.0.2
 
 - Added Oktalyzer (`.okta`, `.okt`), OctaMED (`.mmd0`–`.mmd3`), RealSID (`.rsid`) and native Furnace (`.fur`) playback.
