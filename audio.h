@@ -27,6 +27,7 @@
 #include <QTimer>
 #include <QFileInfo>
 #include "furnace_backend.h"
+#include "streaminfo.h"
 #include <libopenmpt/libopenmpt.hpp>
 #include <gme/gme.h>
 #ifdef WITH_SID
@@ -57,6 +58,7 @@ class Audio : public QObject {
     QIODevice *device = nullptr;
     bool draining = false;
     std::unique_ptr<FurnaceBackend> furnace;
+    StreamInfo streamInfo;
     void feed();
     void samples(const short *pcm, int count);
     void fail(QString why);
@@ -65,10 +67,10 @@ class Audio : public QObject {
   public:
     std::unique_ptr<openmpt::module> mod;
     std::function<void()> finished;
-    QString file, description, title, error;
+    QString file, description, title, error, streamSubtitle;
     int song = 0, songs = 1, volume = 80;
     qint64 position = 0, duration = 0;
-    bool paused = false, amiga = true;
+    bool paused = false, amiga = true, streaming = false;
     std::array<short, 2048> pcm{};
     Audio();
     void play(QString path, int sub = 0);

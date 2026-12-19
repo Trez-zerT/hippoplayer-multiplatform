@@ -96,6 +96,14 @@ int main(int argc,char**argv){
  hip.prefs.hide();
  hip.info.positionRestored=true;hip.info.move(140,95);hip.info.saveWindowState();hip.info.move(0,0);hip.info.restoreWindowState();
  if(hip.info.pos()!=QPoint(140,95)){fprintf(stderr,"window position restore failed: %d,%d\n",hip.info.pos().x(),hip.info.pos().y());failures++;}
+ // 1-4 must toggle scopes even when an auxiliary window has focus.
+ hip.scopes[0].show();QTest::qWait(40);
+ bool spectrumWasVisible=hip.scopes[2].isVisible();
+ QTest::keyClick(&hip.scopes[0],Qt::Key_3);
+ bool toggled=hip.scopes[2].isVisible()!=spectrumWasVisible;
+ QTest::keyClick(&hip.scopes[0],Qt::Key_3);
+ if(!toggled||hip.scopes[2].isVisible()!=spectrumWasVisible){fprintf(stderr,"scope hotkey from auxiliary window failed\n");failures++;}
+ hip.scopes[0].hide();
  // The folded corner extends through the last column of the button's bevel.
  auto rightClick = [&](int x, int y) {
      hip.repaint();

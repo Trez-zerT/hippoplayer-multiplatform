@@ -55,7 +55,7 @@ find_path(MPT_INCLUDE libopenmpt/libopenmpt.hpp REQUIRED)
 find_library(MPT openmpt REQUIRED)
 find_path(GME_INCLUDE gme/gme.h REQUIRED)
 find_library(GME gme REQUIRED)
-add_executable(hippo WIN32 MACOSX_BUNDLE main.cpp audio.cpp modland.cpp furnace_backend.cpp)
+add_executable(hippo WIN32 MACOSX_BUNDLE main.cpp audio.cpp modland.cpp furnace_backend.cpp streaminfo.cpp)
 target_include_directories(hippo PRIVATE ${MPT_INCLUDE} ${GME_INCLUDE}
     ${FURNACE_DIR}/src ${FURNACE_DIR}/src/engine ${FURNACE_DIR}/src/audio)
 target_link_libraries(hippo PRIVATE Qt6::Widgets Qt6::Multimedia Qt6::Network Qt6::Concurrent

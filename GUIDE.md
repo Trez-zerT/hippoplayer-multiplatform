@@ -30,7 +30,9 @@ Drop music onto the player. Double-click a row or press Enter to play it. A sing
 
 The folded upper-right corner on a button indicates a right-click action. Hover over it for details.
 
-HippoPlayer remembers each window's position and restores it on the next launch when the display server allows apps to place windows. On Wayland the compositor controls top-level positions, so it may center windows again. Wayland also does not let apps lower windows behind other applications, so the depth gadget cannot send a window to the back there; it does nothing rather than minimize. Running with `QT_QPA_PLATFORM=xcb hippo` uses XWayland, where the depth gadget works.
+HippoPlayer remembers each window's position and restores it on the next launch when it is still on a connected screen. On Wayland desktops that provide XWayland, HippoPlayer uses the X11 backend automatically so window positions and the depth gadget work. Set `HIPPO_NATIVE_WAYLAND=1` to force native Wayland; there the compositor controls top-level positions and the depth gadget cannot lower windows, so it does nothing rather than minimize. `1`–`4` toggle the visualisers from any HippoPlayer window, including active scopes, preferences and information.
+
+Internet radio streams show the current track title and station name in the player instead of the URL. Open **i** for station, genre, bitrate, codec and stream URL details. Streams without SHOUTcast/ICEcast metadata fall back to the hostname.
 
 **Once** stops at the end of the list. **Loop** wraps, **Song** repeats the current song, **Rand** picks another item. Click the mode button to cycle, or right-click to cycle backwards. The first Modland search downloads an index (about 6 MB), cached for a week. Matching paths must contain all entered words; results are limited to 2,000. Played modules are cached under the Qt user cache directory.
 

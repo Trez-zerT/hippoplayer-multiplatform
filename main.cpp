@@ -172,6 +172,9 @@ class Window : public QWidget {
             restoreWindowState();
         }
         QWidget::showEvent(e);
+        // Re-apply after the window is mapped so X11 window managers use the
+        // restored position rather than their default placement policy.
+        QTimer::singleShot(0, this, [this] { restoreWindowState(); });
     }
     void hideEvent(QHideEvent *e) override {
         saveWindowState();
@@ -932,6 +935,12 @@ class Hippo : public Window {
             second = catalogue.status;
         if (!download.status.isEmpty())
             second = download.status;
+        if (audio.streaming) {
+            if (!audio.title.isEmpty())
+                first = audio.title;
+            const QString info = audio.streamSubtitle.isEmpty() ? "Live stream" : audio.streamSubtitle;
+            second = (audio.paused ? "Paused  " : "") + info + "  " + clockText(audio.position);
+        }
         if (!audio.error.isEmpty()) {
             first = "Playback error";
             second = audio.error;
@@ -1113,7 +1122,10 @@ class Hippo : public Window {
                   << "A: Add    Space: Pause" << "F: Find   I: Info   R: Prefs"
                   << "1-4: Toggle scopes" << "Shift+M: Cycle lists" << "Ctrl+F: Favourite"
                   << "Ctrl+U: Stream" << "Ctrl+S: Modland search";
-        else
+        else if (audio.streaming) {
+            lines << (audio.title.isEmpty() ? QString("Live stream") : audio.title)
+                  << audio.streamSubtitle << "" << audio.description.split('\n');
+        } else
             lines << nameOf(playing) << audio.title
                   << QString("Subsong %1 / %2").arg(audio.song + 1).arg(audio.songs)
                   << audio.description.split('\n');
@@ -1189,6 +1201,7 @@ class Hippo : public Window {
     Hippo() : Window("HippoPlayer") {
         hasZoomButton = true;
         setAcceptDrops(true);
+        qApp->installEventFilter(this);
 #ifdef WITH_MPRIS
         auto keys = new MediaKeys(this, audio);
         keys->action = [this](int n) {
@@ -1242,7 +1255,7 @@ class Hippo : public Window {
             if (!allowResize && height() != qCeil((listY() + 3) * scale))
                 setFixedHeight(qCeil((listY() + 3) * scale));
             caption = clockText(audio.position);
-            if (!audio.file.isEmpty())
+            if (!audio.file.isEmpty() && !audio.streaming)
                 caption += " / " +
                            (audio.duration ? clockText(audio.duration) : "--:--");
             update();
@@ -1255,6 +1268,27 @@ class Hippo : public Window {
                     s.update();
         });
         timer.start(33);
+    }
+    bool eventFilter(QObject *watched, QEvent *event) override {
+        if (event->type() == QEvent::KeyPress) {
+            auto *key = static_cast<QKeyEvent *>(event);
+            const auto blocked = Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier;
+            if (key->key() >= Qt::Key_1 && key->key() <= Qt::Key_4 &&
+                !(key->modifiers() & blocked)) {
+                auto *widget = qobject_cast<QWidget *>(watched);
+                if (widget) {
+                    QWidget *top = widget->window();
+                    bool auxiliary = top == &info || top == &prefs;
+                    for (auto &scope : scopes)
+                        auxiliary = auxiliary || top == &scope;
+                    if (auxiliary) {
+                        toggle(scopes[key->key() - Qt::Key_1]);
+                        return true;
+                    }
+                }
+            }
+        }
+        return Window::eventFilter(watched, event);
     }
     void save() {
         saveWindowState();
@@ -1445,7 +1479,24 @@ class Hippo : public Window {
     }
 };
 
+// Native Wayland forbids clients from positioning ordinary windows or lowering
+// them. On Wayland desktops that provide XWayland, use its X11 backend so saved
+// window positions and the depth gadget work. HIPPO_NATIVE_WAYLAND=1 opts out.
+static void preferXWaylandForWindowManagement() {
+    if (!qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM") || qEnvironmentVariableIsSet("HIPPO_NATIVE_WAYLAND"))
+        return;
+    if (qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY") || qEnvironmentVariableIsEmpty("DISPLAY"))
+        return;
+    const QString display = qEnvironmentVariable("DISPLAY");
+    if (!display.startsWith(':'))
+        return;
+    const QString number = display.mid(1).section('.', 0, 0);
+    if (!number.isEmpty() && QFileInfo::exists("/tmp/.X11-unix/X" + number))
+        qputenv("QT_QPA_PLATFORM", "xcb");
+}
+
 int main(int argc, char **argv) {
+    preferXWaylandForWindowManagement();
     QApplication app(argc, argv);
     app.setOrganizationName("HippoPlayer");
     app.setApplicationName("HippoPlayer");

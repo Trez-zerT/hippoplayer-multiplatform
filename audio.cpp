@@ -336,7 +336,7 @@ Audio::Audio() {
             duration = d;
     });
     connect(&player, &QMediaPlayer::metaDataChanged, this, [this] {
-        if (sink || file.isEmpty())
+        if (sink || file.isEmpty() || streaming)
             return;
         auto md = player.metaData();
         QStringList lines;
@@ -364,6 +364,47 @@ Audio::Audio() {
     });
     pump.setTimerType(Qt::PreciseTimer);
     connect(&pump, &QTimer::timeout, this, &Audio::feed);
+    streamInfo.updated = [this](const StreamMetadata &m) {
+        if (!streaming)
+            return;
+        if (!m.title.isEmpty())
+            title = m.title;
+        else if (!m.station.isEmpty())
+            title = m.station;
+        QStringList parts;
+        // If there is no now-playing title, the station is already on the
+        // first line; avoid repeating it on the second line.
+        if (!m.title.isEmpty() && !m.station.isEmpty())
+            parts << m.station;
+        QString tech;
+        if (m.bitrate > 0)
+            tech = QString("%1 kbps").arg(m.bitrate);
+        if (!m.codec.isEmpty())
+            tech += (tech.isEmpty() ? "" : " ") + m.codec;
+        if (!tech.isEmpty())
+            parts << tech;
+        streamSubtitle = parts.join(" | ");
+        if (streamSubtitle.isEmpty())
+            streamSubtitle = m.genre;
+        if (streamSubtitle.isEmpty())
+            streamSubtitle = "Live stream";
+
+        QStringList lines;
+        if (!m.title.isEmpty())
+            lines << "Now playing: " + m.title;
+        else
+            lines << "Live stream";
+        if (!m.station.isEmpty())
+            lines << "Station: " + m.station;
+        if (!m.genre.isEmpty())
+            lines << "Genre: " + m.genre;
+        if (!m.description.isEmpty())
+            lines << "About: " + m.description;
+        if (!tech.isEmpty())
+            lines << "Format: " + tech;
+        lines << "URL: " + file;
+        description = lines.join("\n");
+    };
     setVolume(volume);
 }
 
@@ -375,6 +416,9 @@ void Audio::samples(const short *p, int n) {
     std::copy_n(p + n - len, len, pcm.end() - len);
 }
 void Audio::stop() {
+    streamInfo.stop();
+    streaming = false;
+    streamSubtitle.clear();
     pump.stop();
     file.clear();
     player.stop();
@@ -399,6 +443,9 @@ void Audio::stop() {
 }
 void Audio::fail(QString why) {
     error = why.isEmpty() ? "Cannot play this file" : why;
+    streamInfo.stop();
+    streaming = false;
+    streamSubtitle.clear();
     pump.stop();
     file.clear();
     if (finished)
@@ -477,9 +524,15 @@ void Audio::play(QString path, int sub) {
         chip = true;
 #endif
     if (remote || (!chip && !tracker)) {
-        if (remote)
+        if (remote) {
+            const QUrl url(path);
+            streaming = true;
+            title = url.host().isEmpty() ? path : url.host();
+            streamSubtitle = "Live stream";
+            description = "Live stream\nConnecting...\nURL: " + path;
             playMediaFile(path);
-        else {
+            streamInfo.open(path);
+        } else {
             file = path;
             player.setSource(QUrl::fromLocalFile(path));
             if (!file.isEmpty())
