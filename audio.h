@@ -78,7 +78,7 @@ class Audio : public QObject {
   public:
     std::unique_ptr<openmpt::module> mod;
     std::function<void()> finished;
-    QString file, description, title, error, streamSubtitle;
+    QString file, description, title, error, streamSubtitle, displayName;
     int song = 0, songs = 1, volume = 80;
     qint64 position = 0, duration = 0;
     bool paused = false, amiga = true, streaming = false;

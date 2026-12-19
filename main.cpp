@@ -53,7 +53,7 @@
 #include <cstring>
 
 #ifndef HIPPO_VERSION
-#define HIPPO_VERSION "1.0.3"
+#define HIPPO_VERSION "1.0.4"
 #endif
 
 const QColor grey("#aaaaaa"), blue("#6688bb"), black("#000000"), white("#ffffff");
@@ -1149,6 +1149,7 @@ class Hippo : public Window {
         current = index;
         infoTop = 0;
         playing = items(source).value(index);
+        audio.displayName = nameOf(playing);
         int sub = source == 1 ? favouriteSongs.value(playing).toInt() : 0;
         if (playing.startsWith(Modland::base))
             download.fetch(playing, [this, sub](QString path) { audio.play(path, sub); });

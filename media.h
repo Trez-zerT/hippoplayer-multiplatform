@@ -116,7 +116,10 @@ class MediaKeys : public QDBusAbstractAdaptor {
             return {};
         return {{"mpris:trackid", QVariant::fromValue(id())},
                 {"mpris:length", a.duration * 1000},
-                {"xesam:title", a.title.isEmpty() ? QFileInfo(a.file).fileName() : a.title}};
+                {"xesam:title", !a.title.isEmpty()
+                                    ? a.title
+                                    : (!a.displayName.isEmpty() ? a.displayName
+                                                               : QFileInfo(a.file).fileName())}};
     }
     bool yes() const { return true; }
     bool seekable() const { return a.duration > 0; }

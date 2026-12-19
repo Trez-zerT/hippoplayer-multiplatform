@@ -1,3 +1,8 @@
+## What's new in 1.0.4
+
+- Fixed module titles loaded from Modland showing a long hexadecimal cache filename when the module has no embedded title (for example **super mario world overworld v2.ftm**). The player now displays the original Modland track name, and MPRIS reports the same name.
+- Local modules without embedded titles still fall back to their normal filename.
+
 ## What's new in 1.0.3
 
 - Added Winamp-style playlist management: multi-selection with Ctrl/Cmd+click, Shift+click, Shift+arrows, Ctrl+A, Ctrl+I, Ctrl+Shift+A and Ctrl+Space.

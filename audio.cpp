@@ -901,7 +901,9 @@ void Audio::play(QString path, int sub) {
         }
         const QString formatName = defle ? "DefleMask DMF" : fami ? "FamiTracker FTM" : "Furnace module";
         format.setSampleRate(engine->rate());
-        title = engine->title.isEmpty() ? fi.fileName() : engine->title;
+        // Leave title empty when the module has none; the UI falls back to the
+        // original filename, which is important for hash-named Modland cache files.
+        title = engine->title;
         description = formatName + "\nFurnace engine";
         if (!engine->system.isEmpty())
             description += "\nSystem: " + engine->system;
