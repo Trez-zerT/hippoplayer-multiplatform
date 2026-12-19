@@ -32,7 +32,9 @@ fi
 # Fail if any Mach-O file still points at a non-system path outside the bundle.
 STRAY="$(find "$APP" -type f -print0 | while IFS= read -r -d '' file; do
     if file "$file" | grep -q 'Mach-O'; then
-        otool -L "$file" | tail -n +2 | awk '{print $1}'
+        # Load commands are indented; file headers (including the second
+        # header of a universal binary) are not.
+        otool -L "$file" | awk '/^[[:space:]]/ {print $1}'
     fi
 done | grep '^/' | grep -vE '^/(System|usr/lib|Library/Apple)/' | sort -u || true)"
 if [ -n "$STRAY" ]; then
