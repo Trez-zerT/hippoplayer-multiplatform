@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Build the non-Qt support libraries as static libraries for the current macOS
-# architecture. Keeping these static avoids depending on Homebrew (which no
-# longer publishes Intel macOS bottles) and makes the app bundle self-contained.
+# Build the non-Qt support libraries for the current macOS architecture.
+# libarchive, libopenmpt and Game Music Emu are static. libsidplayfp is a local
+# shared dylib so its reSIDfp symbols do not collide with the copy embedded in
+# Furnace when linking; macdeployqt bundles it into HippoPlayer.app. Building
+# from source avoids Homebrew (which no longer publishes Intel macOS bottles).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -105,20 +107,24 @@ echo "Building static libopenmpt $OPENMPT_VERSION ($ARCH)..."
     make install
 )
 
-echo "Building static libsidplayfp $SIDPLAYFP_VERSION ($ARCH)..."
+echo "Building shared libsidplayfp $SIDPLAYFP_VERSION ($ARCH)..."
 (
     cd "$SIDPLAYFP_SRC"
     ./configure --prefix="$PREFIX" --libdir="$PREFIX/lib" \
-        --disable-shared --enable-static --disable-dependency-tracking \
+        --enable-shared --disable-static --disable-dependency-tracking \
         --without-gcrypt --without-exsid --without-usbsid
     make -j"$JOBS"
     make install
 )
 
-for lib in libarchive.a libopenmpt.a libgme.a libsidplayfp.a; do
+for lib in libarchive.a libopenmpt.a libgme.a; do
     if [ ! -f "$PREFIX/lib/$lib" ]; then
         echo "Missing expected static library: $PREFIX/lib/$lib" >&2
         exit 1
     fi
 done
-echo "Static macOS dependencies installed in $PREFIX"
+if ! ls "$PREFIX/lib"/libsidplayfp*.dylib >/dev/null 2>&1; then
+    echo "Missing expected shared library: $PREFIX/lib/libsidplayfp*.dylib" >&2
+    exit 1
+fi
+echo "macOS dependencies installed in $PREFIX"

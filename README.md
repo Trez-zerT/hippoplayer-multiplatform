@@ -57,7 +57,7 @@ On Fedora the development packages are `gcc-c++ cmake qt6-qtbase-devel qt6-qtmul
 Packaging scripts for the release artifacts are in `packaging/`:
 
 - Linux AppImage: `bash packaging/linux/build-appimage.sh` after building (requires linuxdeploy, downloaded automatically by the script).
-- macOS DMG: install Qt 6.8.3 with the Qt Online Installer (or set `QT_ROOT_DIR` to an equivalent Qt installation), run `bash packaging/macos/build-deps.sh` to build static libarchive, libopenmpt, Game Music Emu and libsidplayfp for the current architecture, build with `-G Ninja -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR;$PWD/build/macos-deps"`, then run `bash packaging/macos/package.sh`.
+- macOS DMG: install Qt 6.8.3 with the Qt Online Installer (or set `QT_ROOT_DIR` to an equivalent Qt installation), run `bash packaging/macos/build-deps.sh` to build libarchive, libopenmpt, Game Music Emu and libsidplayfp for the current architecture, build with `-G Ninja -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR;$PWD/build/macos-deps"`, then run `bash packaging/macos/package.sh`.
 - Windows ZIP: build in an MSYS2 UCRT64 shell with `mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,qt6-base,qt6-multimedia,qt6-multimedia-ffmpeg,libarchive,libopenmpt,libgme,libsidplayfp,zlib}`, then run `bash packaging/windows/package.sh`.
 
 Pushing a `v*` tag runs `.github/workflows/release.yml`, builds all four packages on native runners and publishes them as a GitHub Release. Manual workflow runs upload the packages as workflow artifacts without creating a release.

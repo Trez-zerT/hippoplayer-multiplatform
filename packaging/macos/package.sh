@@ -24,8 +24,9 @@ if [ ! -x "$MACDEPLOYQT" ]; then
     exit 1
 fi
 
-# Copy Qt frameworks, platform/image/multimedia plugins and Qt's bundled
-# FFmpeg dylibs into the bundle. Third-party support libraries are static.
+# Copy Qt frameworks, platform/image/multimedia plugins, Qt's bundled FFmpeg
+# dylibs and the locally built libsidplayfp dylib into the bundle. The other
+# third-party support libraries are static.
 "$MACDEPLOYQT" "$APP" -always-overwrite -verbose=1
 
 # Fail if any Mach-O file still points at a non-system path outside the bundle.
