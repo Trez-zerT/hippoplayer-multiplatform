@@ -156,9 +156,29 @@ jobs:
         with:
           path: release
           merge-multiple: true
+      - name: Prepare release notes for this tag
+        run: |
+          python3 - <<'PY' > release-notes-body.md
+          import os
+          import pathlib
+          import re
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tag[1:] if tag.startswith("v") else tag
+          text = pathlib.Path("packaging/release-notes.md").read_text(encoding="utf-8")
+          wanted = f"What's new in {version}"
+          for section in re.split(r"(?m)^## ", text)[1:]:
+              lines = section.splitlines()
+              if lines and lines[0].strip() == wanted:
+                  body = "\n".join(lines[1:]).strip()
+                  print(f"## {wanted}\n\n{body}")
+                  break
+          else:
+              raise SystemExit(f"No release notes section for {tag} in packaging/release-notes.md")
+          PY
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
-          body_path: packaging/release-notes.md
+          body_path: release-notes-body.md
           files: release/*
           fail_on_unmatched_files: true
