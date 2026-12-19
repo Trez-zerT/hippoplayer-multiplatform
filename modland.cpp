@@ -80,8 +80,16 @@ static QStringList matches(QString path, QString query) {
                                                                archive_read_free);
     archive_read_support_format_zip(zip.get());
     archive_entry *entry = nullptr;
-    if (archive_read_open_filename(zip.get(), QFile::encodeName(path), 16384) != ARCHIVE_OK ||
-        archive_read_next_header(zip.get(), &entry) != ARCHIVE_OK)
+#ifdef Q_OS_WIN
+    // libarchive's narrow Windows entry point uses the ANSI code page; the wide
+    // variant handles user profiles and cache paths containing non-ASCII text.
+    const auto nativePath = QDir::toNativeSeparators(path).toStdWString();
+    const int opened = archive_read_open_filename_w(zip.get(), nativePath.c_str(), 16384);
+#else
+    const auto nativePath = QFile::encodeName(path);
+    const int opened = archive_read_open_filename(zip.get(), nativePath.constData(), 16384);
+#endif
+    if (opened != ARCHIVE_OK || archive_read_next_header(zip.get(), &entry) != ARCHIVE_OK)
         return {};
     // Only read the catalogue in memory. Never extract archive paths.
     QByteArray data;

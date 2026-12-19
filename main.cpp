@@ -27,6 +27,7 @@
 #include "assets/buttons.h"
 #include <QFile>
 #include <QApplication>
+#include <QDir>
 #include <QDirIterator>
 #include <QFileDialog>
 #include <QInputDialog>
@@ -43,8 +44,25 @@
 #include <QMenu>
 #include <numbers>
 #include <complex>
+#include <cstdio>
+#include <cstring>
+
+#ifndef HIPPO_VERSION
+#define HIPPO_VERSION "0.1.0"
+#endif
 
 const QColor grey("#aaaaaa"), blue("#6688bb"), black("#000000"), white("#ffffff");
+
+// Linux and Windows keep data files next to the executable. A macOS app bundle
+// keeps them in Contents/Resources.
+QString assetPath(const QString &name) {
+#ifdef HIPPO_BUNDLE_RESOURCES
+    const auto bundled = QDir(QCoreApplication::applicationDirPath() + "/../Resources").absoluteFilePath(name);
+    if (QFileInfo::exists(bundled))
+        return bundled;
+#endif
+    return QDir(QCoreApplication::applicationDirPath()).absoluteFilePath(name);
+}
 QString clockText(qint64 ms) {
     return QString("%1:%2")
         .arg(ms / 60000, 2, 10, QChar('0'))
@@ -59,7 +77,7 @@ void text(QPainter &p, int x, int y, QString s, QColor ink = black) {
     // The A1200 raw font stores topaz.font/8 in an 8x16 cell, with each
     // scanline repeated. Recover the eight logical rows before display scaling.
     static const QByteArray topaz = [] {
-        QFile file(QCoreApplication::applicationDirPath() + "/Topaz_a1200_v1.0.raw");
+        QFile file(assetPath("Topaz_a1200_v1.0.raw"));
         return file.open(QFile::ReadOnly) && file.size() == 256 * 16 ? file.readAll() : QByteArray{};
     }();
     p.setPen(ink);
@@ -807,9 +825,10 @@ class Hippo : public Window {
         case 9:
             if (right)
                 QMessageBox::about(this, "About HippoPlayer",
-                                   "HippoPlayer v0.1\nLinux recreation of the Amiga player by K-P Koljonen.\n\n"
-                                   "Licensed under the GNU General Public License v2 or later.\n"
-                                   "DMF/FTM playback uses the embedded Furnace engine.");
+                                   QString("HippoPlayer v" HIPPO_VERSION "\n"
+                                           "Desktop recreation of the Amiga player by K-P Koljonen.\n\n"
+                                           "Licensed under the GNU General Public License v2 or later.\n"
+                                           "DMF/FTM playback uses the embedded Furnace engine."));
             else
                 toggle(info);
             break;
@@ -910,7 +929,7 @@ class Hippo : public Window {
         constexpr int seekY = toolsY + 15;
         bevel(p, {7, titleHeight + 1, w - 14, 22}, true);
         int chars = (w - 24) / 8;
-        QString first = audio.file.isEmpty() ? "HippoPlayer v0.1" : nameOf(playing);
+        QString first = audio.file.isEmpty() ? QString("HippoPlayer v" HIPPO_VERSION) : nameOf(playing);
         QString second = audio.file.isEmpty()
                              ? QString("List: %1  Vol: %2%").arg(queue.size()).arg(audio.volume)
                              : (audio.paused ? "Paused  " : "") + clockText(audio.position) +
@@ -1197,7 +1216,7 @@ class Hippo : public Window {
             }
         }
     }
-    QImage logo{QCoreApplication::applicationDirPath() + "/hippo.png"};
+    QImage logo{assetPath("hippo.png")};
     Hippo() : Window("HippoPlayer") {
         hasZoomButton = true;
         setAcceptDrops(true);
@@ -1479,6 +1498,18 @@ class Hippo : public Window {
     }
 };
 
+// Handled before QApplication so packaging smoke tests do not require a display
+// server or Qt platform plugin just to verify that the executable loads.
+static bool printVersion(int argc, char **argv) {
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--version") == 0) {
+            std::fprintf(stdout, "HippoPlayer " HIPPO_VERSION "\n");
+            return true;
+        }
+    return false;
+}
+
+#ifdef Q_OS_LINUX
 // Native Wayland forbids clients from positioning ordinary windows or lowering
 // them. On Wayland desktops that provide XWayland, use its X11 backend so saved
 // window positions and the depth gadget work. HIPPO_NATIVE_WAYLAND=1 opts out.
@@ -1494,15 +1525,21 @@ static void preferXWaylandForWindowManagement() {
     if (!number.isEmpty() && QFileInfo::exists("/tmp/.X11-unix/X" + number))
         qputenv("QT_QPA_PLATFORM", "xcb");
 }
+#endif
 
 int main(int argc, char **argv) {
+    if (printVersion(argc, argv))
+        return 0;
+#ifdef Q_OS_LINUX
     preferXWaylandForWindowManagement();
+#endif
     QApplication app(argc, argv);
     app.setOrganizationName("HippoPlayer");
     app.setApplicationName("HippoPlayer");
+    app.setApplicationVersion(HIPPO_VERSION);
     Hippo hip;
     app.setDesktopFileName("hippoplayer");
-    app.setWindowIcon(QIcon(QCoreApplication::applicationDirPath() + "/hippo-blue.png"));
+    app.setWindowIcon(QIcon(assetPath("hippo-blue.png")));
     hip.show();
     if (argc > 1)
         hip.add(app.arguments().mid(1), false, true);

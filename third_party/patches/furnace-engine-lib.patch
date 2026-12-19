@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index b980ae253..d7c455697 100644
+index b980ae253..534648517 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -28,7 +28,7 @@ set(SYSTEM_SDL2_DEFAULT OFF)
@@ -56,7 +56,7 @@ index b980ae253..d7c455697 100644
  endif()
  
  target_include_directories(${FURNACE} SYSTEM PRIVATE ${DEPENDENCIES_INCLUDE_DIRS})
-@@ -1455,3 +1455,37 @@ endif()
+@@ -1455,3 +1455,47 @@ endif()
  target_compile_definitions(${FURNACE} PRIVATE ${DEPENDENCIES_DEFINES})
  
  message(STATUS "License: ${FURNACE_LICENSE}")
@@ -78,7 +78,11 @@ index b980ae253..d7c455697 100644
 +  if (NOT MSVC)
 +    target_compile_options(furnace_engine PRIVATE ${WARNING_FLAGS})
 +  endif()
-+  target_link_libraries(furnace_engine PUBLIC ${DEPENDENCIES_LIBRARIES})
++  # -static is meant for Furnace's standalone MinGW executable. An embedded
++  # static library must keep the host application's shared C++ runtime.
++  set(FURNACE_ENGINE_LIBS ${DEPENDENCIES_LIBRARIES})
++  list(REMOVE_ITEM FURNACE_ENGINE_LIBS -static)
++  target_link_libraries(furnace_engine PUBLIC ${FURNACE_ENGINE_LIBS})
 +  if (PKG_CONFIG_FOUND AND (SYSTEM_FMT OR SYSTEM_LIBSNDFILE OR SYSTEM_ZLIB OR SYSTEM_SDL2 OR SYSTEM_RTMIDI OR WITH_JACK))
 +    if (NOT "${CMAKE_VERSION}" VERSION_LESS "3.13")
 +      target_link_directories(furnace_engine PUBLIC ${DEPENDENCIES_LIBRARY_DIRS})
@@ -86,9 +90,15 @@ index b980ae253..d7c455697 100644
 +    endif()
 +  endif()
 +  target_compile_definitions(furnace_engine PUBLIC ${DEPENDENCIES_DEFINES})
-+  target_compile_options(furnace_engine PRIVATE
-+    $<$<COMPILE_LANGUAGE:CXX>:-include${CMAKE_CURRENT_SOURCE_DIR}/src/pch.h>
-+  )
++  if (MSVC)
++    target_compile_options(furnace_engine PRIVATE
++      $<$<COMPILE_LANGUAGE:CXX>:/FI${CMAKE_CURRENT_SOURCE_DIR}/src/pch.h>
++    )
++  else()
++    target_compile_options(furnace_engine PRIVATE
++      $<$<COMPILE_LANGUAGE:CXX>:-include${CMAKE_CURRENT_SOURCE_DIR}/src/pch.h>
++    )
++  endif()
 +  if (WIN32)
 +    target_link_libraries(furnace_engine PUBLIC shlwapi)
 +  endif()

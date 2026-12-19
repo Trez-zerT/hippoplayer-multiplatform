@@ -1,4 +1,4 @@
-# HippoPlayer for Linux
+# HippoPlayer
 # Copyright (C) 2026 HippoPlayer contributors
 #
 # This program is free software; you can redistribute it and/or modify
@@ -21,8 +21,8 @@
 Name=HippoPlayer
 Comment=Play tracker modules, chiptunes and music files
 Type=Application
-Exec="@CMAKE_INSTALL_PREFIX@/bin/hippo" %F
-Icon=@CMAKE_INSTALL_PREFIX@/bin/hippo-blue.png
+Exec=hippo %F
+Icon=hippoplayer
 Terminal=false
 Categories=AudioVideo;Audio;Player;
 MimeType=audio/mpeg;audio/ogg;audio/opus;audio/flac;audio/x-wav;audio/aac;audio/mp4;audio/x-mod;audio/x-xm;audio/x-s3m;audio/x-it;audio/x-dmf;audio/x-ftm;audio/x-mpegurl;

@@ -1,6 +1,51 @@
 # HippoPlayer user guide
 
-An independent desktop recreation of K-P Koljonen's classic Amiga music player. The player and its auxiliary windows are ordinary application windows. Open **HippoPlayer** from the applications menu, run `hippo`, or pass files, folders, playlists or stream URLs on the command line.
+An independent desktop recreation of K-P Koljonen's classic Amiga music player, available for Linux, macOS and Windows. The player and its auxiliary windows are ordinary application windows. Open **HippoPlayer** from the applications menu, run `hippo`, or pass files, folders, playlists or stream URLs on the command line.
+
+## Download and install
+
+Prebuilt packages are published on [GitHub Releases](https://github.com/Trez-zerT/hippoplayer-multiplatform/releases) by the release workflow.
+
+### Linux (AppImage)
+
+Download `HippoPlayer-<version>-linux-x86_64.AppImage`, make it executable and run it:
+
+```sh
+chmod +x HippoPlayer-*-linux-x86_64.AppImage
+./HippoPlayer-*-linux-x86_64.AppImage
+```
+
+The AppImage includes Qt and the codec libraries, so no installation is needed. It requires glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+, Fedora 36+). AppImages normally mount through FUSE 2; if that is missing on your distribution (for example Ubuntu 24.04 without `libfuse2t64`), extract and run it instead:
+
+```sh
+./HippoPlayer-*-linux-x86_64.AppImage --appimage-extract-and-run
+```
+
+Integrating the AppImage with your desktop menu is optional; tools such as AppImageLauncher or Gear Lever can do that. `cmake --install out` still installs a normal `hippo` binary, launcher entry and icon on Linux.
+
+### macOS (DMG, unsigned)
+
+Download `HippoPlayer-<version>-macOS-arm64.dmg` for Apple Silicon or `HippoPlayer-<version>-macOS-x86_64.dmg` for Intel Macs. The build requires macOS 14 or newer. Open the DMG and drag **HippoPlayer** to **Applications**.
+
+The macOS build is ad-hoc signed but not notarized with an Apple Developer ID, so Gatekeeper blocks the first launch with a message such as “Apple could not verify HippoPlayer is free of malware” or “HippoPlayer is damaged”. Right-click → **Open** is not a reliable bypass on current macOS versions. Instead, approve the app in System Settings or remove its download quarantine flag:
+
+1. Try to open HippoPlayer once, then close the warning.
+2. Open **System Settings → Privacy & Security**, scroll down to **Security**, and click **Open Anyway** next to HippoPlayer. Confirm with your password or Touch ID.
+3. Open HippoPlayer again from Applications.
+4. If macOS still refuses, remove the download quarantine flag in Terminal and open the app again:
+
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/HippoPlayer.app
+   open /Applications/HippoPlayer.app
+   ```
+
+   `xattr -cr /Applications/HippoPlayer.app` also works; it clears every extended attribute on the bundle rather than only the download quarantine flag. If you put HippoPlayer somewhere other than `/Applications`, adjust the path.
+
+Only remove the quarantine flag for a DMG you downloaded from this repository's Releases page. To check the app bundle, `codesign --verify --deep --strict /Applications/HippoPlayer.app` should succeed even though it is only ad-hoc signed.
+
+### Windows (portable ZIP)
+
+Download `HippoPlayer-<version>-windows-x64.zip`, extract the whole archive to a folder you can write to, and run `HippoPlayer.exe`. Keep the DLLs, `qt.conf`, `platforms`, `multimedia`, `imageformats` and other plugin folders next to the executable; copy the whole folder if you move it. There is no installer. The first launch may show a Windows SmartScreen warning because the build is unsigned; use **More info → Run anyway** if you downloaded it from the Releases page.
 
 ## Using the player
 
@@ -38,7 +83,7 @@ Internet radio streams show the current track title and station name in the play
 
 ## Build
 
-Use CMake 3.21+, a C++20 toolchain, Qt 6.8+ (Widgets, Multimedia, Network, Concurrent, plus DBus on Linux), libarchive, zlib, libopenmpt and Game Music Emu development packages. libsidplayfp 2.x with reSIDfp is optional. Install Qt's FFmpeg multimedia backend for modern audio. On a Fedora development host the relevant packages include `gcc-c++ cmake qt6-qtbase-devel qt6-qtmultimedia-devel libarchive-devel zlib-devel libopenmpt-devel game-music-emu-devel libsidplayfp-devel`. DefleMask `.dmf` and FamiTracker `.ftm` playback comes from the embedded Furnace engine, built from `third_party/furnace`. Fetch it and its `extern/fmt` and `extern/adpcm` submodules before configuring; CMake applies `third_party/patches/furnace-engine-lib.patch` automatically.
+Use CMake 3.21+, a C++20 toolchain, Qt 6.8+ (Widgets, Multimedia, Network, Concurrent, plus DBus on Linux), libarchive, zlib, libopenmpt and Game Music Emu development packages. libsidplayfp 2.15+ or 3.x with reSIDfp is optional. Install Qt's FFmpeg multimedia backend for modern audio. On a Fedora development host the relevant packages include `gcc-c++ cmake qt6-qtbase-devel qt6-qtmultimedia-devel libarchive-devel zlib-devel libopenmpt-devel game-music-emu-devel libsidplayfp-devel`. DefleMask `.dmf` and FamiTracker `.ftm` playback comes from the embedded Furnace engine, built from `third_party/furnace`. Fetch it and its `extern/fmt` and `extern/adpcm` submodules before configuring; CMake applies `third_party/patches/furnace-engine-lib.patch` automatically.
 
 ```sh
 git submodule update --init --depth 1 third_party/furnace
@@ -50,7 +95,13 @@ cmake --install out
 
 The Furnace engine is a large part of the build; compiling it takes a few minutes on a typical machine. The project is licensed under GPL-2.0-or-later; see [COPYING](COPYING) and [NOTICE.md](NOTICE.md).
 
-The current build targets Linux. Linux launcher and MPRIS integration are conditional; other platforms have not been tested.
+### Platform packaging
+
+- **Linux AppImage:** build, then run `bash packaging/linux/build-appimage.sh`. It installs into a temporary AppDir, downloads pinned `linuxdeploy` and its Qt plugin if needed, bundles Qt and the non-system libraries, and writes `out/appimage/HippoPlayer-<version>-linux-x86_64.AppImage`. The script needs `curl`, `cmake` and `qmake` for the Qt installation being bundled; set `QMAKE` if `qmake` is not on `PATH`.
+- **macOS DMG:** install `ninja qt libarchive libopenmpt game-music-emu libsidplayfp` with Homebrew, configure with `-DCMAKE_PREFIX_PATH="$(brew --prefix qt);$(brew --prefix libarchive);$(brew --prefix libopenmpt);$(brew --prefix game-music-emu);$(brew --prefix libsidplayfp);$(brew --prefix)"`, build, then run `bash packaging/macos/package.sh`. The script runs `macdeployqt`, copies third-party dylibs and FFmpeg into `HippoPlayer.app`, ad-hoc signs it and builds the DMG. It targets macOS 14 or newer because the Homebrew dependencies do.
+- **Windows portable ZIP:** build in an MSYS2 UCRT64 shell with `git zip mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,qt6-base,qt6-multimedia,qt6-multimedia-ffmpeg,libarchive,libopenmpt,libgme,libsidplayfp,zlib}`. Run `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$MINGW_PREFIX"`, `cmake --build build --parallel`, then `bash packaging/windows/package.sh`. The script runs `windeployqt`, copies the remaining UCRT64 DLLs and adds `qt.conf` so the folder runs without MSYS2 installed.
+
+Linux also gets a `.desktop` launcher, icon and MPRIS media controls. macOS and Windows have their own window management; MPRIS is Linux-only, and system media-control integration is not yet available there. The GitHub release workflow runs on Ubuntu 22.04, macOS 15 (arm64 and Intel) and Windows Server 2022 (MSYS2 UCRT64). Pushing a tag such as `v0.1.0` publishes the AppImage, both DMGs and the ZIP in a GitHub Release.
 
 ## Compatibility
 

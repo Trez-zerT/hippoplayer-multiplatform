@@ -1,4 +1,4 @@
-# HippoPlayer for Linux
+# HippoPlayer
 # Copyright (C) 2026 HippoPlayer contributors
 #
 # This program is free software; you can redistribute it and/or modify
@@ -18,10 +18,27 @@
 # Portions adapted from HippoPlayer by Kari-Pekka Koljonen remain under
 # the MIT notice in assets/LICENSE.md.
 cmake_minimum_required(VERSION 3.21)
-project(HippoPlayer VERSION 0.1 LANGUAGES C CXX)
+project(HippoPlayer VERSION 0.1.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+set(HIPPO_VERSION ${PROJECT_VERSION})
+set(HIPPO_VERSION_MAJOR ${PROJECT_VERSION_MAJOR})
+set(HIPPO_VERSION_MINOR ${PROJECT_VERSION_MINOR})
+set(HIPPO_VERSION_PATCH ${PROJECT_VERSION_PATCH})
+
+if(APPLE)
+    # Homebrew's current Qt and support libraries target macOS 14+. Building
+    # for an older deployment target does not make the bundled bottles load.
+    if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+        set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "Minimum macOS version" FORCE)
+    endif()
+endif()
+if(WIN32)
+    enable_language(RC)
+endif()
+
 find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Multimedia Network Concurrent)
 find_package(LibArchive REQUIRED)
 find_package(ZLIB REQUIRED)
@@ -49,17 +66,25 @@ foreach(option_name BUILD_GUI USE_SDL2 USE_RTMIDI WITH_PORTAUDIO USE_SNDFILE WIT
     set(${option_name} OFF CACHE BOOL "" FORCE)
 endforeach()
 set(BUILD_ENGINE_LIB ON CACHE BOOL "" FORCE)
-set(SYSTEM_ZLIB ON CACHE BOOL "" FORCE)
+# Keep Furnace's vendored zlib. The system-zlib option requires pkg-config to
+# find zlib.pc, which is not available by default on every Windows/macOS build.
+set(SYSTEM_ZLIB OFF CACHE BOOL "" FORCE)
+# The submodule runs project(furnace); HIPPO_VERSION above stays authoritative
+# for our bundle and release metadata.
 add_subdirectory(third_party/furnace EXCLUDE_FROM_ALL)
 find_path(MPT_INCLUDE libopenmpt/libopenmpt.hpp REQUIRED)
 find_library(MPT openmpt REQUIRED)
 find_path(GME_INCLUDE gme/gme.h REQUIRED)
 find_library(GME gme REQUIRED)
-add_executable(hippo WIN32 MACOSX_BUNDLE main.cpp audio.cpp modland.cpp furnace_backend.cpp streaminfo.cpp)
+
+set(HIPPO_SOURCES main.cpp audio.cpp modland.cpp furnace_backend.cpp streaminfo.cpp)
+add_executable(hippo WIN32 MACOSX_BUNDLE ${HIPPO_SOURCES})
 target_include_directories(hippo PRIVATE ${MPT_INCLUDE} ${GME_INCLUDE}
     ${FURNACE_DIR}/src ${FURNACE_DIR}/src/engine ${FURNACE_DIR}/src/audio)
 target_link_libraries(hippo PRIVATE Qt6::Widgets Qt6::Multimedia Qt6::Network Qt6::Concurrent
     LibArchive::LibArchive ZLIB::ZLIB furnace_engine ${MPT} ${GME})
+target_compile_definitions(hippo PRIVATE HIPPO_VERSION="${HIPPO_VERSION}")
+
 find_path(SID_INCLUDE sidplayfp/builders/residfp.h)
 find_library(SID sidplayfp)
 if(SID AND SID_INCLUDE)
@@ -67,15 +92,70 @@ if(SID AND SID_INCLUDE)
     target_link_libraries(hippo PRIVATE ${SID})
     target_compile_definitions(hippo PRIVATE WITH_SID)
 endif()
-add_custom_command(TARGET hippo POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+
+set(HIPPO_RUNTIME_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/assets/Topaz_a1200_v1.0.raw
     ${CMAKE_CURRENT_SOURCE_DIR}/assets/hippo.png
-    ${CMAKE_CURRENT_SOURCE_DIR}/assets/hippo-blue.png $<TARGET_FILE_DIR:hippo>)
-install(TARGETS hippo RUNTIME DESTINATION bin BUNDLE DESTINATION .)
-install(FILES assets/hippo.png assets/hippo-blue.png assets/Topaz_a1200_v1.0.raw DESTINATION bin)
-install(FILES COPYING NOTICE.md assets/LICENSE.md assets/Topaz-README.txt assets/GPL-2.0.txt
-        assets/Font-exception-2.0.txt third_party/furnace/LICENSE third_party/furnace/LICENSE.GPLv2
-        third_party/furnace/LICENSE.GPLv3 DESTINATION share/licenses/hippo)
+    ${CMAKE_CURRENT_SOURCE_DIR}/assets/hippo-blue.png)
+set(HIPPO_LICENSE_FILES
+    ${CMAKE_CURRENT_SOURCE_DIR}/COPYING
+    ${CMAKE_CURRENT_SOURCE_DIR}/NOTICE.md
+    ${CMAKE_CURRENT_SOURCE_DIR}/assets/LICENSE.md
+    ${CMAKE_CURRENT_SOURCE_DIR}/assets/Topaz-README.txt
+    ${CMAKE_CURRENT_SOURCE_DIR}/assets/GPL-2.0.txt
+    ${CMAKE_CURRENT_SOURCE_DIR}/assets/Font-exception-2.0.txt
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/furnace/LICENSE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/furnace/LICENSE.GPLv2
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/furnace/LICENSE.GPLv3)
+
+if(APPLE)
+    set_target_properties(hippo PROPERTIES
+        OUTPUT_NAME "HippoPlayer"
+        MACOSX_BUNDLE_BUNDLE_NAME "HippoPlayer"
+        MACOSX_BUNDLE_GUI_IDENTIFIER "org.hippoplayer.hippoplayer"
+        MACOSX_BUNDLE_BUNDLE_VERSION "${HIPPO_VERSION}"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${HIPPO_VERSION}"
+        MACOSX_BUNDLE_INFO_STRING "Desktop recreation of the Amiga HippoPlayer"
+        MACOSX_BUNDLE_COPYRIGHT "GPL-2.0-or-later"
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/Info.plist.in")
+    # Qt expects assets next to the executable on Linux/Windows. Inside a macOS
+    # bundle they live in Contents/Resources instead.
+    add_custom_command(TARGET hippo POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory
+                "$<TARGET_BUNDLE_CONTENT_DIR:hippo>/Resources/licenses"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${HIPPO_RUNTIME_FILES}
+                ${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/HippoPlayer.icns
+                "$<TARGET_BUNDLE_CONTENT_DIR:hippo>/Resources"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                ${HIPPO_LICENSE_FILES}
+                "$<TARGET_BUNDLE_CONTENT_DIR:hippo>/Resources/licenses")
+    target_compile_definitions(hippo PRIVATE HIPPO_BUNDLE_RESOURCES)
+else()
+    if(WIN32)
+        set(HIPPO_OUTPUT_NAME "HippoPlayer")
+        set(HIPPO_RUNTIME_DESTINATION ".")
+        set(HIPPO_LICENSE_DESTINATION "licenses")
+        set(HIPPO_RC_ICON "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/hippo.ico")
+        file(TO_CMAKE_PATH "${HIPPO_RC_ICON}" HIPPO_RC_ICON)
+        configure_file(packaging/windows/hippo.rc.in
+                       ${CMAKE_CURRENT_BINARY_DIR}/hippo.rc @ONLY)
+        target_sources(hippo PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/hippo.rc)
+    else()
+        include(GNUInstallDirs)
+        set(HIPPO_RUNTIME_DESTINATION ${CMAKE_INSTALL_BINDIR})
+        set(HIPPO_LICENSE_DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/hippo)
+    endif()
+    if(WIN32)
+        set_target_properties(hippo PROPERTIES OUTPUT_NAME "${HIPPO_OUTPUT_NAME}")
+    endif()
+    add_custom_command(TARGET hippo POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${HIPPO_RUNTIME_FILES} "$<TARGET_FILE_DIR:hippo>")
+    install(TARGETS hippo RUNTIME DESTINATION ${HIPPO_RUNTIME_DESTINATION})
+    install(FILES ${HIPPO_RUNTIME_FILES} DESTINATION ${HIPPO_RUNTIME_DESTINATION})
+    install(FILES ${HIPPO_LICENSE_FILES} DESTINATION ${HIPPO_LICENSE_DESTINATION})
+endif()
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(Qt6 REQUIRED COMPONENTS DBus)
     target_sources(hippo PRIVATE media.h)
@@ -83,5 +163,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(hippo PRIVATE WITH_MPRIS)
     set_property(TARGET hippo PROPERTY AUTOMOC ON)
     configure_file(hippoplayer.desktop.in hippoplayer.desktop @ONLY)
-    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/hippoplayer.desktop DESTINATION share/applications)
+    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/hippoplayer.desktop
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+    install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/assets/hippoplayer.png
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/256x256/apps
+            RENAME hippoplayer.png)
 endif()

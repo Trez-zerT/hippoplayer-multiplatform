@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Build a self-contained HippoPlayer AppImage from an existing build directory.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+BUILD_DIR="${BUILD_DIR:-$ROOT/build}"
+CMAKE="${CMAKE:-cmake}"
+VERSION="${HIPPO_VERSION:-$(sed -nE 's/^project\(HippoPlayer VERSION ([0-9.]+).*/\1/p' "$ROOT/CMakeLists.txt")}"
+ARCH="${APPIMAGE_ARCH:-x86_64}"
+DIST="$BUILD_DIR/appimage"
+APPDIR="$DIST/HippoPlayer.AppDir"
+TOOLS="${LINUXDEPLOY_TOOLS:-$BUILD_DIR/tools}"
+LINUXDEPLOY_TAG="1-alpha-20251107-1"
+QT_PLUGIN_TAG="1-alpha-20250213-1"
+
+if [ ! -x "$BUILD_DIR/hippo" ]; then
+    echo "Build HippoPlayer first: $BUILD_DIR/hippo not found" >&2
+    exit 1
+fi
+
+fetch() {
+    local url="$1" output="$2"
+    if [ ! -x "$output" ]; then
+        echo "Downloading $(basename "$output")..."
+        curl -fL --retry 3 --silent --show-error "$url" -o "$output"
+        chmod +x "$output"
+    fi
+}
+
+mkdir -p "$TOOLS" "$DIST"
+fetch "https://github.com/linuxdeploy/linuxdeploy/releases/download/$LINUXDEPLOY_TAG/linuxdeploy-x86_64.AppImage" \
+      "$TOOLS/linuxdeploy-x86_64.AppImage"
+fetch "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/$QT_PLUGIN_TAG/linuxdeploy-plugin-qt-x86_64.AppImage" \
+      "$TOOLS/linuxdeploy-plugin-qt-x86_64.AppImage"
+ln -sf linuxdeploy-plugin-qt-x86_64.AppImage "$TOOLS/linuxdeploy-plugin-qt"
+
+rm -rf "$APPDIR"
+"$CMAKE" --install "$BUILD_DIR" --prefix "$APPDIR/usr"
+
+# linuxdeploy downloads and runs its Qt plugin as a separate AppImage. Extract
+# both instead of depending on FUSE being available on build machines.
+export APPIMAGE_EXTRACT_AND_RUN=1
+export PATH="$TOOLS:$PATH"
+export ARCH="$ARCH"
+export VERSION="$VERSION"
+# The bundled strip from older linuxdeploy releases cannot handle newer ELF
+# relocation sections (e.g. .relr.dyn), so leave libraries unstripped.
+export NO_STRIP=1
+
+rm -f "$DIST"/*.AppImage
+(
+    cd "$DIST"
+    "$TOOLS/linuxdeploy-x86_64.AppImage" \
+        --appdir "$APPDIR" \
+        --executable "$APPDIR/usr/bin/hippo" \
+        --desktop-file "$APPDIR/usr/share/applications/hippoplayer.desktop" \
+        --icon-file "$APPDIR/usr/share/icons/hicolor/256x256/apps/hippoplayer.png" \
+        --plugin qt \
+        --output appimage
+)
+
+OUTPUT="$(find "$DIST" -maxdepth 1 -name '*.AppImage' -print | head -n 1)"
+if [ -z "$OUTPUT" ]; then
+    echo "linuxdeploy did not produce an AppImage" >&2
+    exit 1
+fi
+FINAL="$DIST/HippoPlayer-${VERSION}-linux-${ARCH}.AppImage"
+mv -f "$OUTPUT" "$FINAL"
+chmod +x "$FINAL"
+
+# Check that the bundled executable resolves and its Qt platform plugin loads
+# without any system Qt installation being required.
+"$FINAL" --appimage-extract-and-run --version
+echo "Created $FINAL"

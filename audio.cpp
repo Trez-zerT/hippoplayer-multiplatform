@@ -553,10 +553,16 @@ void Audio::play(QString path, int sub) {
             if (!sid->tune.getStatus())
                 return fail(sid->tune.statusString());
             auto &engine = sid->engine;
+#if LIBSIDPLAYFP_VERSION_MAJ < 3
+            // libsidplayfp 2.x needs the emulation pool pre-created. Version 3
+            // creates SID instances lazily when the engine is configured.
             sid->builder.create(engine.info().maxsids());
+#endif
             auto config = engine.config();
             config.frequency = 48000;
+#if LIBSIDPLAYFP_VERSION_MAJ < 3
             config.playback = SidConfig::STEREO;
+#endif
             config.sidEmulation = &sid->builder;
             if (!engine.config(config))
                 return fail(engine.error());
@@ -564,6 +570,7 @@ void Audio::play(QString path, int sub) {
             song = sid->tune.selectSong(sub + 1) - 1;
             if (!engine.load(&sid->tune))
                 return fail(engine.error());
+            engine.initMixer(true);
             auto info = sid->tune.getInfo();
             title = QString::fromLatin1(info->infoString(0));
             description = "Commodore 64 / reSIDfp\n" + QString::fromLatin1(info->infoString(1)) +
@@ -643,7 +650,37 @@ void Audio::feed() {
     }
 #ifdef WITH_SID
     else if (sid) {
-        frames = sid->engine.play(block, frames * 2) / 2;
+        // libsidplayfp 2.15+ and 3.x share play(cycles)/mix(), unlike the
+        // deprecated play(buffer, samples) call removed in 3.0. Each call
+        // produces an arbitrary number of samples, so retain leftovers rather
+        // than discarding part of every batch between audio callbacks.
+        int have = 0;
+        while (have < frames) {
+            const size_t available = (sid->samples.size() - sid->sampleOffset) / 2;
+            if (available > 0) {
+                const int take = std::min<int>(available, frames - have);
+                std::copy_n(sid->samples.data() + sid->sampleOffset, take * 2, block + have * 2);
+                sid->sampleOffset += size_t(take) * 2;
+                have += take;
+                if (sid->sampleOffset == sid->samples.size()) {
+                    sid->samples.clear();
+                    sid->sampleOffset = 0;
+                }
+                continue;
+            }
+            const int produced = sid->engine.play(5000);
+            if (produced < 0)
+                return fail(sid->engine.error());
+            if (produced == 0)
+                break;
+            sid->samples.resize(size_t(produced) * 2);
+            const int count = int(sid->engine.mix(sid->samples.data(), produced)) / 2;
+            sid->samples.resize(size_t(count) * 2);
+            sid->sampleOffset = 0;
+            if (count == 0)
+                break;
+        }
+        frames = have;
         position = sid->engine.timeMs();
         draining = !frames;
     }

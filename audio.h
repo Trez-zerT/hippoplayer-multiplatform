@@ -28,6 +28,7 @@
 #include <QFileInfo>
 #include "furnace_backend.h"
 #include "streaminfo.h"
+#include <vector>
 #include <libopenmpt/libopenmpt.hpp>
 #include <gme/gme.h>
 #ifdef WITH_SID
@@ -38,6 +39,8 @@ struct Sid {
     ReSIDfpBuilder builder{"reSIDfp"};
     SidTune tune;
     sidplayfp engine;
+    std::vector<short> samples;
+    size_t sampleOffset = 0;
     explicit Sid(const QByteArray &bytes)
         : tune(reinterpret_cast<const uint8_t *>(bytes.constData()), bytes.size()) {}
 };

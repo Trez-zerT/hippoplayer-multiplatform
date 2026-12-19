@@ -1,4 +1,4 @@
-# HippoPlayer for Linux — Notices
+# HippoPlayer — Notices
 
 HippoPlayer is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 2 of the License, or (at your option) any later version.
 
@@ -22,4 +22,4 @@ DefleMask DMF and FamiTracker FTM playback uses the embedded Furnace engine, Cop
 
 ## Libraries linked from the system
 
-Qt 6, libarchive, zlib, libopenmpt, Game Music Emu and optionally libsidplayfp are linked from the system at build time and keep their own licenses. The embedded Furnace engine is built from the bundled submodule and its sources are part of this repository.
+Qt 6, libarchive, zlib, libopenmpt, Game Music Emu, FFmpeg (through Qt Multimedia) and optionally libsidplayfp are linked at build time and keep their own licenses. Release packages bundle their runtime libraries alongside HippoPlayer; the corresponding license texts are available from those projects. The embedded Furnace engine is built from the bundled submodule and its sources are part of this repository.
