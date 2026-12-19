@@ -15,6 +15,7 @@
 #include <QRandomGenerator>
 #include <QSaveFile>
 #include <QSettings>
+#include <QScreen>
 #include <QSet>
 #include <QWindow>
 #include <QMouseEvent>
@@ -108,12 +109,61 @@ class Window : public QWidget {
     QList<Gadget> gadgets;
     int held = -1;
     bool allowResize = true;
+    bool positionRestored = false;
     std::function<void(QPainter &, int, int)> draw;
     std::function<void(QPoint)> drag;
     std::function<void(int)> scroll;
     Window(QString name) : QWidget(nullptr, Qt::Window | Qt::FramelessWindowHint), caption(name) {
         setWindowTitle(name);
+        setObjectName(name);
         setMouseTracking(true);
+    }
+    void saveWindowState() {
+        // Never persist a default position for a window that hasn't been shown.
+        if (objectName().isEmpty() || !positionRestored)
+            return;
+        QSettings s;
+        s.setValue("windows/" + objectName() + "/position", pos());
+    }
+    void restoreWindowState() {
+        if (objectName().isEmpty())
+            return;
+        QSettings s;
+        const auto value = s.value("windows/" + objectName() + "/position");
+        if (!value.isValid())
+            return;
+        const auto saved = value.toPoint();
+        // Ignore positions that no longer have a reachable title bar, e.g.
+        // after a monitor was disconnected.
+        for (auto *screen : QGuiApplication::screens()) {
+            const auto area = screen->availableGeometry();
+            const QPoint probe(saved.x() + std::min(60, std::max(0, width() - 1)),
+                               saved.y() + std::min(20, std::max(0, height() - 1)));
+            if (area.contains(probe)) {
+                move(saved);
+                break;
+            }
+        }
+    }
+    void showEvent(QShowEvent *e) override {
+        if (!positionRestored) {
+            positionRestored = true;
+            restoreWindowState();
+        }
+        QWidget::showEvent(e);
+    }
+    void hideEvent(QHideEvent *e) override {
+        saveWindowState();
+        QWidget::hideEvent(e);
+    }
+    void closeEvent(QCloseEvent *e) override {
+        saveWindowState();
+        QWidget::closeEvent(e);
+    }
+    void sendToBack() {
+        // Wayland has no protocol to lower a top-level window behind other
+        // applications; Qt ignores this request there. Never substitute minimize.
+        lower();
     }
     void dimensions(int x, int y, qreal z) {
         scale = z;
@@ -178,7 +228,11 @@ class Window : public QWidget {
             titleOutline(p, {x + 5, 3, 13, 11}, face, !down);
             titleOutline(p, {x + 6, 4, 6, 5}, face, down);
         }
-        bool lowering = button(depthX, "Send to back", [this](bool) { lower(); });
+        const bool wayland =
+            QGuiApplication::platformName().startsWith("wayland", Qt::CaseInsensitive);
+        bool lowering = button(
+            depthX, wayland ? "Send to back (not supported by Wayland)" : "Send to back",
+            [this](bool) { sendToBack(); });
         QRect rear(depthX + 3, 3, 11, 8), front(depthX + 7, 6, 11, 8);
         if (lowering)
             std::swap(front, rear);
@@ -414,6 +468,8 @@ class Hippo : public Window {
                     )
                 .split(' ');
         auto ext = f.suffix().toLower();
+        if (ext == "ftm")
+            return isFamiTrackerFile(f.absoluteFilePath());
         return exts.contains(ext) || isModule(f);
     }
     static bool byName(const QString &a, const QString &b) {
@@ -1178,6 +1234,11 @@ class Hippo : public Window {
         timer.start(33);
     }
     void save() {
+        saveWindowState();
+        info.saveWindowState();
+        prefs.saveWindowState();
+        for (auto &scope : scopes)
+            scope.saveWindowState();
         settings.setValue("volume", audio.volume);
         settings.setValue("compact/scale", scale);
         settings.setValue("amiga", audio.amiga);

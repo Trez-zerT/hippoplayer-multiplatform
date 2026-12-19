@@ -5,6 +5,7 @@
 #include <QtMultimedia/QMediaPlayer>
 #include <QTimer>
 #include <QFileInfo>
+#include "furnace_backend.h"
 #include <libopenmpt/libopenmpt.hpp>
 #include <gme/gme.h>
 #ifdef WITH_SID
@@ -20,6 +21,7 @@ struct Sid {
 };
 #endif
 bool isModule(const QFileInfo &file);
+bool isFamiTrackerFile(const QString &path);
 
 class Audio : public QObject {
 #ifdef WITH_SID
@@ -33,9 +35,11 @@ class Audio : public QObject {
     std::unique_ptr<Music_Emu, decltype(&gme_delete)> game{nullptr, gme_delete};
     QIODevice *device = nullptr;
     bool draining = false;
+    std::unique_ptr<FurnaceBackend> furnace;
     void feed();
     void samples(const short *pcm, int count);
     void fail(QString why);
+    void playMediaFile(const QString &path);
 
   public:
     std::unique_ptr<openmpt::module> mod;

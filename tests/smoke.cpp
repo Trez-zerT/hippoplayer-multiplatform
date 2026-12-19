@@ -5,6 +5,7 @@
 #define QT_GUI_LIB
 #include <QtTest/QTest>
 #include <QTemporaryDir>
+#include <QElapsedTimer>
 
 static bool checkImports(Hippo &hip, const QString &track) {
     QTemporaryDir temp;
@@ -72,6 +73,8 @@ int main(int argc,char**argv){
  hip.grab().save("/tmp/opencode/hippo-150.png");
  hip.prefs.grab().save("/tmp/opencode/prefs-150.png");
  hip.prefs.hide();
+ hip.info.positionRestored=true;hip.info.move(140,95);hip.info.saveWindowState();hip.info.move(0,0);hip.info.restoreWindowState();
+ if(hip.info.pos()!=QPoint(140,95)){fprintf(stderr,"window position restore failed: %d,%d\n",hip.info.pos().x(),hip.info.pos().y());failures++;}
  // The folded corner extends through the last column of the button's bevel.
  auto rightClick = [&](int x, int y) {
      hip.repaint();
@@ -148,6 +151,32 @@ int main(int argc,char**argv){
  if(!QTest::qWaitFor([&]{return hip.audio.mod&&hip.audio.position>200;},10000))failures++;
  }
  qWarning()<<hip.catalogue.status<<hip.download.status<<hip.audio.error;
- qWarning()<<"Failures:"<<failures;
+ const auto dmf=qEnvironmentVariable("HIPPO_TEST_DMF");
+ if(!dmf.isEmpty()){
+  hip.stop();hip.queue.clear();
+  QElapsedTimer start;start.start();
+  hip.add({dmf},true,true);
+  const qint64 startMs=start.elapsed();
+  bool played=QTest::qWaitFor([&]{return hip.audio.position>150&&std::any_of(hip.audio.pcm.begin(),hip.audio.pcm.end(),[](auto s){return s!=0;});},10000);
+  fprintf(stderr,"DefleMask DMF: started=%lldms played=%d error=%s position=%lld duration=%lld\n",startMs,played,qPrintable(hip.audio.error),hip.audio.position,hip.audio.duration);
+  if(!played||hip.audio.duration<5000||hip.audio.file!=dmf)failures++;
+  if(played){
+   hip.audio.pause();QTest::qWait(180);
+   if(!hip.audio.paused||hip.audio.position<50){fprintf(stderr,"DMF pause check failed: paused=%d pos=%lld\n",hip.audio.paused,hip.audio.position);failures++;}
+   hip.audio.seek(5000);QTest::qWait(300);
+   if(hip.audio.position<4000){fprintf(stderr,"DMF seek check failed: pos=%lld\n",hip.audio.position);failures++;}
+   hip.audio.pause();
+  }
+ }
+ const auto ftm=qEnvironmentVariable("HIPPO_TEST_FTM");
+ if(!ftm.isEmpty()){
+  hip.stop();hip.queue.clear();
+  hip.add({ftm},true,true);
+  bool played=QTest::qWaitFor([&]{return hip.audio.position>150&&std::any_of(hip.audio.pcm.begin(),hip.audio.pcm.end(),[](auto s){return s!=0;});},10000);
+  fprintf(stderr,"FamiTracker FTM: played=%d error=%s position=%lld duration=%lld\n",played,qPrintable(hip.audio.error),hip.audio.position,hip.audio.duration);
+  if(!played||hip.audio.duration<500||hip.audio.file!=ftm)failures++;
+  hip.stop();
+ }
+ fprintf(stderr,"Failures: %d\n",failures);
  return failures;
 }

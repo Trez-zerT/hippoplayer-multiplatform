@@ -30,29 +30,39 @@ Drop music onto the player. Double-click a row or press Enter to play it. A sing
 
 The folded upper-right corner on a button indicates a right-click action. Hover over it for details.
 
+HippoPlayer remembers each window's position and restores it on the next launch when the display server allows apps to place windows. On Wayland the compositor controls top-level positions, so it may center windows again. Wayland also does not let apps lower windows behind other applications, so the depth gadget cannot send a window to the back there; it does nothing rather than minimize. Running with `QT_QPA_PLATFORM=xcb hippo` uses XWayland, where the depth gadget works.
+
 **Once** stops at the end of the list. **Loop** wraps, **Song** repeats the current song, **Rand** picks another item. Click the mode button to cycle, or right-click to cycle backwards. The first Modland search downloads an index (about 6 MB), cached for a week. Matching paths must contain all entered words; results are limited to 2,000. Played modules are cached under the Qt user cache directory.
 
 ## Build
 
-Use CMake 3.21+, a C++20 toolchain, Qt 6.8+ (Widgets, Multimedia, Network, Concurrent, plus DBus on Linux), libarchive, libopenmpt and Game Music Emu development packages. libsidplayfp 2.x with reSIDfp is optional. Install Qt's FFmpeg multimedia backend for modern audio. On a Fedora development host the relevant packages include `gcc-c++ cmake qt6-qtbase-devel qt6-qtmultimedia-devel libarchive-devel libopenmpt-devel game-music-emu-devel libsidplayfp-devel`.
+Use CMake 3.21+, a C++20 toolchain, Qt 6.8+ (Widgets, Multimedia, Network, Concurrent, plus DBus on Linux), libarchive, zlib, libopenmpt and Game Music Emu development packages. libsidplayfp 2.x with reSIDfp is optional. Install Qt's FFmpeg multimedia backend for modern audio. On a Fedora development host the relevant packages include `gcc-c++ cmake qt6-qtbase-devel qt6-qtmultimedia-devel libarchive-devel zlib-devel libopenmpt-devel game-music-emu-devel libsidplayfp-devel`. DefleMask `.dmf` and FamiTracker `.ftm` playback comes from the embedded Furnace engine, built from `third_party/furnace`. Fetch it and its `extern/fmt` and `extern/adpcm` submodules before configuring; CMake applies `third_party/patches/furnace-engine-lib.patch` automatically.
 
 ```sh
+git submodule update --init --depth 1 third_party/furnace
+git -C third_party/furnace submodule update --init --depth 1 extern/fmt extern/adpcm
 cmake -S . -B out -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local"
 cmake --build out --parallel
 cmake --install out
 ```
+
+The Furnace engine is a large part of the build; compiling it takes a few minutes on a typical machine. The project is licensed under GPL-2.0-or-later.
 
 The current build targets Linux. Linux launcher and MPRIS integration are conditional; other platforms have not been tested.
 
 ## Compatibility
 
 - Qt Multimedia: MP3, Ogg Vorbis, AAC/M4A, FLAC, Opus, WAV and other codecs provided by the system backend.
-- libopenmpt: MOD, XM, S3M, IT, MED and other supported tracker formats, including Amiga-style `mod.name` filenames. PatternScope and per-channel meters use the module's playback state.
+- libopenmpt: MOD, XM, S3M, IT, MED, X-Tracker DMF and other supported tracker formats, including Amiga-style `mod.name` filenames. PatternScope and per-channel meters use the module's playback state.
+- DefleMask DMF: detected by file signature (raw or zlib-compressed) and played in real time by the embedded Furnace engine. Truncated zlib checksums and a missing byte inside sample data are repaired when the music data can be recovered. Seeking and waveform/spectrum scopes work; PatternScope is not available. Playback may differ slightly from DefleMask.
+- FamiTracker FTM: FamiTracker and Dn-FamiTracker modules (raw or zlib-compressed signatures) stream in real time through the embedded Furnace engine. Files without a FamiTracker signature are rejected. Waveform/spectrum scopes and seeking work; PatternScope is not available.
 - Game Music Emu: supported console formats including NSF, SPC, GBS and VGM. SID uses optional libsidplayfp. SID tunes have no automatic length detection or seeking; use Next or Eject.
 - This release uses native file dialogs and a subset of the original preferences. It does not include the Amiga-only replay plugins, ARexx, MIDI synthesis, every online provider, or original binary program files. Exotic formats such as TFMX and AHX are not covered by the current replay engines.
 
 ## Credits
 
 Transport bitmaps and layout adapted from [HippoPlayer 2.45](https://github.com/koobo/HippoPlayer/tree/v2.45). The button frames, view and resize icons and folded corners use [2.59's `puu016.s`](https://github.com/koobo/HippoPlayer/blob/v2.59/puu016.s). The idle artwork and launcher icon were decoded from `gfx/hip.raw` and `dist/HiP.info` in [HippoPlayer 2.67](https://github.com/koobo/HippoPlayer/tree/v2.67), using the Workbench palette. See [the original MIT notice](assets/LICENSE.md).
+
+DefleMask `.dmf` and FamiTracker `.ftm` playback uses the [Furnace](https://github.com/tildearrow/furnace) headless engine by tildearrow and contributors, embedded via `third_party/furnace`. Furnace is licensed under GPL-2.0-or-later; see its license files in `share/licenses/hippo` or `third_party/furnace`. HippoPlayer's combined work is distributed under GPL-2.0-or-later; the original HippoPlayer assets/file left under `assets/` retain their MIT notice, and Topaz keeps its GPL plus font exception.
 
 HippoPlayer's `topaz_text_attr` specifies `topaz.font` at size 8. This port uses the [TrueSchool A1200 bitmap release of Topaz](https://github.com/rewtnull/amigafonts), with one logical row per doubled scanline pair. Topaz © AmigaInc.; raw version © dMG/t!s^dS! See the [font credits](assets/Topaz-README.txt), [GPL](assets/GPL-2.0.txt) and [font exception](assets/Font-exception-2.0.txt).

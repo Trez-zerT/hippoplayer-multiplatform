@@ -89,7 +89,8 @@ static QStringList matches(QString path, QString query) {
         if (!std::all_of(terms.begin(), terms.end(),
                          [&](const QString &t) { return name.contains(t, Qt::CaseInsensitive); }))
             continue;
-        if (!isModule(QFileInfo(name)) && !name.endsWith(".sid", Qt::CaseInsensitive))
+        if (!isModule(QFileInfo(name)) && !name.endsWith(".sid", Qt::CaseInsensitive) &&
+            !name.endsWith(".ftm", Qt::CaseInsensitive))
             continue;
         result << Modland::base + QString::fromLatin1(QUrl::toPercentEncoding(name, "/"));
     }
@@ -128,6 +129,9 @@ void Modland::fetch(QString url, std::function<void(QString)> done) {
         return;
     }
     auto path = cache() + hash + "." + ext;
+    // An incomplete or non-module file must not poison the download cache.
+    if (ext == "ftm" && QFileInfo(path).size() > 0 && !isFamiTrackerFile(path))
+        QFile::remove(path);
     if (QFileInfo(path).size() > 0)
         done(path);
     else

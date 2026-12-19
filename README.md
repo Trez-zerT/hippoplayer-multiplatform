@@ -4,17 +4,26 @@ A Linux recreation of K-P Koljonen’s [HippoPlayer](https://github.com/koobo/Hi
 
 ![HippoPlayer on Linux](assets/player.png)
 
-Play MOD, XM, S3M, IT, MP3, Ogg Vorbis, AAC, FLAC, Opus and more. Search Modland, save playlists and favourites, or watch tracker patterns scroll as the music plays.
+Play MOD, XM, S3M, IT, DefleMask DMF, FamiTracker FTM, MP3, Ogg Vorbis, AAC, FLAC, Opus and more. Search Modland, save playlists and favourites, or watch tracker patterns scroll as the music plays.
 
 ## Build and run
 
-You’ll need a C++20 compiler, CMake 3.21+, Qt 6.8+ (Widgets, Multimedia, Network, Concurrent and DBus), libarchive, libopenmpt and Game Music Emu. Install the development packages for these libraries. For SID playback, add libsidplayfp 2.x with reSIDfp.
+You’ll need a C++20 compiler, CMake 3.21+, Qt 6.8+ (Widgets, Multimedia, Network, Concurrent and DBus), libarchive, zlib, libopenmpt and Game Music Emu. Install the development packages for these libraries. For SID playback, add libsidplayfp 2.x with reSIDfp. DefleMask `.dmf` and FamiTracker `.ftm` files stream through the bundled [Furnace](https://github.com/tildearrow/furnace) engine; no helper program is needed.
+
+Clone with submodules, or fetch the Furnace engine and its two build dependencies:
+
+```sh
+git submodule update --init --depth 1 third_party/furnace
+git -C third_party/furnace submodule update --init --depth 1 extern/fmt extern/adpcm
+```
 
 ```sh
 cmake -S . -B out -DCMAKE_BUILD_TYPE=Release
 cmake --build out --parallel
 ./out/hippo
 ```
+
+HippoPlayer is licensed under **GPL-2.0-or-later**; see [LICENSE.md](LICENSE.md).
 
 ## Getting started
 

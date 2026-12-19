@@ -1,0 +1,3 @@
+[submodule "third_party/furnace"]
+	path = third_party/furnace
+	url = https://github.com/tildearrow/furnace
