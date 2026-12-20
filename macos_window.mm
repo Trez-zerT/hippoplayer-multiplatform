@@ -85,7 +85,7 @@ QStringList MacWindow::openFilesAndFolders(QWidget *parent, const QString &capti
         *viewedDirectory = QString::fromUtf8(panel.directoryURL.path.UTF8String);
     QStringList paths;
     if (response == NSModalResponseOK) {
-        for (NSURL *url : panel.URLs) {
+        for (NSURL *url in panel.URLs) {
             NSString *path = url.path;
             if (path)
                 paths << QString::fromUtf8(path.UTF8String);

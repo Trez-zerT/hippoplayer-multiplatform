@@ -519,13 +519,13 @@ class PlaybackWorker : public QObject {
         s.tempo = mod->get_current_tempo();
         s.rows = mod->get_pattern_num_rows(s.pattern);
         s.channels = mod->get_num_channels();
-        owner->sharedModuleStatus.store(s, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> snapshotLock(owner->moduleSnapshotMutex);
+        owner->sharedModuleStatus = s;
         if (!peakTimer.isValid() || peakTimer.elapsed() >= 30) {
             const int n = std::min(s.channels, Audio::kMaxPeaks);
             for (int i = 0; i < Audio::kMaxPeaks; ++i)
-                owner->sharedPeaks[size_t(i)].store(
-                    i < n ? mod->get_current_channel_vu_mono(i) : 0.f,
-                    std::memory_order_relaxed);
+                owner->sharedPeaks[size_t(i)] =
+                    i < n ? mod->get_current_channel_vu_mono(i) : 0.f;
             peakTimer.restart();
         }
     }
@@ -759,9 +759,11 @@ class PlaybackWorker : public QObject {
         mod = m;
         startError.clear();
         owner->sharedPosition.store(0);
-        owner->sharedModuleStatus.store(ModuleStatus{}, std::memory_order_relaxed);
-        for (auto &p : owner->sharedPeaks)
-            p.store(0.f, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> snapshotLock(owner->moduleSnapshotMutex);
+            owner->sharedModuleStatus = ModuleStatus{};
+            owner->sharedPeaks.fill(0.f);
+        }
         {
             std::lock_guard<std::mutex> lock(owner->pcmMutex);
             owner->workerPcm.fill(0);
@@ -859,9 +861,11 @@ class PlaybackWorker : public QObject {
 };
 
 void Audio::clearModuleSnapshot() {
-    sharedModuleStatus.store(ModuleStatus{}, std::memory_order_relaxed);
-    for (auto &p : sharedPeaks)
-        p.store(0.f, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(moduleSnapshotMutex);
+        sharedModuleStatus = ModuleStatus{};
+        sharedPeaks.fill(0.f);
+    }
     patternLineCache.clear();
 }
 
@@ -1456,7 +1460,8 @@ void Audio::play(QString path, int sub) {
 }
 
 ModuleStatus Audio::moduleStatus() const {
-    return sharedModuleStatus.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(moduleSnapshotMutex);
+    return sharedModuleStatus;
 }
 
 QString Audio::patternLine(int pattern, int row, int channels, int length) const {
@@ -1486,7 +1491,8 @@ QString Audio::patternLine(int pattern, int row, int channels, int length) const
 float Audio::channelPeak(int channel) const {
     if (channel < 0 || channel >= kMaxPeaks)
         return 0.f;
-    return sharedPeaks[size_t(channel)].load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(moduleSnapshotMutex);
+    return sharedPeaks[size_t(channel)];
 }
 
 void Audio::seek(qint64 ms) {

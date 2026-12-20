@@ -73,8 +73,9 @@ class Audio : public QObject {
     // snapshots instead of taking this lock on every paint.
     mutable std::recursive_mutex modMutex;
     static constexpr int kMaxPeaks = 128;
-    std::atomic<ModuleStatus> sharedModuleStatus{};
-    std::array<std::atomic<float>, kMaxPeaks> sharedPeaks{};
+    mutable std::mutex moduleSnapshotMutex;
+    ModuleStatus sharedModuleStatus{};
+    std::array<float, kMaxPeaks> sharedPeaks{};
     mutable QHash<quint64, QString> patternLineCache;
     // Audio-thread PCM is published to the GUI-side snapshot by visualRefresh.
     std::mutex pcmMutex;
