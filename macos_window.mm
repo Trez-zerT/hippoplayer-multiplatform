@@ -61,3 +61,35 @@ void MacWindow::restoreLevel(QWidget *window) {
         [ns orderFront:nil];
     }
 }
+
+QStringList MacWindow::openFilesAndFolders(QWidget *parent, const QString &caption,
+                                           const QString &directory, QString *viewedDirectory) {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.title = [NSString stringWithUTF8String:caption.toUtf8().constData()];
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = YES;
+    panel.allowsMultipleSelection = YES;
+    panel.resolvesAliases = YES;
+    panel.treatsFilePackagesAsDirectories = NO;
+    if (!directory.isEmpty()) {
+        const QByteArray dir = directory.toUtf8();
+        panel.directoryURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:dir.constData()]
+                                        isDirectory:YES];
+    }
+    NSWindow *ns = nativeWindow(parent);
+    if (ns)
+        [ns makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+    const NSModalResponse response = [panel runModal];
+    if (viewedDirectory && panel.directoryURL.path)
+        *viewedDirectory = QString::fromUtf8(panel.directoryURL.path.UTF8String);
+    QStringList paths;
+    if (response == NSModalResponseOK) {
+        for (NSURL *url : panel.URLs) {
+            NSString *path = url.path;
+            if (path)
+                paths << QString::fromUtf8(path.UTF8String);
+        }
+    }
+    return paths;
+}

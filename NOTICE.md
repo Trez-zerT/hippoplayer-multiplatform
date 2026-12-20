@@ -32,9 +32,9 @@ MOD, XM, S3M, IT, MED and X-Tracker DMF playback uses [libopenmpt](https://lib.o
 
 NSF, NSFE, SPC, GBS, VGM, AY, SAP, KSS, GYM and HES playback uses [Game Music Emu](https://github.com/libgme/game-music-emu), Copyright © Game Music Emu contributors, under the GNU Lesser General Public License v2.1 or later.
 
-## SID playback: libsidplayfp and reSIDfp
+## SID playback: libsidplayfp, reSIDfp and reSID
 
-SID playback uses [libsidplayfp](https://github.com/libsidplayfp/libsidplayfp) with its reSIDfp emulation engine, Copyright © libsidplayfp contributors, under the GNU General Public License v2.0 or later. SID playback is optional at build time and is included in the release packages.
+SID playback uses [libsidplayfp](https://github.com/libsidplayfp/libsidplayfp) with its reSIDfp emulation engine, automatically falling back to the lower-CPU reSID fast emulation on slower hardware when available, Copyright © libsidplayfp contributors, under the GNU General Public License v2.0 or later. SID playback is optional at build time and is included in the release packages.
 
 ## Archive and compression support
 

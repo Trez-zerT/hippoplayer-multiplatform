@@ -75,7 +75,7 @@ void Modland::request(QString url, QString destination, std::function<void(QStri
     });
 }
 
-static QStringList matches(QString path, QString query) {
+static QStringList matches(QString path, QString query, int formats) {
     std::unique_ptr<archive, decltype(&archive_read_free)> zip(archive_read_new(),
                                                                archive_read_free);
     archive_read_support_format_zip(zip.get());
@@ -102,6 +102,8 @@ static QStringList matches(QString path, QString query) {
             break;
         data.append(block, count);
     }
+    static const QStringList chiptuneExts =
+        QString("ay gbs gym hes kss nsf nsfe sap spc vgm vgz").split(' ');
     QStringList result;
     auto terms = query.split(' ', Qt::SkipEmptyParts);
     qsizetype offset = 0;
@@ -118,16 +120,24 @@ static QStringList matches(QString path, QString query) {
         if (!std::all_of(terms.begin(), terms.end(),
                          [&](const QString &t) { return name.contains(t, Qt::CaseInsensitive); }))
             continue;
-        if (!isModule(QFileInfo(name)) && !name.endsWith(".sid", Qt::CaseInsensitive) &&
-            !name.endsWith(".rsid", Qt::CaseInsensitive) &&
-            !name.endsWith(".ftm", Qt::CaseInsensitive) &&
-            !name.endsWith(".fur", Qt::CaseInsensitive))
+        const QString ext = QFileInfo(name).suffix().toLower();
+        bool accepted = false;
+        if ((formats & Modland::Trackers) && isModule(QFileInfo(name)))
+            accepted = true;
+        if (!accepted && (formats & Modland::Sid) && (ext == "sid" || ext == "rsid"))
+            accepted = true;
+        if (!accepted && (formats & Modland::Chiptunes) && chiptuneExts.contains(ext))
+            accepted = true;
+        if (!accepted && (formats & Modland::Furnace) &&
+            (ext == "dmf" || ext == "ftm" || ext == "fur"))
+            accepted = true;
+        if (!accepted)
             continue;
         result << Modland::base + QString::fromLatin1(QUrl::toPercentEncoding(name, "/"));
     }
     return result;
 }
-void Modland::search(QString query, std::function<void(QStringList)> done) {
+void Modland::search(QString query, int formats, std::function<void(QStringList)> done) {
     cancel();
     auto serial = generation;
     auto run = [=, this](QString path) {
@@ -142,7 +152,7 @@ void Modland::search(QString query, std::function<void(QStringList)> done) {
                 result.isEmpty() ? "No matches" : QString("Modland: %1 matches").arg(result.size());
             done(result);
         });
-        watcher->setFuture(QtConcurrent::run(matches, path, query));
+        watcher->setFuture(QtConcurrent::run(matches, path, query, formats));
     };
     auto path = cache() + "allmods.zip";
     if (QFileInfo(path).exists() &&

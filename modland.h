@@ -32,8 +32,15 @@ class Modland : public QObject {
 
   public:
     static inline const QString base = "https://modland.com/pub/modules/";
+    enum FormatFlag {
+        Trackers = 1,
+        Sid = 2,
+        Chiptunes = 4,
+        Furnace = 8,
+        AllFormats = Trackers | Sid | Chiptunes | Furnace
+    };
     QString status;
     void cancel();
-    void search(QString query, std::function<void(QStringList)> done);
+    void search(QString query, int formats, std::function<void(QStringList)> done);
     void fetch(QString url, std::function<void(QString)> done);
 };

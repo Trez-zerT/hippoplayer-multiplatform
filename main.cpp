@@ -20,6 +20,7 @@
  * the MIT notice in assets/LICENSE.md.
  */
 #include "audio.h"
+#include "metadata.h"
 #include "modland.h"
 #ifdef Q_OS_MACOS
 #include "macos_window.h"
@@ -29,6 +30,7 @@
 #endif
 #include "assets/buttons.h"
 #include <QFile>
+#include <QElapsedTimer>
 #include <QApplication>
 #include <QDir>
 #include <QFutureWatcher>
@@ -46,14 +48,19 @@
 #include <QSet>
 #include <QWindow>
 #include <QMouseEvent>
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDragLeaveEvent>
+#include <QDropEvent>
 #include <QMenu>
 #include <numbers>
 #include <complex>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 
 #ifndef HIPPO_VERSION
-#define HIPPO_VERSION "1.0.4"
+#define HIPPO_VERSION "1.0.5"
 #endif
 
 const QColor grey("#aaaaaa"), blue("#6688bb"), black("#000000"), white("#ffffff");
@@ -485,11 +492,16 @@ class Hippo : public Window {
     std::array<Window, 4> scopes{Window("HippoScope"), Window("Spectrum"), Window("PatternScope"),
                                  Window("Channel meters")};
     QStringList queue, favourites, browser, results;
+    QHash<QString, TrackMeta> metadataCache;
+    QSet<QString> metadataPending;
+    bool metadataJobRunning = false;
     int source = 0, current = -1;
     QString playing;
     QVariantMap favouriteSongs;
-    QString directory, lastFind, scanStatus;
+    QString directory, lastFind, scanStatus, lastModlandQuery;
     int scanCount = 0;
+    int modlandFormats = Modland::AllFormats;
+    int prefsTab = 0;
     int view = 0, selected = 0, top = 0, mode = 0, infoTop = 0;
     QSet<int> selection;
     int selectionAnchor = 0;
@@ -501,6 +513,12 @@ class Hippo : public Window {
     QList<int> dragRows;
     int dragGap = -1;
     QPoint lastDragPoint;
+    QElapsedTimer listPressClock;
+    bool rightHoldOpened = false;
+    QPoint listPressGlobal;
+    bool externalDragActive = false;
+    int externalDropGap = -1;
+    QPoint lastExternalDragPoint;
     bool restore = true, advance = false;
     QSet<QString> failedTracks;
     int direction = 1;
@@ -515,6 +533,107 @@ class Hippo : public Window {
     int listY() const { return titleHeight + (audio.file.isEmpty() ? 53 : 67); }
     int rows() const { return std::max(1, (qFloor(height() / scale) - listY() - 6) / 9); }
     int expandedHeight = 0;
+
+    QString displayLabel(const QString &file) const {
+        if (file.startsWith("http") || file.startsWith(Modland::base) || divider(file))
+            return nameOf(file);
+        const auto it = metadataCache.constFind(file);
+        if (it == metadataCache.constEnd() || it->isEmpty())
+            return nameOf(file);
+        const TrackMeta &m = *it;
+        QString label = m.title.isEmpty() ? nameOf(file) : m.title;
+        QString details;
+        if (!m.artist.isEmpty() && !m.album.isEmpty())
+            details = m.artist + " - " + m.album;
+        else
+            details = !m.artist.isEmpty() ? m.artist : m.album;
+        if (!details.isEmpty())
+            label += " (" + details + ")";
+        return label;
+    }
+
+    void syncAudioMetadata() {
+        if (audio.file.isEmpty() || audio.file.startsWith("http") ||
+            audio.file.startsWith(Modland::base))
+            return;
+        TrackMeta current{audio.title.trimmed(), audio.artist.trimmed(), audio.album.trimmed()};
+        if (current.isEmpty())
+            return;
+        auto &cached = metadataCache[audio.file];
+        bool changed = false;
+        if (cached.title.isEmpty() && !current.title.isEmpty()) {
+            cached.title = current.title;
+            changed = true;
+        }
+        if (cached.artist.isEmpty() && !current.artist.isEmpty()) {
+            cached.artist = current.artist;
+            changed = true;
+        }
+        if (cached.album.isEmpty() && !current.album.isEmpty()) {
+            cached.album = current.album;
+            changed = true;
+        }
+        if (changed)
+            update();
+    }
+
+    void requestVisibleMetadata() {
+        if (metadataJobRunning)
+            return;
+        const auto &current = list();
+        QStringList batch;
+        const int last = std::min<int>(int(current.size()), top + rows() + 2);
+        for (int i = std::max(0, top); i < last; ++i) {
+            const QString &file = current[i];
+            if (file.startsWith("http") || file.startsWith(Modland::base) || divider(file) ||
+                metadataCache.contains(file) || metadataPending.contains(file))
+                continue;
+            const QFileInfo info(file);
+            if (!info.isFile() || !info.isReadable())
+                continue;
+            metadataPending.insert(file);
+            batch << file;
+            if (batch.size() >= 8)
+                break;
+        }
+        if (batch.isEmpty())
+            return;
+        metadataJobRunning = true;
+        auto results = std::make_shared<QList<QPair<QString, TrackMeta>>>();
+        auto *watcher = new QFutureWatcher<void>(this);
+        connect(watcher, &QFutureWatcher<void>::finished, this, [this, watcher, batch, results] {
+            watcher->deleteLater();
+            bool changed = false;
+            for (const auto &entry : *results) {
+                TrackMeta merged = entry.second;
+                const auto existing = metadataCache.constFind(entry.first);
+                if (existing != metadataCache.constEnd()) {
+                    if (merged.title.isEmpty())
+                        merged.title = existing->title;
+                    if (merged.artist.isEmpty())
+                        merged.artist = existing->artist;
+                    if (merged.album.isEmpty())
+                        merged.album = existing->album;
+                    if (!(merged == *existing)) {
+                        metadataCache.insert(entry.first, merged);
+                        changed = true;
+                    }
+                } else {
+                    metadataCache.insert(entry.first, merged);
+                    changed = true;
+                }
+            }
+            for (const auto &path : batch)
+                metadataPending.remove(path);
+            metadataJobRunning = false;
+            if (changed)
+                update();
+        });
+        watcher->setFuture(QtConcurrent::run([batch, results] {
+            for (const auto &path : batch)
+                results->append({path, readTrackMetadata(path)});
+        }));
+    }
     void toggleListBox() {
         if (allowResize) {
             expandedHeight = height();
@@ -528,7 +647,7 @@ class Hippo : public Window {
         }
         update();
     }
-    void viewPopup() {
+    void viewPopup(const QPoint &globalPos = QPoint()) {
         QMenu menu(this);
         auto add = [&](const QString &label, bool enabled, std::function<void()> fn,
                        bool checkable = false, bool checked = false) {
@@ -564,7 +683,7 @@ class Hippo : public Window {
         add("Reverse order", canMove && list().size() > 1, [this] { reverseList(); });
         add("Randomize order", canMove && list().size() > 1, [this] { randomizeList(); });
         add("Sort by filename\tS", canMove, [this] { sortList(); });
-        menu.exec(mapToGlobal(QPoint(9, listY() + 14) * scale));
+        menu.exec(globalPos.isNull() ? mapToGlobal(QPoint(9, listY() + 14) * scale) : globalPos);
     }
     const QString dividerPrefix = "#HIPPO-DIVIDER:";
     bool divider(const QString &entry) const { return entry.startsWith(dividerPrefix); }
@@ -969,17 +1088,30 @@ class Hippo : public Window {
         else
             select(0);
     }
+    void runModlandSearch(const QString &query, bool switchView) {
+        lastModlandQuery = query;
+        if (switchView) {
+            results.clear();
+            setView(3);
+        } else {
+            results.clear();
+            selected = 0;
+            selection.clear();
+            top = 0;
+            update();
+        }
+        catalogue.search(query, modlandFormats, [this](QStringList hits) {
+            results = hits;
+            if (view == 3)
+                select(0);
+            update();
+        });
+    }
     void search() {
         auto query = QInputDialog::getText(this, "Search Modland", "Artist or title:").trimmed();
         if (query.isEmpty())
             return;
-        results.clear();
-        setView(3);
-        catalogue.search(query, [this](QStringList hits) {
-            results = hits;
-            if (view == 3)
-                select(0);
-        });
+        runModlandSearch(query, true);
     }
     void saveModule() {
         auto url = list().value(selected);
@@ -1014,7 +1146,8 @@ class Hippo : public Window {
         const int order = nameOf(a).compare(nameOf(b), Qt::CaseInsensitive);
         return order == 0 ? a < b : order < 0;
     }
-    void add(QStringList paths, bool replace = false, bool start = false, bool insert = false) {
+    void add(QStringList paths, bool replace = false, bool start = false, bool insert = false,
+             int insertAt = -1) {
         QStringList items;
         // File pickers and drops may deliver a directory as an unordered
         // selection of files. Sort both forms, but keep playlists and URLs in place.
@@ -1076,19 +1209,39 @@ class Hippo : public Window {
             stop();
             queue.clear();
         }
-        int index = insert ? std::min(selected + 1, int(queue.size())) : queue.size();
-        if (index < queue.size()) {
+        const int count = int(queue.size());
+        int index;
+        if (insertAt >= 0)
+            index = qBound(0, insertAt, count);
+        else if (insert)
+            index = std::min(selected + 1, count);
+        else
+            index = count;
+        if (index < count) {
             queue = queue.mid(0, index) + items + queue.mid(index);
             if (source == 0 && current >= index)
                 current += items.size();
         } else
             queue += items;
-        setView(0);
+        if (view != 0)
+            setView(0);
         select(index);
         if (start)
             play();
     }
     QStringList pickPaths(const QString &caption, const QStringList &filters = {}) {
+#ifdef Q_OS_MACOS
+        Q_UNUSED(filters);
+        QString viewedDirectory;
+        const auto paths =
+            MacWindow::openFilesAndFolders(this, caption, directory, &viewedDirectory);
+        if (!paths.isEmpty()) {
+            const QFileInfo first(paths.first());
+            directory = first.isDir() ? first.absoluteFilePath() : first.absolutePath();
+        } else if (!viewedDirectory.isEmpty() && QFileInfo(viewedDirectory).isDir()) {
+            directory = QDir(viewedDirectory).absolutePath();
+        }
+#else
         HippoOpenDialog dialog(this, caption, directory);
         if (!filters.isEmpty())
             dialog.setNameFilters(filters);
@@ -1103,6 +1256,7 @@ class Hippo : public Window {
             if (viewed.exists() && QFileInfo(viewed.absolutePath()).isDir())
                 directory = viewed.absolutePath();
         }
+#endif
         settings.setValue("directory", directory);
         settings.sync();
         return paths;
@@ -1604,8 +1758,8 @@ class Hippo : public Window {
         gadgets.append({bar, "Scroll", {}});
         sliderFrame(p, bar);
         // Loading a track inserts a seek row; keep the selection in the shorter
-        // viewport, except while an internal drag is auto-scrolling.
-        if (!listDragging)
+        // viewport, except while a drag is auto-scrolling the list.
+        if (!listDragging && !externalDragActive)
             top = qBound(0, std::max(top, selected - rows() + 1),
                          std::max(0, int(list().size()) - rows()));
         int knob =
@@ -1619,15 +1773,17 @@ class Hippo : public Window {
         for (int i = 0; i < rows() && i + top < list().size(); i++) {
             int j = top + i, y = y0 + 2 + i * 9;
             auto &file = list()[j];
-            QString label = nameOf(file);
+            QString label = displayLabel(file);
             if (divider(file))
                 label = "-- " + file.mid(dividerPrefix.size()) + " --";
-            if (view == 2 && QFileInfo(file).isDir())
-                label = (j == 0 && !QDir(directory).isRoot()) ? "[..]" : "[" + label + "]";
-            const bool rowSelected = selection.contains(j);
+            else if (view == 2 && QFileInfo(file).isDir())
+                label = (j == 0 && !QDir(directory).isRoot()) ? "[..]" : "[" + nameOf(file) + "]";
+            // While dragging external files in, keep the list visually quiet so
+            // the single blue insertion line is unambiguous.
+            const bool rowSelected = !externalDragActive && selection.contains(j);
             if (rowSelected) {
                 p.fillRect(31, y - 1, w - 40, 9, blue);
-            } else if (j == selected) {
+            } else if (!externalDragActive && j == selected) {
                 p.fillRect(31, y - 1, w - 40, 1, blue);
                 p.fillRect(31, y + 7, w - 40, 1, blue);
                 p.fillRect(31, y - 1, 1, 9, blue);
@@ -1641,9 +1797,12 @@ class Hippo : public Window {
                  rowSelected ? white : black);
             gadgets.append({{30, y - 1, w - 40, 9}, file, {}});
         }
-        if (listDragging && dragGap >= top && dragGap <= top + rows() &&
-            dragGap <= list().size()) {
-            const int gy = y0 + 1 + (dragGap - top) * 9 - 1;
+        const bool externalDrop =
+            externalDragActive && externalDropGap >= 0 && view == 0;
+        const int activeGap = listDragging ? dragGap : externalDropGap;
+        if ((listDragging || externalDrop) && activeGap >= top &&
+            activeGap <= top + rows() && activeGap <= list().size()) {
+            const int gy = y0 + (activeGap - top) * 9;
             if (gy >= y0 && gy < h - 4)
                 p.fillRect(30, gy, w - 40, 2, blue);
         }
@@ -1662,40 +1821,151 @@ class Hippo : public Window {
             toggleListBox();
         dimensions(264, titleHeight + 126, z);
         info.dimensions(264, 100, z);
-        prefs.dimensions(264, 141, z);
+        prefs.dimensions(264, 177, z);
         for (int i = 0; i < 4; i++)
             scopes[i].dimensions(i == 2 ? 360 : 264, 96, z);
     }
     void preferences(QPainter &p, int, int) {
-        text(p, 9, titleHeight + 5, "Scale");
-        for (int i = 0; i < int(scales.size()); ++i) {
-            const auto factor = scales[i];
-            prefs.gadget(
-                p, {57 + 40 * i, titleHeight + 2, 38, 13}, QString::number(factor) + "x", "Pixel scale",
-                [this, factor](bool) { resizeAll(factor); }, factor == scale);
+        const QString tabs[] = {"General", "SID", "Modland"};
+        for (int i = 0; i < 3; ++i)
+            prefs.gadget(p, {9 + 83 * i, titleHeight + 2, 80, 13}, tabs[i], "Preferences page",
+                         [this, i](bool) { prefsTab = i; }, prefsTab == i);
+
+        if (prefsTab == 0) {
+            text(p, 9, titleHeight + 23, "Scale");
+            for (int i = 0; i < int(scales.size()); ++i) {
+                const auto factor = scales[i];
+                prefs.gadget(
+                    p, {57 + 40 * i, titleHeight + 20, 38, 13}, QString::number(factor) + "x",
+                    "Pixel scale", [this, factor](bool) { resizeAll(factor); }, factor == scale);
+            }
+            prefs.gadget(p, {9, 52, 120, 13}, audio.amiga ? "Paula: On" : "Paula: Off",
+                         "Amiga resampling", [this](bool) { audio.filter(!audio.amiga); });
+            prefs.gadget(p, {132, 52, 123, 13}, restore ? "Keep list: Yes" : "Keep list: No",
+                         "Restore playlist on startup", [this](bool) { restore = !restore; });
+            for (int i = 0; i < 4; i++)
+                prefs.gadget(
+                    p, {9 + (i % 2) * 123, 68 + (i / 2) * 16, 120, 14}, scopes[i].caption,
+                    "Toggle scope", [this, i](bool) { toggle(scopes[i]); }, scopes[i].isVisible());
+            prefs.gadget(p, {9, 103, 120, 14}, "Open URL", "HTTP(S) radio stream",
+                         [this](bool) { url(); });
+            prefs.gadget(p, {132, 103, 123, 14}, "Browse", "Open directory",
+                         [this](bool) { setView(2); });
+            prefs.gadget(p, {9, 120, 120, 14}, "Play: " + modes[mode], "Playback mode",
+                         [this](bool) { mode = (mode + 1) % 4; });
+        } else if (prefsTab == 1) {
+            const int rowY = titleHeight + 22;
+            static const QStringList sidModels{"Auto", "6581", "8580"};
+            static const QStringList c64Models{"Auto", "PAL", "NTSC", "Old NTSC", "Drean", "PAL-M"};
+            const QStringList engines = Audio::sidFastSupported()
+                                            ? QStringList{"Auto", "reSIDfp", "reSID fast"}
+                                            : QStringList{"Auto", "reSIDfp"};
+            auto sidRow = [&](int row, const QString &label, const QString &value,
+                              const QString &hint, std::function<void(bool)> action) {
+                text(p, 9, rowY + row * 17 + 3, label.left(15));
+                prefs.gadget(p, {132, rowY + row * 17, 123, 13}, value, hint,
+                             std::move(action));
+            };
+            sidRow(0, "SID chip", sidModels[qBound(0, audio.sidSettings.model, 2)],
+                   "SID chip model (applies on next SID load)", [this](bool) {
+                       audio.sidSettings.model = (audio.sidSettings.model + 1) % 3;
+                   });
+            sidRow(1, "C64 model", c64Models[qBound(0, audio.sidSettings.c64Model, 5)],
+                   "C64 model / clock (applies on next SID load)", [this](bool) {
+                       audio.sidSettings.c64Model = (audio.sidSettings.c64Model + 1) % 6;
+                   });
+            QString engineValue;
+            if (audio.sidSettings.engine == 2 && !Audio::sidFastSupported())
+                engineValue = "reSIDfp";
+            else
+                engineValue = engines.value(audio.sidSettings.engine, "Auto");
+            sidRow(2, "SID engine", engineValue, "SID emulation engine (applies on next SID load)",
+                   [this](bool) {
+                       const int maxEngine = Audio::sidFastSupported() ? 2 : 1;
+                       if (audio.sidSettings.engine >= maxEngine)
+                           audio.sidSettings.engine = 0;
+                       else
+                           ++audio.sidSettings.engine;
+                   });
+            sidRow(3, "8580 boost", audio.sidSettings.digiBoost ? "On" : "Off",
+                   "Enable digi boost for 8580 SID", [this](bool) {
+                       audio.sidSettings.digiBoost = !audio.sidSettings.digiBoost;
+                   });
+            sidRow(4, "SID filter", audio.sidSettings.filter ? "On" : "Off",
+                   "Enable SID filter emulation", [this](bool) {
+                       audio.sidSettings.filter = !audio.sidSettings.filter;
+                   });
+            const QString headerLine = audio.sidHeader.isEmpty() ? "Header: no SID loaded" : audio.sidHeader;
+            const QString usingLine = audio.sidUsing.isEmpty() ? "Using: --" : audio.sidUsing;
+            const QString engineLine = audio.sidEngine.isEmpty() ? "Engine: --" : audio.sidEngine;
+            const int statusY = rowY + 5 * 17 + 3;
+            text(p, 9, statusY, headerLine.left(30));
+            text(p, 9, statusY + 9, usingLine.left(30));
+            text(p, 9, statusY + 18, engineLine.left(30));
+        } else {
+            text(p, 9, titleHeight + 23, "Format filters");
+            auto formatToggle = [&](int x, int y, int w, const QString &label, int bit,
+                                    const QString &hint) {
+                prefs.gadget(p, {x, y, w, 14}, label, hint,
+                             [this, bit](bool) {
+                                 modlandFormats ^= bit;
+                                 if (view == 3 && !lastModlandQuery.isEmpty())
+                                     runModlandSearch(lastModlandQuery, false);
+                             },
+                             (modlandFormats & bit) != 0);
+            };
+            formatToggle(9, 52, 120, "Trackers", Modland::Trackers,
+                         "Include tracker modules in Modland searches");
+            formatToggle(132, 52, 123, "SID", Modland::Sid,
+                         "Include SID and RealSID tunes in Modland searches");
+            formatToggle(9, 68, 120, "Chiptunes", Modland::Chiptunes,
+                         "Include console chiptune formats in Modland searches");
+            formatToggle(132, 68, 123, "DMF/FTM/FUR", Modland::Furnace,
+                         "Include DefleMask, FamiTracker and Furnace modules in Modland searches");
+
+            QStringList enabled;
+            if (modlandFormats & Modland::Trackers)
+                enabled << "Trackers";
+            if (modlandFormats & Modland::Sid)
+                enabled << "SID";
+            if (modlandFormats & Modland::Chiptunes)
+                enabled << "Chiptunes";
+            if (modlandFormats & Modland::Furnace)
+                enabled << "DMF/FTM/FUR";
+            QStringList summaryLines;
+            if (enabled.isEmpty())
+                summaryLines << "Enabled: none";
+            else if (enabled.size() == 4)
+                summaryLines << "Enabled: all formats";
+            else {
+                QString line = "Enabled:";
+                for (const auto &name : enabled) {
+                    if (line.size() + 1 + name.size() > 30) {
+                        summaryLines << line;
+                        line = "  " + name;
+                    } else {
+                        line += " " + name;
+                    }
+                }
+                if (!line.isEmpty())
+                    summaryLines << line;
+            }
+            for (int i = 0; i < summaryLines.size() && i < 3; ++i)
+                text(p, 9, 91 + i * 9, summaryLines[i]);
+
+            prefs.gadget(p, {9, 125, 120, 14}, "Search Modland", "Search Modland modules",
+                         [this](bool) { search(); });
+            prefs.gadget(p, {132, 125, 123, 14}, "Save selection",
+                         "Save the selected Modland result to a file",
+                         [this](bool) { saveModule(); });
         }
-        prefs.gadget(p, {9, 34, 120, 13}, audio.amiga ? "Paula: On" : "Paula: Off",
-                     "Amiga resampling", [this](bool) { audio.filter(!audio.amiga); });
-        prefs.gadget(p, {132, 34, 123, 13}, restore ? "Keep list: Yes" : "Keep list: No",
-                     "Restore playlist on startup", [this](bool) { restore = !restore; });
-        for (int i = 0; i < 4; i++)
-            prefs.gadget(
-                p, {9 + (i % 2) * 123, 50 + (i / 2) * 16, 120, 14}, scopes[i].caption,
-                "Toggle scope", [this, i](bool) { toggle(scopes[i]); }, scopes[i].isVisible());
-        prefs.gadget(p, {9, 85, 120, 14}, "Open URL", "HTTP(S) radio stream",
-                     [this](bool) { url(); });
-        prefs.gadget(p, {132, 85, 123, 14}, "Browse", "Open directory",
-                     [this](bool) { setView(2); });
-        prefs.gadget(p, {9, 102, 120, 14}, "Play: " + modes[mode], "Playback mode",
-                     [this](bool) { mode = (mode + 1) % 4; });
-        prefs.gadget(p, {132, 102, 123, 14}, "Save", "Save settings", [this](bool) {
+
+        prefs.gadget(p, {9, 155, 120, 14}, "Save", "Save settings", [this](bool) {
             save();
             prefs.hide();
         });
-        prefs.gadget(p, {9, 119, 120, 14}, "Modland", "Search for modules",
-                     [this](bool) { search(); });
-        prefs.gadget(p, {132, 119, 123, 14}, "Download", "Save Modland selection",
-                     [this](bool) { saveModule(); });
+        prefs.gadget(p, {132, 155, 123, 14}, "Close", "Close preferences",
+                     [this](bool) { prefs.hide(); });
     }
     void url() {
         auto address = QInputDialog::getText(this, "Open stream", "HTTP or HTTPS URL:").trimmed();
@@ -1796,6 +2066,13 @@ class Hippo : public Window {
         audio.finished = [this] { advance = true; };
         audio.setVolume(settings.value("volume", 80).toInt());
         audio.filter(settings.value("amiga", true).toBool());
+        audio.sidSettings.model = qBound(0, settings.value("sidModel", 0).toInt(), 2);
+        audio.sidSettings.c64Model = qBound(0, settings.value("c64Model", 0).toInt(), 5);
+        audio.sidSettings.engine = qBound(0, settings.value("sidEngine", 0).toInt(), 2);
+        audio.sidSettings.digiBoost = settings.value("digiBoost", false).toBool();
+        audio.sidSettings.filter = settings.value("sidFilter", true).toBool();
+        modlandFormats =
+            settings.value("modlandFormats", int(Modland::AllFormats)).toInt() & Modland::AllFormats;
         restore = settings.value("restore", true).toBool();
         directory = settings.value("directory", QDir::homePath()).toString();
         mode = qBound(0, settings.value("mode", 0).toInt(), 3);
@@ -1833,12 +2110,22 @@ class Hippo : public Window {
             update();
         };
         connect(&timer, &QTimer::timeout, this, [this] {
-            if (listDragging)
+            if (listDragging || externalDragActive)
                 autoScrollListDrag();
+            if (listPressButton == Qt::RightButton && !rightHoldOpened &&
+                listPressClock.isValid() && listPressClock.elapsed() >= 500) {
+                rightHoldOpened = true;
+                const QPoint globalPos = listPressGlobal;
+                cancelListInteraction();
+                update();
+                viewPopup(globalPos);
+            }
             if (advance)
                 step(1, true);
             if (!allowResize && height() != qCeil((listY() + 3) * scale))
                 setFixedHeight(qCeil((listY() + 3) * scale));
+            syncAudioMetadata();
+            requestVisibleMetadata();
             caption = clockText(audio.position);
             if (!audio.file.isEmpty() && !audio.streaming)
                 caption += " / " +
@@ -1884,6 +2171,12 @@ class Hippo : public Window {
         settings.setValue("volume", audio.volume);
         settings.setValue("compact/scale", scale);
         settings.setValue("amiga", audio.amiga);
+        settings.setValue("sidModel", audio.sidSettings.model);
+        settings.setValue("c64Model", audio.sidSettings.c64Model);
+        settings.setValue("sidEngine", audio.sidSettings.engine);
+        settings.setValue("digiBoost", audio.sidSettings.digiBoost);
+        settings.setValue("sidFilter", audio.sidSettings.filter);
+        settings.setValue("modlandFormats", modlandFormats);
         settings.setValue("compact/size", allowResize ? size() : QSize(width(), expandedHeight));
         settings.setValue("mode", mode);
         settings.setValue("directory", directory);
@@ -1898,12 +2191,11 @@ class Hippo : public Window {
         save();
         QApplication::quit();
     }
-    bool listPanePoint(QPointF pos, int *row = nullptr) const {
+    bool listPanePointPx(const QPoint &pt, int *row = nullptr) const {
         if (row)
             *row = -1;
         if (!allowResize)
             return false;
-        const QPoint pt = pixel(pos);
         const int w = qFloor(width() / scale), h = qFloor(height() / scale), y0 = listY();
         if (pt.x() < 29 || pt.x() >= w - 7 || pt.y() < y0 || pt.y() >= h - 4)
             return false;
@@ -1923,33 +2215,57 @@ class Hippo : public Window {
         }
         return true;
     }
-    void updateDragGap(QPoint pt) {
-        if (!listDragging)
-            return;
+    bool listPanePoint(QPointF pos, int *row = nullptr) const {
+        return listPanePointPx(pixel(pos), row);
+    }
+    int dropGapForPoint(const QPoint &pt) const {
         const int y0 = listY();
         const double pos = (pt.y() - (y0 + 1)) / 9.0;
         const int gapSlot = int(std::floor(pos + 0.5));
-        dragGap = qBound(0, top + qBound(0, gapSlot, rows()), std::max(0, int(list().size())));
+        return qBound(0, top + qBound(0, gapSlot, rows()), std::max(0, int(list().size())));
     }
-    void autoScrollListDrag() {
+    void updateDragGap(QPoint pt) {
         if (!listDragging)
             return;
+        dragGap = dropGapForPoint(pt);
+    }
+    void updateExternalDropGap(const QPoint &pt) {
+        lastExternalDragPoint = pt;
+        if (view == 0 && listPanePointPx(pt))
+            externalDropGap = dropGapForPoint(pt);
+        else
+            externalDropGap = -1;
+    }
+    void autoScrollListDrag() {
+        const bool external = !listDragging && externalDragActive;
+        if (!listDragging && !external)
+            return;
+        if (external && externalDropGap < 0)
+            return;
+        const QPoint &point = external ? lastExternalDragPoint : lastDragPoint;
         const int h = qFloor(height() / scale), y0 = listY();
         const int topEdge = y0 + 1 + 9;
         const int bottomEdge = h - 6 - 9;
         bool changed = false;
-        if (lastDragPoint.y() < topEdge && top > 0) {
+        if (point.y() < topEdge && top > 0) {
             --top;
             changed = true;
-        } else if (lastDragPoint.y() >= bottomEdge && top + rows() < list().size()) {
+        } else if (point.y() >= bottomEdge && top + rows() < list().size()) {
             ++top;
             changed = true;
         }
         if (changed) {
             top = qBound(0, top, std::max(0, int(list().size()) - rows()));
-            updateDragGap(lastDragPoint);
+            if (external)
+                updateExternalDropGap(point);
+            else
+                updateDragGap(point);
             update();
         }
+    }
+    void clearExternalDrag() {
+        externalDragActive = false;
+        externalDropGap = -1;
     }
     void cancelListInteraction() {
         listDragging = false;
@@ -1957,6 +2273,8 @@ class Hippo : public Window {
         dragGap = -1;
         listPressButton = Qt::NoButton;
         listPressRow = -1;
+        listPressClock.invalidate();
+        rightHoldOpened = false;
     }
     void finalizeListDrop(QPointF pos) {
         updateDragGap(pixel(pos));
@@ -1987,6 +2305,14 @@ class Hippo : public Window {
             listDragging = false;
             dragRows.clear();
             dragGap = -1;
+            listPressGlobal = mapToGlobal(pos.toPoint());
+            if (e->button() == Qt::RightButton) {
+                listPressClock.restart();
+                rightHoldOpened = false;
+            } else {
+                listPressClock.invalidate();
+                rightHoldOpened = false;
+            }
             if (e->button() == Qt::LeftButton) {
                 handleRowSelect(row, e->modifiers());
             } else if (e->button() == Qt::RightButton) {
@@ -2036,8 +2362,11 @@ class Hippo : public Window {
                 return;
             }
         }
-        if (listPressButton == Qt::RightButton)
+        if (listPressButton == Qt::RightButton) {
+            if ((pixel(e->position()) - listPressPos).manhattanLength() > 8)
+                listPressClock.invalidate();
             return;
+        }
         Window::mouseMoveEvent(e);
     }
     void mouseReleaseEvent(QMouseEvent *e) override {
@@ -2075,18 +2404,46 @@ class Hippo : public Window {
         }
         Window::mouseDoubleClickEvent(e);
     }
+    QPoint dragLocalPoint(const QPointF &eventPos) const { return pixel(eventPos); }
     void dragEnterEvent(QDragEnterEvent *e) override {
-        if (e->mimeData()->hasUrls())
+        if (e->mimeData()->hasUrls()) {
+            externalDragActive = true;
+            updateExternalDropGap(dragLocalPoint(e->position()));
+            update();
             e->acceptProposedAction();
+        }
+    }
+    void dragMoveEvent(QDragMoveEvent *e) override {
+        if (e->mimeData()->hasUrls()) {
+            externalDragActive = true;
+            updateExternalDropGap(dragLocalPoint(e->position()));
+            update();
+            e->acceptProposedAction();
+        }
+    }
+    void dragLeaveEvent(QDragLeaveEvent *e) override {
+        clearExternalDrag();
+        update();
+        QWidget::dragLeaveEvent(e);
     }
     void dropEvent(QDropEvent *e) override {
+        const QPoint pt = dragLocalPoint(e->position());
+        int insertAt = -1;
+        if (view == 0 && listPanePointPx(pt))
+            insertAt = dropGapForPoint(pt);
+        clearExternalDrag();
         QStringList paths;
-        for (auto url : e->mimeData()->urls())
+        for (auto url : e->mimeData()->urls()) {
+            QString path;
             if (url.isLocalFile())
-                paths << url.toLocalFile();
+                path = url.toLocalFile();
             else if (url.scheme().startsWith("http"))
-                paths << url.toString();
-        add(paths, false, audio.file.isEmpty());
+                path = url.toString();
+            if (!path.isEmpty() && !paths.contains(path))
+                paths << path;
+        }
+        update();
+        add(paths, false, audio.file.isEmpty(), false, insertAt);
         e->acceptProposedAction();
     }
     void keyPressEvent(QKeyEvent *e) override {

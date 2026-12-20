@@ -1,3 +1,12 @@
+## What's new in 1.0.5
+
+- Improved audio reliability on slower or busy machines: larger output buffering and prefill, smoother flushing on seek, reduced GUI/audio lock contention for tracker modules, and an automatic lower-CPU SID fallback when reSIDfp cannot keep up.
+- Added preferences tabs with shared Save/Close controls. The new up-to-date SID page exposes chip model, C64 model/clock, SID engine, 8580 boost and SID filter overrides, plus header/effective status lines. The new Modland page adds format filters for trackers, SID, chiptunes and DMF/FTM/FUR modules, along with Search Modland and Save selection.
+- Song-list rows now show embedded metadata as **Title (Artist - Album)** when available, loaded lazily in the background for visible rows. SID author/released and chiptune author/game are mapped to artist/album.
+- External files dropped over the main playlist are inserted at the cursor position with an insertion line and edge auto-scrolling. Holding the right mouse button on a playlist row also opens the list menu.
+- The macOS Open dialog now uses the native macOS panel so `/Volumes`, external disks and mounted cloud storage are available while still allowing files and folders to be selected together.
+- Reorganized documentation into README, the full user guide and a separate building/releasing guide.
+
 ## What's new in 1.0.4
 
 - Fixed module titles loaded from Modland showing a long hexadecimal cache filename when the module has no embedded title (for example **super mario world overworld v2.ftm**). The player now displays the original Modland track name, and MPRIS reports the same name.

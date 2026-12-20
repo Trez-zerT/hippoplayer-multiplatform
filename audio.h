@@ -27,6 +27,7 @@
 #include <QThread>
 #include <QTimer>
 #include <QFileInfo>
+#include <QHash>
 #include "furnace_backend.h"
 #include "streaminfo.h"
 #include <array>
@@ -46,6 +47,17 @@ struct ModuleStatus {
     int speed = 1, tempo = 125, rows = 0, channels = 0;
 };
 
+struct SidSettings {
+    // 0 = automatic, 1 = 6581, 2 = 8580
+    int model = 0;
+    // 0 = automatic, 1 = PAL, 2 = NTSC, 3 = Old NTSC, 4 = Drean, 5 = PAL-M
+    int c64Model = 0;
+    // 0 = automatic (with CPU fallback), 1 = reSIDfp, 2 = reSID fast
+    int engine = 0;
+    bool digiBoost = false;
+    bool filter = true;
+};
+
 class PlaybackWorker;
 
 class Audio : public QObject {
@@ -57,13 +69,18 @@ class Audio : public QObject {
     StreamInfo streamInfo;
     QThread audioThread;
     PlaybackWorker *worker = nullptr;
-    // libopenmpt playback runs on the audio thread while pattern/scope
-    // readouts run on the GUI thread. Serialize access to the module.
+    // libopenmpt playback runs on the audio thread. The GUI reads published
+    // snapshots instead of taking this lock on every paint.
     mutable std::recursive_mutex modMutex;
+    static constexpr int kMaxPeaks = 128;
+    std::atomic<ModuleStatus> sharedModuleStatus{};
+    std::array<std::atomic<float>, kMaxPeaks> sharedPeaks{};
+    mutable QHash<quint64, QString> patternLineCache;
     // Audio-thread PCM is published to the GUI-side snapshot by visualRefresh.
     std::mutex pcmMutex;
     std::array<short, 2048> workerPcm{};
     std::atomic<qint64> sharedPosition{0};
+    void clearModuleSnapshot();
     bool custom = false;
     quint64 playbackSerial = 0;
     void samples(const short *pcm, int count);
@@ -78,11 +95,14 @@ class Audio : public QObject {
   public:
     std::unique_ptr<openmpt::module> mod;
     std::function<void()> finished;
-    QString file, description, title, error, streamSubtitle, displayName;
+    QString file, description, title, artist, album, error, streamSubtitle, displayName;
+    SidSettings sidSettings;
+    QString sidHeader, sidUsing, sidEngine;
     int song = 0, songs = 1, volume = 80;
     qint64 position = 0, duration = 0;
     bool paused = false, amiga = true, streaming = false;
     std::array<short, 2048> pcm{};
+    static bool sidFastSupported();
     Audio();
     ~Audio() override;
     void play(QString path, int sub = 0);

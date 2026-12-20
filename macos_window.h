@@ -17,10 +17,16 @@
  * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
  */
 #pragma once
+#include <QString>
+#include <QStringList>
 
 class QWidget;
 
 namespace MacWindow {
+// Native macOS open panel. Unlike Windows, NSOpenPanel can select files and
+// folders together, and it exposes /Volumes and cloud storage locations.
+QStringList openFilesAndFolders(QWidget *parent, const QString &caption,
+                                const QString &directory, QString *viewedDirectory = nullptr);
 // Ensure the borderless custom-drawn window still has the native style bits
 // needed for zoom and window management.
 void prepare(QWidget *window);

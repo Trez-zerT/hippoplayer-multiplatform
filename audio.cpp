@@ -29,6 +29,9 @@
 #include <QCryptographicHash>
 #include <QDir>
 #include <QStandardPaths>
+#include <QDebug>
+#include <QElapsedTimer>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -41,19 +44,93 @@
 #include <sidplayfp/SidTuneInfo.h>
 #include <sidplayfp/SidConfig.h>
 #include <sidplayfp/builders/residfp.h>
+#if LIBSIDPLAYFP_VERSION_MAJ < 3
+#include <sidplayfp/builders/resid.h>
+#endif
 struct Sid {
-    ReSIDfpBuilder builder{"reSIDfp"};
+    std::unique_ptr<sidbuilder> builder;
     std::unique_ptr<SidTune> tune;
     sidplayfp engine;
     std::vector<short> samples;
     size_t sampleOffset = 0;
-    explicit Sid(const QByteArray &bytes)
-        : tune(std::make_unique<SidTune>(reinterpret_cast<const uint8_t *>(bytes.constData()),
-                                         bytes.size())) {}
-    explicit Sid(const QString &path)
-        : tune(std::make_unique<SidTune>(QFile::encodeName(path).constData())) {}
-};
+    static std::unique_ptr<sidbuilder> makeBuilder(bool fast) {
+#if LIBSIDPLAYFP_VERSION_MAJ < 3
+        if (fast)
+            return std::make_unique<ReSIDBuilder>("reSID");
+#else
+        Q_UNUSED(fast);
 #endif
+        return std::make_unique<ReSIDfpBuilder>("reSIDfp");
+    }
+    explicit Sid(const QByteArray &bytes, bool fast = false)
+        : builder(makeBuilder(fast)),
+          tune(std::make_unique<SidTune>(reinterpret_cast<const uint8_t *>(bytes.constData()),
+                                         bytes.size())) {}
+    explicit Sid(const QString &path, bool fast = false)
+        : builder(makeBuilder(fast)),
+          tune(std::make_unique<SidTune>(QFile::encodeName(path).constData())) {}
+};
+
+static QString sidModelName(SidTuneInfo::model_t model) {
+    switch (model) {
+    case SidTuneInfo::SIDMODEL_6581:
+        return "6581";
+    case SidTuneInfo::SIDMODEL_8580:
+        return "8580";
+    case SidTuneInfo::SIDMODEL_ANY:
+        return "any";
+    default:
+        return "unknown";
+    }
+}
+
+static QString sidClockName(SidTuneInfo::clock_t clock) {
+    switch (clock) {
+    case SidTuneInfo::CLOCK_PAL:
+        return "PAL";
+    case SidTuneInfo::CLOCK_NTSC:
+        return "NTSC";
+    case SidTuneInfo::CLOCK_ANY:
+        return "any";
+    default:
+        return "unknown";
+    }
+}
+
+static QString sidSelectedModelName(int model) {
+    return model == 1 ? "6581" : model == 2 ? "8580" : "6581";
+}
+
+static QString sidSelectedClockName(int model) {
+    switch (model) {
+    case 1:
+        return "PAL";
+    case 2:
+        return "NTSC";
+    case 3:
+        return "Old NTSC";
+    case 4:
+        return "Drean";
+    case 5:
+        return "PAL-M";
+    default:
+        return "PAL";
+    }
+}
+
+#endif
+
+bool Audio::sidFastSupported() {
+#ifdef WITH_SID
+#if LIBSIDPLAYFP_VERSION_MAJ < 3
+    return true;
+#else
+    return false;
+#endif
+#else
+    return false;
+#endif
+}
 static bool isOktalyzerFile(const QString &path) {
     QFile file(path);
     return file.open(QFile::ReadOnly) && file.read(8) == QByteArrayLiteral("OKTASONG");
@@ -371,6 +448,7 @@ bool isFamiTrackerFile(const QString &path) {
 // tracker/chiptune engines live here; the GUI thread only sends commands and
 // reads thread-safe snapshots for the timer and visualisers.
 class PlaybackWorker : public QObject {
+    friend class Audio;
     Audio *owner;
     QAudioFormat format;
     QAudioSink *sink = nullptr;
@@ -388,6 +466,21 @@ class PlaybackWorker : public QObject {
     bool errorReported = false;
     quint64 serial = 0;
     QString startError;
+    // 64 KiB is about 341 ms of 48 kHz stereo Int16 audio. Tracker and
+    // chiptune engines are fed from a timer, so a generous cushion is needed
+    // on slow machines where the worker event loop can be delayed.
+    static constexpr qint64 kSinkBufferBytes = 65536;
+    static constexpr int kBlockFrames = 1024;
+    static constexpr int kMaxFeedFrames = 4096;
+    static constexpr int kPrefillFrames = 8192;
+    std::array<char, kBlockFrames * 4> pending{};
+    int pendingPos = 0;
+    int pendingLen = 0;
+    bool debugAudio = false;
+    bool underrunLogged = false;
+    bool firstFeed = true;
+    QElapsedTimer peakTimer;
+    QElapsedTimer feedTimer;
 
     void clearEngines() {
         furnace.reset();
@@ -398,12 +491,49 @@ class PlaybackWorker : public QObject {
         mod = nullptr;
     }
 
+    void clearPending() {
+        pendingPos = pendingLen = 0;
+    }
+
     void publishPcm(const short *pcm, int count) {
         std::lock_guard<std::mutex> lock(owner->pcmMutex);
         auto &dst = owner->workerPcm;
         const int len = std::min(count, int(dst.size()));
         std::move(dst.begin() + len, dst.end(), dst.begin());
         std::copy_n(pcm + count - len, len, dst.end() - len);
+    }
+
+    // Called with owner->modMutex held. libopenmpt is not thread-safe, so
+    // publish everything the GUI needs as lock-free snapshots instead of
+    // making the GUI touch the live module.
+    void publishModuleStatus() {
+        if (!mod)
+            return;
+        ModuleStatus s;
+        s.available = true;
+        s.order = mod->get_current_order();
+        s.orders = mod->get_num_orders();
+        s.pattern = mod->get_current_pattern();
+        s.row = mod->get_current_row();
+        s.speed = mod->get_current_speed();
+        s.tempo = mod->get_current_tempo();
+        s.rows = mod->get_pattern_num_rows(s.pattern);
+        s.channels = mod->get_num_channels();
+        owner->sharedModuleStatus.store(s, std::memory_order_relaxed);
+        if (!peakTimer.isValid() || peakTimer.elapsed() >= 30) {
+            const int n = std::min(s.channels, Audio::kMaxPeaks);
+            for (int i = 0; i < Audio::kMaxPeaks; ++i)
+                owner->sharedPeaks[size_t(i)].store(
+                    i < n ? mod->get_current_channel_vu_mono(i) : 0.f,
+                    std::memory_order_relaxed);
+            peakTimer.restart();
+        }
+    }
+
+    void setFilter(bool on) {
+        std::lock_guard<std::recursive_mutex> lock(owner->modMutex);
+        if (mod)
+            mod->ctl_set_boolean("render.resampler.emulate_amiga", on);
     }
 
     void reportError(const QString &why) {
@@ -430,7 +560,7 @@ class PlaybackWorker : public QObject {
                                       Qt::QueuedConnection);
     }
 
-    void feed() {
+    void feed(bool prefill = false) {
         if (!sink || !pump || paused || serial == 0)
             return;
         if (draining) {
@@ -438,74 +568,148 @@ class PlaybackWorker : public QObject {
                 reportFinished();
             return;
         }
-        short block[4096];
-        int frames = int(std::min<qint64>(sink->bytesFree() / 4, 2048));
-        if (frames <= 0)
+        if (!device)
             return;
-        if (furnace) {
-            frames = furnace->process(block, frames);
-            owner->sharedPosition.store(qRound64(furnace->position() * 1000));
-            draining = !frames || !furnace->playing();
+        if (debugAudio) {
+            if (feedTimer.isValid()) {
+                const qint64 gap = feedTimer.elapsed();
+                if (gap >= 25)
+                    qWarning().nospace() << "[hippo-audio] feed gap " << gap
+                                         << " ms (free " << sink->bytesFree() << " bytes)";
+            }
+            feedTimer.restart();
+            const bool starved = sink->state() == QAudio::IdleState &&
+                                 sink->bytesFree() >= sink->bufferSize() - 4096;
+            if (starved && !firstFeed && !underrunLogged) {
+                underrunLogged = true;
+                qWarning().nospace() << "[hippo-audio] output underrun (buffer "
+                                     << sink->bufferSize() << " bytes)";
+            } else if (sink->state() == QAudio::ActiveState) {
+                underrunLogged = false;
+            }
         }
+        firstFeed = false;
+
+        // Flush a partially written block from a previous tick first.
+        if (pendingPos < pendingLen) {
+            const qint64 free = sink->bytesFree();
+            if (free <= 0)
+                return;
+            const int chunk = int(std::min<qint64>(free, pendingLen - pendingPos));
+            const qint64 written = device->write(pending.data() + pendingPos, chunk);
+            if (written < 0)
+                return reportError("Audio output failed");
+            pendingPos += int(written);
+            if (pendingPos < pendingLen)
+                return;
+            clearPending();
+        }
+
+        short block[kBlockFrames * 2];
+        const int bufferFrames = std::max<int>(kBlockFrames, int(sink->bufferSize() / 4));
+        const int budget = prefill ? std::min(kPrefillFrames, bufferFrames) : kMaxFeedFrames;
+        int total = 0;
+        while (total < budget) {
+            const qint64 freeBefore = sink->bytesFree();
+            int frames = int(std::min<qint64>(freeBefore / 4, kBlockFrames));
+            frames = std::min(frames, budget - total);
+            if (frames <= 0)
+                break;
+
+            QElapsedTimer renderTimer;
+            if (debugAudio)
+                renderTimer.start();
+            int produced = frames;
+            if (furnace) {
+                produced = furnace->process(block, frames);
+                owner->sharedPosition.store(qRound64(furnace->position() * 1000));
+                draining = !produced || !furnace->playing();
+            }
 #ifdef WITH_SID
-        else if (sid) {
-            // libsidplayfp 2.15+ and 3.x share play(cycles)/mix(), unlike the
-            // deprecated play(buffer, samples) call removed in 3.0. Each call
-            // produces an arbitrary number of samples, so retain leftovers
-            // rather than discarding part of every batch between callbacks.
-            int have = 0;
-            while (have < frames) {
-                const size_t available = (sid->samples.size() - sid->sampleOffset) / 2;
-                if (available > 0) {
-                    const int take = std::min<int>(available, frames - have);
-                    std::copy_n(sid->samples.data() + sid->sampleOffset, take * 2, block + have * 2);
-                    sid->sampleOffset += size_t(take) * 2;
-                    have += take;
-                    if (sid->sampleOffset == sid->samples.size()) {
-                        sid->samples.clear();
-                        sid->sampleOffset = 0;
+            else if (sid) {
+                // libsidplayfp 2.15+ and 3.x share play(cycles)/mix(), unlike the
+                // deprecated play(buffer, samples) call removed in 3.0. Each
+                // call produces an arbitrary number of samples, so retain
+                // leftovers rather than discarding part of every batch.
+                int have = 0;
+                while (have < frames) {
+                    const size_t available = (sid->samples.size() - sid->sampleOffset) / 2;
+                    if (available > 0) {
+                        const int take = std::min<int>(available, frames - have);
+                        std::copy_n(sid->samples.data() + sid->sampleOffset, take * 2,
+                                    block + have * 2);
+                        sid->sampleOffset += size_t(take) * 2;
+                        have += take;
+                        if (sid->sampleOffset == sid->samples.size()) {
+                            sid->samples.clear();
+                            sid->sampleOffset = 0;
+                        }
+                        continue;
                     }
-                    continue;
+                    const int steps = sid->engine.play(5000);
+                    if (steps < 0)
+                        return reportError(sid->engine.error());
+                    if (steps == 0)
+                        break;
+                    sid->samples.resize(size_t(steps) * 2);
+                    const int count = int(sid->engine.mix(sid->samples.data(), steps)) / 2;
+                    sid->samples.resize(size_t(count) * 2);
+                    sid->sampleOffset = 0;
+                    if (count == 0)
+                        break;
                 }
-                const int produced = sid->engine.play(5000);
-                if (produced < 0)
-                    return reportError(sid->engine.error());
-                if (produced == 0)
-                    break;
-                sid->samples.resize(size_t(produced) * 2);
-                const int count = int(sid->engine.mix(sid->samples.data(), produced)) / 2;
-                sid->samples.resize(size_t(count) * 2);
-                sid->sampleOffset = 0;
-                if (count == 0)
-                    break;
+                produced = have;
+                owner->sharedPosition.store(sid->engine.timeMs());
+                draining = !produced;
             }
-            frames = have;
-            owner->sharedPosition.store(sid->engine.timeMs());
-            draining = !frames;
-        }
 #endif
-        else if (mod) {
-            qint64 ms = 0;
-            {
-                std::lock_guard<std::recursive_mutex> lock(owner->modMutex);
-                frames = mod->read_interleaved_stereo(48000, frames, block);
-                ms = qRound64(mod->get_position_seconds() * 1000);
+            else if (mod) {
+                qint64 ms = 0;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(owner->modMutex);
+                    produced = mod->read_interleaved_stereo(48000, frames, block);
+                    ms = qRound64(mod->get_position_seconds() * 1000);
+                    if (produced > 0)
+                        publishModuleStatus();
+                }
+                owner->sharedPosition.store(ms);
+                draining = !produced;
+            } else if (game) {
+                if (auto e = gme_play(game.get(), frames * 2, block))
+                    return reportError(e);
+                produced = frames;
+                owner->sharedPosition.store(gme_tell(game.get()));
+                draining = gme_track_ended(game.get());
+            } else {
+                draining = true;
+                break;
             }
-            owner->sharedPosition.store(ms);
-            draining = !frames;
-        } else if (game) {
-            if (auto e = gme_play(game.get(), frames * 2, block))
-                return reportError(e);
-            owner->sharedPosition.store(gme_tell(game.get()));
-            draining = gme_track_ended(game.get());
-        } else {
-            draining = true;
-            return;
-        }
-        if (frames > 0) {
-            publishPcm(block, frames * 2);
-            if (!device || device->write(reinterpret_cast<char *>(block), frames * 4) < 0)
-                reportError("Audio output failed");
+            if (debugAudio) {
+                const qint64 renderMs = renderTimer.elapsed();
+                if (renderMs >= 25)
+                    qWarning().nospace()
+                        << "[hippo-audio] slow render " << renderMs << " ms for "
+                        << produced << " frames (free before " << freeBefore << ")";
+            }
+            if (produced > 0) {
+                publishPcm(block, produced * 2);
+                const int bytes = produced * 4;
+                const qint64 written = device ? device->write(reinterpret_cast<char *>(block), bytes)
+                                              : -1;
+                if (written < 0)
+                    return reportError("Audio output failed");
+                total += produced;
+                if (written < bytes) {
+                    const int remaining = bytes - int(written);
+                    std::memcpy(pending.data(), reinterpret_cast<char *>(block) + written,
+                                size_t(remaining));
+                    pendingPos = 0;
+                    pendingLen = remaining;
+                    break;
+                }
+            }
+            if (draining || produced <= 0)
+                break;
         }
     }
 
@@ -513,6 +717,7 @@ class PlaybackWorker : public QObject {
     explicit PlaybackWorker(Audio *o) : owner(o) {}
     ~PlaybackWorker() override { stop(); }
     void initialize() {
+        debugAudio = qEnvironmentVariableIsSet("HIPPO_AUDIO_DEBUG");
         pump = new QTimer(this);
         pump->setTimerType(Qt::PreciseTimer);
         connect(pump, &QTimer::timeout, this, [this] { feed(); });
@@ -530,8 +735,13 @@ class PlaybackWorker : public QObject {
             sink = nullptr;
         }
         device = nullptr;
+        clearPending();
         clearEngines();
         paused = draining = finishedReported = errorReported = false;
+        firstFeed = true;
+        underrunLogged = false;
+        peakTimer.invalidate();
+        feedTimer.invalidate();
         serial = 0;
     }
     bool start(const QAudioFormat &fmt, quint64 s, FurnaceBackend *f, void *sidPtr,
@@ -549,12 +759,15 @@ class PlaybackWorker : public QObject {
         mod = m;
         startError.clear();
         owner->sharedPosition.store(0);
+        owner->sharedModuleStatus.store(ModuleStatus{}, std::memory_order_relaxed);
+        for (auto &p : owner->sharedPeaks)
+            p.store(0.f, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lock(owner->pcmMutex);
             owner->workerPcm.fill(0);
         }
         sink = new QAudioSink(format, this);
-        sink->setBufferSize(16384);
+        sink->setBufferSize(kSinkBufferBytes);
         sink->setVolume(qBound(0, initialVolume, 100) / 100.f);
         device = sink->start();
         if (!device) {
@@ -562,19 +775,32 @@ class PlaybackWorker : public QObject {
             stop();
             return false;
         }
+        if (debugAudio)
+            qInfo().nospace() << "[hippo-audio] sink buffer " << sink->bufferSize()
+                              << " bytes";
+        firstFeed = true;
+        underrunLogged = false;
+        feedTimer.invalidate();
         pump->start(5);
-        feed();
+        feed(true);
         return true;
     }
     void setPaused(bool p) {
         if (!sink)
             return;
+        if (paused == p)
+            return;
         paused = p;
-        if (paused)
+        if (paused) {
+            pump->stop();
             sink->suspend();
-        else {
+            feedTimer.invalidate();
+        } else {
             sink->resume();
-            feed();
+            if (!pump->isActive())
+                pump->start(5);
+            feedTimer.invalidate();
+            feed(true);
         }
     }
     void setVolume(int v) {
@@ -605,18 +831,45 @@ class PlaybackWorker : public QObject {
         draining = false;
         finishedReported = false;
         errorReported = false;
-        if (!pump->isActive())
-            pump->start(5);
-        if (!paused)
-            feed();
+        underrunLogged = false;
+        clearPending();
+        // Drop any pre-seek audio already queued in the sink, then refill from
+        // the new position. With the larger cushion this matters more.
+        if (sink) {
+            sink->stop();
+            sink->reset();
+            sink->setBufferSize(kSinkBufferBytes);
+            device = sink->start();
+            if (!device) {
+                reportError("Audio output failed");
+                return -1;
+            }
+            if (paused)
+                sink->suspend();
+        }
+        firstFeed = true;
+        feedTimer.invalidate();
+        if (!paused) {
+            if (!pump->isActive())
+                pump->start(5);
+            feed(true);
+        }
         return result;
     }
 };
+
+void Audio::clearModuleSnapshot() {
+    sharedModuleStatus.store(ModuleStatus{}, std::memory_order_relaxed);
+    for (auto &p : sharedPeaks)
+        p.store(0.f, std::memory_order_relaxed);
+    patternLineCache.clear();
+}
 
 Audio::Audio() {
     format.setSampleRate(48000);
     format.setChannelCount(2);
     format.setSampleFormat(QAudioFormat::Int16);
+    clearModuleSnapshot();
 
     audioThread.setObjectName("HippoPlayerAudio");
     worker = new PlaybackWorker(this);
@@ -652,6 +905,10 @@ Audio::Audio() {
         }
         description = lines.join('\n');
         title = md.stringValue(QMediaMetaData::Title);
+        artist = md.stringValue(QMediaMetaData::ContributingArtist);
+        if (artist.isEmpty())
+            artist = md.stringValue(QMediaMetaData::Author);
+        album = md.stringValue(QMediaMetaData::AlbumTitle);
     });
     connect(&player, &QMediaPlayer::errorOccurred, this, [this](auto, QString message) {
         if (!file.isEmpty() && !custom)
@@ -747,6 +1004,7 @@ bool Audio::startTracker(const QAudioFormat &fmt, FurnaceBackend *furnace, void 
                          Music_Emu *game, openmpt::module *module) {
     custom = true;
     paused = false;
+    clearModuleSnapshot();
     pcm.fill(0);
     {
         std::lock_guard<std::mutex> lock(pcmMutex);
@@ -808,6 +1066,7 @@ void Audio::samples(const short *p, int n) {
 void Audio::stop() {
     ++playbackSerial;
     stopWorker();
+    clearModuleSnapshot();
     custom = false;
     streamInfo.stop();
     streaming = false;
@@ -831,18 +1090,27 @@ void Audio::stop() {
     paused = false;
     description.clear();
     title.clear();
+    artist.clear();
+    album.clear();
     error.clear();
+    sidHeader.clear();
+    sidUsing.clear();
+    sidEngine.clear();
 }
 
 void Audio::fail(QString why) {
     error = why.isEmpty() ? "Cannot play this file" : why;
     ++playbackSerial;
     stopWorker();
+    clearModuleSnapshot();
     custom = false;
     paused = false;
     streamInfo.stop();
     streaming = false;
     streamSubtitle.clear();
+    sidHeader.clear();
+    sidUsing.clear();
+    sidEngine.clear();
     format.setSampleRate(48000);
     {
         std::lock_guard<std::recursive_mutex> lock(modMutex);
@@ -863,6 +1131,11 @@ void Audio::playMediaFile(const QString &path) {
 
 void Audio::filter(bool on) {
     amiga = on;
+    if (custom && worker && audioThread.isRunning()) {
+        QMetaObject::invokeMethod(worker, [this, on] { worker->setFilter(on); },
+                                  Qt::QueuedConnection);
+        return;
+    }
     std::lock_guard<std::recursive_mutex> lock(modMutex);
     if (mod)
         mod->ctl_set_boolean("render.resampler.emulate_amiga", on);
@@ -904,6 +1177,8 @@ void Audio::play(QString path, int sub) {
         // Leave title empty when the module has none; the UI falls back to the
         // original filename, which is important for hash-named Modland cache files.
         title = engine->title;
+        artist = engine->author;
+        album.clear();
         description = formatName + "\nFurnace engine";
         if (!engine->system.isEmpty())
             description += "\nSystem: " + engine->system;
@@ -951,40 +1226,182 @@ void Audio::play(QString path, int sub) {
             // File-based loading lets Stereo Sidplayer pair a .mus with its
             // companion .str file. Fall back to the in-memory single file if
             // the native path cannot be opened.
-            auto sidEngine = c64mus ? std::make_unique<Sid>(path) : std::make_unique<Sid>(data);
-            if (!sidEngine->tune->getStatus() && c64mus)
-                sidEngine = std::make_unique<Sid>(data);
-            if (!sidEngine->tune->getStatus())
-                return fail(sidEngine->tune->statusString());
-            auto &engine = sidEngine->engine;
+            QString sidError;
+            auto buildSid = [&](bool fast) -> std::unique_ptr<Sid> {
+                auto sidAudio = c64mus ? std::make_unique<Sid>(path, fast)
+                                       : std::make_unique<Sid>(data, fast);
+                if (!sidAudio->tune->getStatus() && c64mus)
+                    sidAudio = std::make_unique<Sid>(data, fast);
+                if (!sidAudio->tune->getStatus()) {
+                    sidError = sidAudio->tune->statusString();
+                    return nullptr;
+                }
+                auto &engine = sidAudio->engine;
 #if LIBSIDPLAYFP_VERSION_MAJ < 3
-            // libsidplayfp 2.x needs the emulation pool pre-created. Version 3
-            // creates SID instances lazily when the engine is configured.
-            sidEngine->builder.create(engine.info().maxsids());
+                // libsidplayfp 2.x needs the emulation pool pre-created.
+                // Version 3 creates SID instances lazily on configuration.
+                sidAudio->builder->create(engine.info().maxsids());
 #endif
-            auto config = engine.config();
-            config.frequency = 48000;
+                auto config = engine.config();
+                config.frequency = 48000;
+                config.samplingMethod = fast ? SidConfig::INTERPOLATE
+                                             : SidConfig::RESAMPLE_INTERPOLATE;
 #if LIBSIDPLAYFP_VERSION_MAJ < 3
-            config.playback = SidConfig::STEREO;
+                config.fastSampling = fast;
+                config.playback = SidConfig::STEREO;
 #endif
-            config.sidEmulation = &sidEngine->builder;
-            if (!engine.config(config))
-                return fail(engine.error());
-            songs = sidEngine->tune->getInfo()->songs();
-            song = sidEngine->tune->selectSong(sub + 1) - 1;
-            if (!engine.load(sidEngine->tune.get()))
-                return fail(engine.error());
-            engine.initMixer(true);
-            auto info = sidEngine->tune->getInfo();
-            title = QString::fromLatin1(info->infoString(0));
-            description = c64mus
-                              ? "Commodore 64 / Sidplayer / reSIDfp\n" +
-                                    QString::fromLatin1(info->infoString(1)) + "\n" +
-                                    QString::fromLatin1(info->infoString(2))
-                              : "Commodore 64 / reSIDfp\n" +
-                                    QString::fromLatin1(info->infoString(1)) + "\n" +
-                                    QString::fromLatin1(info->infoString(2));
-            startTracker(format, nullptr, sidEngine.release(), nullptr, nullptr);
+                config.digiBoost = sidSettings.digiBoost;
+                config.defaultSidModel = SidConfig::MOS6581;
+                config.forceSidModel = false;
+                if (sidSettings.model == 1) {
+                    config.defaultSidModel = SidConfig::MOS6581;
+                    config.forceSidModel = true;
+                } else if (sidSettings.model == 2) {
+                    config.defaultSidModel = SidConfig::MOS8580;
+                    config.forceSidModel = true;
+                }
+                config.defaultC64Model = SidConfig::PAL;
+                config.forceC64Model = false;
+                switch (sidSettings.c64Model) {
+                case 1:
+                    config.defaultC64Model = SidConfig::PAL;
+                    config.forceC64Model = true;
+                    break;
+                case 2:
+                    config.defaultC64Model = SidConfig::NTSC;
+                    config.forceC64Model = true;
+                    break;
+                case 3:
+                    config.defaultC64Model = SidConfig::OLD_NTSC;
+                    config.forceC64Model = true;
+                    break;
+                case 4:
+                    config.defaultC64Model = SidConfig::DREAN;
+                    config.forceC64Model = true;
+                    break;
+                case 5:
+                    config.defaultC64Model = SidConfig::PAL_M;
+                    config.forceC64Model = true;
+                    break;
+                default:
+                    break;
+                }
+                config.sidEmulation = sidAudio->builder.get();
+                if (!engine.config(config)) {
+                    sidError = engine.error();
+                    return nullptr;
+                }
+                for (unsigned i = 0; i < engine.info().maxsids(); ++i)
+                    engine.filter(i, sidSettings.filter);
+                songs = sidAudio->tune->getInfo()->songs();
+                song = sidAudio->tune->selectSong(sub + 1) - 1;
+                if (!engine.load(sidAudio->tune.get())) {
+                    sidError = engine.error();
+                    return nullptr;
+                }
+                engine.initMixer(true);
+                title = QString::fromLatin1(sidAudio->tune->getInfo()->infoString(0));
+                artist = QString::fromLatin1(sidAudio->tune->getInfo()->infoString(1));
+                album = QString::fromLatin1(sidAudio->tune->getInfo()->infoString(2));
+                return sidAudio;
+            };
+            const int requestedEngine = qBound(0, sidSettings.engine, 2);
+            bool usedFast = requestedEngine == 2;
+            auto sidAudio = buildSid(usedFast);
+            if (!sidAudio)
+                return fail(sidError);
+            if (requestedEngine == 0) {
+                // reSIDfp is the highest-quality SID emulation but relatively
+                // expensive. Time a short render: on a slow CPU (or a machine
+                // under heavy contention) the wall time for 150 ms of audio is
+                // well above normal, so fall back to the much cheaper reSID
+                // fast path rather than starving the output buffer.
+                QElapsedTimer calibration;
+                calibration.start();
+                int calibrated = 0;
+                std::vector<short> calibrationPcm;
+                while (calibrated < 7200) {
+                    const int n = sidAudio->engine.play(5000);
+                    if (n <= 0)
+                        break;
+                    if (calibrationPcm.size() < size_t(n) * 2)
+                        calibrationPcm.resize(size_t(n) * 2);
+                    const int got = int(sidAudio->engine.mix(calibrationPcm.data(), n)) / 2;
+                    if (got <= 0)
+                        break;
+                    calibrated += got;
+                }
+                const qint64 calibrationMs = calibration.elapsed();
+                if (calibrated > 0 && calibrationMs > 75) {
+                    auto fastEngine = buildSid(true);
+                    if (fastEngine) {
+                        sidAudio = std::move(fastEngine);
+                        usedFast = true;
+                        if (qEnvironmentVariableIsSet("HIPPO_AUDIO_DEBUG"))
+                            qInfo().nospace() << "[hippo-audio] SID fast fallback after "
+                                              << calibrationMs << " ms calibration";
+                    }
+                }
+            }
+            // Reset the selected engine to the beginning after calibration.
+            if (!sidAudio->engine.load(sidAudio->tune.get()))
+                return fail(sidAudio->engine.error());
+            sidAudio->engine.initMixer(true);
+
+            const SidTuneInfo *info = sidAudio->tune->getInfo();
+            const int chipCount = std::max(1, info->sidChips());
+            QStringList headerModels, usingModels;
+            bool allModelsKnown = true;
+            for (int i = 0; i < chipCount; ++i) {
+                const auto model = info->sidModel(unsigned(i));
+                headerModels << sidModelName(model);
+                if (model == SidTuneInfo::SIDMODEL_6581 ||
+                    model == SidTuneInfo::SIDMODEL_8580)
+                    usingModels << sidModelName(model);
+                else {
+                    usingModels << sidSelectedModelName(sidSettings.model);
+                    allModelsKnown = false;
+                }
+            }
+            auto collapseModels = [](const QStringList &models) {
+                if (models.size() > 1 &&
+                    std::all_of(models.begin(), models.end(),
+                                [&](const QString &m) { return m == models.first(); }))
+                    return models.first();
+                return models.join("+");
+            };
+            QString headerModel = collapseModels(headerModels);
+            const QString headerClock = sidClockName(info->clockSpeed());
+            QString usingModel;
+            if (sidSettings.model == 1 || sidSettings.model == 2)
+                usingModel = sidSelectedModelName(sidSettings.model);
+            else
+                usingModel = collapseModels(usingModels);
+            const bool headerClockKnown = info->clockSpeed() == SidTuneInfo::CLOCK_PAL ||
+                                          info->clockSpeed() == SidTuneInfo::CLOCK_NTSC;
+            const QString usingClock =
+                sidSettings.c64Model != 0 ? sidSelectedClockName(sidSettings.c64Model)
+                                          : headerClockKnown ? headerClock : "PAL";
+            const bool overridden = sidSettings.model != 0 || sidSettings.c64Model != 0;
+            const QString basis = overridden ? "override"
+                                   : (allModelsKnown && headerClockKnown) ? "header"
+                                                                         : "default";
+            sidHeader = "Header: " + headerModel + " / " + headerClock;
+            sidUsing = "Using: " + usingModel + " / " + usingClock + " (" + basis + ")";
+            const bool fastSupported = sidFastSupported();
+            const QString engineName =
+                usedFast && fastSupported ? "reSID fast" : "reSIDfp";
+            const QString engineBasis = requestedEngine == 0 ? "auto" : "forced";
+            sidEngine = "Engine: " + engineName + " (" + engineBasis + ")";
+
+            const QString systemName = c64mus ? "Commodore 64 / Sidplayer" : "Commodore 64";
+            description = systemName + "\n" + QString::fromLatin1(info->infoString(1)) + "\n" +
+                          QString::fromLatin1(info->infoString(2)) + "\n" + sidHeader + "\n" +
+                          sidUsing + "\n" + sidEngine;
+            if (qEnvironmentVariableIsSet("HIPPO_AUDIO_DEBUG"))
+                qInfo().nospace() << "[hippo-audio] " << sidHeader << " | " << sidUsing << " | "
+                                  << sidEngine;
+            startTracker(format, nullptr, sidAudio.release(), nullptr, nullptr);
             return;
         }
 #endif
@@ -996,6 +1413,8 @@ void Audio::play(QString path, int sub) {
             mod->select_subsong(song);
             duration = qRound64(mod->get_duration_seconds() * 1000);
             title = QString::fromStdString(mod->get_metadata("title"));
+            artist = QString::fromStdString(mod->get_metadata("artist"));
+            album = QString::fromStdString(mod->get_metadata("album"));
             description = QString::fromStdString(mod->get_metadata("type_long")) +
                           QString("\n%1 channels, %2 patterns\n")
                               .arg(mod->get_num_channels())
@@ -1021,6 +1440,8 @@ void Audio::play(QString path, int sub) {
         duration = 150000;
         if (!gme_track_info(raw, &info, song)) {
             title = QString::fromUtf8(info->song);
+            artist = QString::fromUtf8(info->author);
+            album = QString::fromUtf8(info->game);
             description = QString("%1\n%2\n%3").arg(info->system, info->game, info->author);
             if (info->play_length > 0)
                 duration = info->play_length;
@@ -1035,37 +1456,37 @@ void Audio::play(QString path, int sub) {
 }
 
 ModuleStatus Audio::moduleStatus() const {
-    std::lock_guard<std::recursive_mutex> lock(modMutex);
-    ModuleStatus s;
-    if (!mod)
-        return s;
-    s.available = true;
-    s.order = mod->get_current_order();
-    s.orders = mod->get_num_orders();
-    s.pattern = mod->get_current_pattern();
-    s.row = mod->get_current_row();
-    s.speed = mod->get_current_speed();
-    s.tempo = mod->get_current_tempo();
-    s.rows = mod->get_pattern_num_rows(s.pattern);
-    s.channels = mod->get_num_channels();
-    return s;
+    return sharedModuleStatus.load(std::memory_order_relaxed);
 }
 
 QString Audio::patternLine(int pattern, int row, int channels, int length) const {
-    std::lock_guard<std::recursive_mutex> lock(modMutex);
-    if (!mod)
-        return {};
-    QString line = QString("%1 ").arg(row, 2, 16, QChar('0'));
-    for (int ch = 0; ch < channels; ++ch)
-        line += QString::fromStdString(
-                    mod->format_pattern_row_channel(pattern, row, ch, length - 1, true)) +
-                " ";
-    return line;
+    const quint64 key = (quint64(pattern) << 48) | (quint64(row) << 32) |
+                        (quint64(channels & 0xff) << 24) | quint64(length & 0xff);
+    {
+        std::unique_lock<std::recursive_mutex> lock(modMutex, std::try_to_lock);
+        if (lock.owns_lock()) {
+            if (!mod)
+                return {};
+            QString line = QString("%1 ").arg(row, 2, 16, QChar('0'));
+            for (int ch = 0; ch < channels; ++ch)
+                line += QString::fromStdString(
+                            mod->format_pattern_row_channel(pattern, row, ch, length - 1, true)) +
+                        " ";
+            if (patternLineCache.size() > 1024)
+                patternLineCache.clear();
+            patternLineCache.insert(key, line);
+            return line;
+        }
+    }
+    // Never block the audio thread formatting a pattern row; use the last
+    // successfully formatted line for this position instead.
+    return patternLineCache.value(key);
 }
 
 float Audio::channelPeak(int channel) const {
-    std::lock_guard<std::recursive_mutex> lock(modMutex);
-    return mod ? mod->get_current_channel_vu_mono(channel) : 0.f;
+    if (channel < 0 || channel >= kMaxPeaks)
+        return 0.f;
+    return sharedPeaks[size_t(channel)].load(std::memory_order_relaxed);
 }
 
 void Audio::seek(qint64 ms) {
