@@ -101,7 +101,7 @@
 #endif
 
 #ifndef HIPPO_VERSION
-#define HIPPO_VERSION "1.1.1"
+#define HIPPO_VERSION "1.1.2"
 #endif
 
 const QColor grey("#aaaaaa"), blue("#6688bb"), black("#000000"), white("#ffffff");
@@ -1881,6 +1881,7 @@ class VisualizerWindow : public QWidget {
 #ifdef WITH_PROJECTM
 #include <QOpenGLWidget>
 #include <QOpenGLWindow>
+#include <QOpenGLFunctions>
 #include <QSurfaceFormat>
 #include <projectM-4/audio.h>
 #include <projectM-4/core.h>
@@ -1930,7 +1931,11 @@ class ProjectMVisualizerWindow : public QWidget {
             QSurfaceFormat fmt;
             fmt.setRenderableType(QSurfaceFormat::OpenGL);
             fmt.setProfile(QSurfaceFormat::CoreProfile);
+#ifdef Q_OS_MACOS
+            fmt.setVersion(4, 1);
+#else
             fmt.setVersion(3, 3);
+#endif
             fmt.setDepthBufferSize(24);
             fmt.setStencilBufferSize(8);
             fmt.setSwapBehavior(QSurfaceFormat::DoubleBuffer);
@@ -2092,6 +2097,14 @@ class ProjectMVisualizerWindow : public QWidget {
                         pm, reinterpret_cast<const int16_t *>(remainder.constData()),
                         size_t(frames), PROJECTM_STEREO);
                     remainder.clear();
+                }
+            }
+            if (QOpenGLContext *ctx = QOpenGLContext::currentContext()) {
+                QOpenGLFunctions *f = ctx->functions();
+                f->glBindFramebuffer(GL_FRAMEBUFFER, ctx->defaultFramebufferObject());
+                if (f->glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                    notifyFailure();
+                    return;
                 }
             }
             glViewport(0, 0, lastW, lastH);

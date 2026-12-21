@@ -50,6 +50,30 @@ rm -rf "$SRC/vendor/projectm-eval"
 mkdir -p "$SRC/vendor/projectm-eval"
 cp -a "$EVAL_SRC/." "$SRC/vendor/projectm-eval/"
 
+# Keep projectM's final composite pass in the framebuffer bound by the host
+# (Qt's defaultFramebufferObject may differ from 0 on macOS/layer-backed views).
+python3 - "$SRC/src/libprojectM/ProjectM.cpp" <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+if "drawFramebuffer" not in text:
+    text = text.replace(
+        "void ProjectM::RenderFrame()\n{\n",
+        "void ProjectM::RenderFrame()\n{\n"
+        "    GLint drawFramebuffer = 0;\n"
+        "    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFramebuffer);\n\n",
+        1,
+    )
+    text = text.replace(
+        "    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);\n"
+        "    glViewport(0, 0, renderContext.viewportSizeX, renderContext.viewportSizeY);",
+        "    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(drawFramebuffer));\n"
+        "    glViewport(0, 0, renderContext.viewportSizeX, renderContext.viewportSizeY);",
+        1,
+    )
+    open(path, "w", encoding="utf-8").write(text)
+PY
+
 BUILD="$WORK/build-projectm"
 CMAKE_ARGS=(
     -S "$SRC"
