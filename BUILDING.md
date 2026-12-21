@@ -49,7 +49,7 @@ Packaging scripts for the release artifacts are in `packaging/`:
 
 ## Release workflow
 
-The GitHub release workflow `.github/workflows/release.yml` runs on Ubuntu 22.04, macOS 15 (arm64 and Intel) and Windows Server 2022 (MSYS2 UCRT64). Pushing a tag such as `v1.0.5` builds all four packages on native runners and publishes them as a GitHub Release:
+The GitHub release workflow `.github/workflows/release.yml` runs on Ubuntu 22.04, macOS 15 (arm64 and Intel) and Windows Server 2022 (MSYS2 UCRT64). Pushing a tag such as `v1.0.6` builds all four packages on native runners and publishes them as a GitHub Release:
 
 - `HippoPlayer-<version>-linux-x86_64.AppImage`
 - `HippoPlayer-<version>-macOS-arm64.dmg`

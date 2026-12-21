@@ -33,12 +33,36 @@
 #include <QElapsedTimer>
 #include <QApplication>
 #include <QDir>
+#include <QCryptographicHash>
 #include <QFutureWatcher>
 #include <QtConcurrentRun>
 #include <QDirIterator>
+#include <QProcess>
+#include <QPointer>
+#include <QStorageInfo>
+#include <QStandardPaths>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QFileDialog>
 #include <QInputDialog>
 #include <QMessageBox>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QLineEdit>
+#include <QLabel>
+#include <QLockFile>
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QVBoxLayout>
+#include <QJsonParseError>
+#include <QUrlQuery>
 #include <QMimeData>
 #include <QPainter>
 #include <QRandomGenerator>
@@ -58,9 +82,22 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <atomic>
+#ifdef Q_OS_LINUX
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
+#endif
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #ifndef HIPPO_VERSION
-#define HIPPO_VERSION "1.0.5"
+#define HIPPO_VERSION "1.0.6"
 #endif
 
 const QColor grey("#aaaaaa"), blue("#6688bb"), black("#000000"), white("#ffffff");
@@ -143,6 +180,337 @@ void sliderFrame(QPainter &p, QRect r) {
     p.fillRect(r.adjusted(2, 2, -2, -2), grey);
 }
 
+struct DropSource {
+    QString source;
+    QString origin;
+};
+struct DropBatch {
+    QList<DropSource> sources;
+    QStringList errors;
+    int pending = 0;
+    int insertAt = -1;
+    bool start = false;
+    bool collecting = true;
+    bool started = false;
+    int generation = 0;
+};
+struct DropStageResult {
+    QStringList files;
+    QHash<QString, QString> origins;
+    QStringList errors;
+};
+
+enum class SearchMode { Modland, RadioRoot, RadioThemes, RadioStations, ArchiveItems, ArchiveTracks, Hvsc };
+enum class SortMode { Filename, Folder, Album };
+struct RadioTheme {
+    QString key, type, id, name, path, url;
+    int stations = 0;
+};
+struct ArchiveItem {
+    QString key, identifier, title, creator, date;
+};
+struct SearchSnapshot {
+    SearchMode mode = SearchMode::Modland;
+    QStringList results;
+    QHash<QString, RadioTheme> themes;
+    QHash<QString, ArchiveItem> archiveItems;
+};
+struct OriginGroup {
+    QString root;
+    QList<QPair<QString, QString>> items;
+};
+
+static int unquotedComma(const QString &text) {
+    bool quoted = false;
+    for (int i = 0; i < text.size(); ++i) {
+        if (text.at(i) == '"' && (i == 0 || text.at(i - 1) != '\\'))
+            quoted = !quoted;
+        else if (text.at(i) == ',' && !quoted)
+            return i;
+    }
+    return -1;
+}
+
+static QHash<QString, QString> parseMetaAttributes(const QString &text) {
+    QHash<QString, QString> fields;
+    int i = 0;
+    while (i < text.size()) {
+        while (i < text.size() && text.at(i).isSpace())
+            ++i;
+        const int keyStart = i;
+        while (i < text.size() && text.at(i) != '=' && !text.at(i).isSpace())
+            ++i;
+        if (i >= text.size() || text.at(i) != '=') {
+            while (i < text.size() && !text.at(i).isSpace())
+                ++i;
+            continue;
+        }
+        const QString key = text.mid(keyStart, i - keyStart).toLower();
+        ++i;
+        QString value;
+        if (i < text.size() && text.at(i) == '"') {
+            ++i;
+            while (i < text.size() && text.at(i) != '"') {
+                if (text.at(i) == '\\' && i + 1 < text.size())
+                    ++i;
+                value += text.at(i++);
+            }
+            if (i < text.size())
+                ++i;
+        } else {
+            const int valueStart = i;
+            while (i < text.size() && !text.at(i).isSpace())
+                ++i;
+            value = text.mid(valueStart, i - valueStart);
+        }
+        if (!key.isEmpty())
+            fields.insert(key, value.trimmed());
+    }
+    return fields;
+}
+
+static TrackMeta parseExtInf(const QString &payload) {
+    const int comma = unquotedComma(payload);
+    const QString attrsText = comma < 0 ? payload : payload.left(comma);
+    const QString display = comma < 0 ? QString() : payload.mid(comma + 1).trimmed();
+    QHash<QString, QString> attrs;
+    int firstSpace = 0;
+    while (firstSpace < attrsText.size() && !attrsText.at(firstSpace).isSpace())
+        ++firstSpace;
+    if (firstSpace < attrsText.size())
+        attrs = parseMetaAttributes(attrsText.mid(firstSpace + 1));
+    TrackMeta meta;
+    meta.title = attrs.value("title");
+    if (meta.title.isEmpty())
+        meta.title = attrs.value("tvg-name");
+    meta.artist = attrs.value("artist");
+    meta.album = attrs.value("album");
+    if (meta.album.isEmpty())
+        meta.album = attrs.value("group-title");
+    if (!display.isEmpty()) {
+        const int sep = display.indexOf(" - ");
+        if (meta.title.isEmpty() && meta.artist.isEmpty() && sep > 0) {
+            meta.artist = display.left(sep).trimmed();
+            meta.title = display.mid(sep + 3).trimmed();
+        } else if (meta.title.isEmpty()) {
+            meta.title = display;
+        }
+    }
+    return meta;
+}
+
+static void parseStationPlaylist(const QByteArray &bytes, QStringList &items,
+                                 QHash<QString, TrackMeta> &meta) {
+    TrackMeta pending;
+    bool hasPending = false;
+    for (QString line : QString::fromUtf8(bytes).split('\n')) {
+        line = line.trimmed();
+        if (line.startsWith(QChar(0xFEFF)))
+            line.remove(0, 1);
+        if (line.isEmpty())
+            continue;
+        if (line.startsWith('#')) {
+            if (line.startsWith("#EXTINF:", Qt::CaseInsensitive)) {
+                pending = parseExtInf(line.mid(8));
+                hasPending = true;
+            } else if (line.startsWith("#EXTART:", Qt::CaseInsensitive)) {
+                pending.artist = line.mid(8).trimmed();
+                hasPending = true;
+            } else if (line.startsWith("#EXTALB:", Qt::CaseInsensitive)) {
+                pending.album = line.mid(8).trimmed();
+                hasPending = true;
+            }
+            continue;
+        }
+        if (!line.startsWith("http://") && !line.startsWith("https://"))
+            continue;
+        if (!items.contains(line)) {
+            items << line;
+            if (hasPending && !pending.isEmpty())
+                meta.insert(line, pending);
+        }
+        pending = {};
+        hasPending = false;
+    }
+}
+
+static bool archiveFileParts(const QString &urlString, QString &identifier, QString &fileName) {
+    const QUrl url(urlString);
+    if (!url.isValid() || !url.host().endsWith("archive.org", Qt::CaseInsensitive))
+        return false;
+    const auto parts = url.path(QUrl::FullyEncoded).split('/', Qt::SkipEmptyParts);
+    if (parts.size() < 3 || parts.first().compare("download", Qt::CaseInsensitive) != 0)
+        return false;
+    identifier = QUrl::fromPercentEncoding(parts.at(1).toUtf8());
+    QStringList names;
+    for (int i = 2; i < parts.size(); ++i)
+        names << QUrl::fromPercentEncoding(parts.at(i).toUtf8());
+    fileName = names.join('/');
+    return !identifier.isEmpty() && !fileName.isEmpty();
+}
+
+static QString displayRemoteUrl(const QUrl &url) {
+    return url.toString(QUrl::RemoveUserInfo);
+}
+
+static bool isRemoteFileUrl(const QUrl &url) {
+    static const QStringList schemes{"smb", "cifs", "sftp", "ftp", "ftps",
+                                     "dav", "davs", "webdav", "nfs", "afp", "fish"};
+    return schemes.contains(url.scheme().toLower());
+}
+
+static bool isNetworkPath(const QString &path) {
+    if (path.isEmpty())
+        return false;
+#ifdef Q_OS_WIN
+    const QString normalized = QDir::fromNativeSeparators(path);
+    if (normalized.startsWith("//") && !normalized.startsWith("///"))
+        return true;
+    if (normalized.size() >= 2 && normalized.at(1) == ':') {
+        const wchar_t drive[4] = {wchar_t(normalized.at(0).unicode()), L':', L'\\', 0};
+        if (GetDriveTypeW(drive) == DRIVE_REMOTE)
+            return true;
+    }
+#endif
+    const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    if (!runtime.isEmpty()) {
+        const QString gvfs = runtime + "/gvfs/";
+        const QString kio = runtime + "/kio-fuse";
+        if (path.startsWith(gvfs) || path.startsWith(kio))
+            return true;
+    }
+    if (path.startsWith(QDir::homePath() + "/.gvfs/"))
+        return true;
+    if (!QFileInfo::exists(path))
+        return false;
+    static const QStringList remoteFs{"cifs",       "smb",       "smbfs",   "afpfs",
+                                      "nfs",        "nfs4",      "sshfs",   "rclone",
+                                      "davfs",      "davfs2",    "ceph",    "gluster",
+                                      "9p",         "afs",       "fuse.ssh", "fuse.smb"};
+    const QString fs = QString::fromLatin1(QStorageInfo(path).fileSystemType()).toLower();
+    return std::any_of(remoteFs.begin(), remoteFs.end(),
+                       [&](const QString &name) { return fs.contains(name); });
+}
+
+#ifdef Q_OS_LINUX
+static QString gvfsPathForUrl(const QUrl &url) {
+    if (url.scheme().compare("smb", Qt::CaseInsensitive) != 0)
+        return {};
+    const auto encoded = url.path(QUrl::FullyEncoded).split('/', Qt::SkipEmptyParts);
+    if (encoded.isEmpty())
+        return {};
+    const QString share = QUrl::fromPercentEncoding(encoded.first().toUtf8());
+    const QStringList rest = encoded.mid(1);
+    const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    const QStringList roots{runtime + "/gvfs", QDir::homePath() + "/.gvfs"};
+    for (const auto &root : roots) {
+        const auto entries =
+            QDir(root).entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+        for (const auto &entry : entries) {
+            if (!entry.startsWith("smb-share:", Qt::CaseInsensitive))
+                continue;
+            QHash<QString, QString> fields;
+            for (const auto &part : entry.mid(10).split(',')) {
+                const auto eq = part.indexOf('=');
+                if (eq > 0)
+                    fields.insert(part.left(eq).toLower(),
+                                  QUrl::fromPercentEncoding(part.mid(eq + 1).toUtf8()));
+            }
+            if (fields.value("server").compare(url.host(), Qt::CaseInsensitive) != 0 ||
+                fields.value("share").compare(share, Qt::CaseInsensitive) != 0)
+                continue;
+            QStringList segments;
+            for (const auto &segment : rest)
+                segments << QUrl::fromPercentEncoding(segment.toUtf8());
+            const QString candidate =
+                QDir(root + "/" + entry).absoluteFilePath(segments.join('/'));
+            if (QFileInfo::exists(candidate))
+                return candidate;
+        }
+    }
+    return {};
+}
+static QString originUrlForNetworkPath(const QString &path) {
+    const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    const QStringList roots{runtime + "/gvfs/", QDir::homePath() + "/.gvfs/"};
+    for (const auto &root : roots) {
+        if (!path.startsWith(root))
+            continue;
+        const QString relative = path.mid(root.size());
+        const int slash = relative.indexOf('/');
+        const QString entry = slash < 0 ? relative : relative.left(slash);
+        if (!entry.startsWith("smb-share:", Qt::CaseInsensitive))
+            continue;
+        QHash<QString, QString> fields;
+        for (const auto &part : entry.mid(10).split(',')) {
+            const auto eq = part.indexOf('=');
+            if (eq > 0)
+                fields.insert(part.left(eq).toLower(),
+                              QUrl::fromPercentEncoding(part.mid(eq + 1).toUtf8()));
+        }
+        const QString server = fields.value("server");
+        const QString share = fields.value("share");
+        if (server.isEmpty() || share.isEmpty())
+            continue;
+        QUrl url;
+        url.setScheme("smb");
+        url.setHost(server);
+        QString encodedPath = "/" + QString::fromLatin1(QUrl::toPercentEncoding(share));
+        if (slash >= 0) {
+            for (const auto &segment : relative.mid(slash + 1).split('/', Qt::SkipEmptyParts))
+                encodedPath += "/" + QString::fromLatin1(QUrl::toPercentEncoding(segment));
+        }
+        url.setPath(encodedPath, QUrl::StrictMode);
+        return url.toString(QUrl::FullyEncoded);
+    }
+    return {};
+}
+#endif
+
+static QString mountedPathForUrl(const QUrl &url) {
+#ifdef Q_OS_LINUX
+    if (const QString path = gvfsPathForUrl(url); !path.isEmpty())
+        return path;
+#elif defined(Q_OS_WIN)
+    if (url.scheme().compare("smb", Qt::CaseInsensitive) == 0 ||
+        url.scheme().compare("cifs", Qt::CaseInsensitive) == 0) {
+        QStringList segments;
+        for (const auto &segment : url.path(QUrl::FullyEncoded).split('/', Qt::SkipEmptyParts))
+            segments << QUrl::fromPercentEncoding(segment.toUtf8());
+        const QString path = "//" + url.host() + "/" + segments.join('/');
+        if (QFileInfo::exists(path))
+            return path;
+    }
+#elif defined(Q_OS_MACOS)
+    if (url.scheme().compare("smb", Qt::CaseInsensitive) == 0 ||
+        url.scheme().compare("afp", Qt::CaseInsensitive) == 0) {
+        QStringList encoded = url.path(QUrl::FullyEncoded).split('/', Qt::SkipEmptyParts);
+        if (encoded.isEmpty())
+            return {};
+        const QString share = QUrl::fromPercentEncoding(encoded.takeFirst().toUtf8());
+        QStringList relative;
+        for (const auto &segment : encoded)
+            relative << QUrl::fromPercentEncoding(segment.toUtf8());
+        for (const auto &volume : QStorageInfo::mountedVolumes()) {
+            if (!volume.isReady() || !isNetworkPath(volume.rootPath()))
+                continue;
+            const QString device = QString::fromUtf8(volume.device());
+            if (!device.contains(url.host(), Qt::CaseInsensitive) ||
+                !device.contains(share, Qt::CaseInsensitive))
+                continue;
+            const QString candidate =
+                QDir(volume.rootPath()).absoluteFilePath(relative.join('/'));
+            if (QFileInfo::exists(candidate))
+                return candidate;
+        }
+        const QString fallback = "/Volumes/" + share + "/" + relative.join('/');
+        if (QFileInfo::exists(fallback) && isNetworkPath(fallback))
+            return fallback;
+    }
+#endif
+    return {};
+}
+
 // Coordinates are in original Amiga pixels. Scale only the finished bitmap.
 class Window : public QWidget {
   public:
@@ -152,6 +520,7 @@ class Window : public QWidget {
     bool hasZoomButton = false;
     qreal scale = 1;
     QString caption;
+    QString foldedMeta;
     struct Gadget {
         QRect rect;
         QString hint;
@@ -161,6 +530,15 @@ class Window : public QWidget {
     int held = -1;
     bool allowResize = true;
     bool positionRestored = false;
+    bool shadeEnabled = true;
+    bool folded = false;
+    bool foldWasMaximized = false;
+    int unfoldedHeight = 0;
+    int normalMinHeight = 0;
+    int normalMaxHeight = QWIDGETSIZE_MAX;
+    bool titleDragCandidate = false;
+    QPointF titlePressGlobal;
+    std::function<void()> closed;
     std::function<void(QPainter &, int, int)> draw;
     std::function<void(QPoint)> drag;
     std::function<void(int)> scroll;
@@ -169,12 +547,82 @@ class Window : public QWidget {
         setObjectName(name);
         setMouseTracking(true);
     }
+    int shadeHeight() const { return qCeil(titleHeight * scale); }
+    void setNormalHeightRange(int minH, int maxH) {
+        normalMinHeight = minH;
+        normalMaxHeight = maxH;
+        if (folded)
+            return;
+        setMaximumHeight(normalMaxHeight);
+        setMinimumHeight(normalMinHeight);
+    }
+    void foldWindow() {
+        if (folded)
+            return;
+        foldWasMaximized = isMaximized();
+        const QRect normal = normalGeometry();
+        if (foldWasMaximized)
+            showNormal();
+        unfoldedHeight =
+            foldWasMaximized && normal.isValid() ? normal.height() : height();
+        folded = true;
+        const int shaded = shadeHeight();
+        setMinimumHeight(shaded);
+        setMaximumHeight(shaded);
+        resize(width(), shaded);
+        update();
+    }
+    void unfoldWindow() {
+        if (!folded)
+            return;
+        folded = false;
+        setMaximumHeight(normalMaxHeight);
+        setMinimumHeight(normalMinHeight);
+        resize(width(), qBound(normalMinHeight, unfoldedHeight, normalMaxHeight));
+        update();
+        if (foldWasMaximized) {
+            foldWasMaximized = false;
+            showMaximized();
+        }
+    }
+    void toggleFolded() {
+        if (folded)
+            unfoldWindow();
+        else
+            foldWindow();
+    }
+    void restoreFoldedState(bool wasFolded, int height) {
+        unfoldedHeight = std::max(height, normalMinHeight);
+        folded = false;
+        if (!shadeEnabled || !wasFolded)
+            return;
+        folded = true;
+        const int shaded = shadeHeight();
+        setMinimumHeight(shaded);
+        setMaximumHeight(shaded);
+        resize(width(), shaded);
+    }
+    void setShadeEnabled(bool enabled) {
+        shadeEnabled = enabled;
+        if (!enabled && folded)
+            unfoldWindow();
+    }
     void saveWindowState() {
         // Never persist a default position for a window that hasn't been shown.
         if (objectName().isEmpty() || !positionRestored)
             return;
         QSettings s;
-        s.setValue("windows/" + objectName() + "/position", pos());
+        const QString prefix = "windows/" + objectName() + "/";
+        s.setValue(prefix + "position", pos());
+        s.setValue(prefix + "folded", folded);
+        if (unfoldedHeight > 0)
+            s.setValue(prefix + "unfoldedHeight", unfoldedHeight);
+    }
+    void saveOpenState(bool open) {
+        if (objectName().isEmpty())
+            return;
+        QSettings s;
+        s.setValue("windows/" + objectName() + "/open", open);
     }
     void restoreWindowState() {
         if (objectName().isEmpty())
@@ -218,6 +666,8 @@ class Window : public QWidget {
     }
     void closeEvent(QCloseEvent *e) override {
         saveWindowState();
+        if (closed)
+            closed();
         QWidget::closeEvent(e);
     }
     bool event(QEvent *e) override {
@@ -247,8 +697,22 @@ class Window : public QWidget {
     }
     void dimensions(int x, int y, qreal z) {
         scale = z;
-        setMinimumSize(qCeil(x * z), qCeil(y * z));
-        resize(minimumSize());
+        const int defaultWidth = qCeil(x * z);
+        const int defaultHeight = qCeil(y * z);
+        setMinimumWidth(defaultWidth);
+        normalMinHeight = defaultHeight;
+        normalMaxHeight = QWIDGETSIZE_MAX;
+        if (folded) {
+            unfoldedHeight = defaultHeight;
+            const int shaded = shadeHeight();
+            setMinimumHeight(shaded);
+            setMaximumHeight(shaded);
+            resize(defaultWidth, shaded);
+        } else {
+            setMaximumHeight(QWIDGETSIZE_MAX);
+            setMinimumHeight(defaultHeight);
+            resize(defaultWidth, defaultHeight);
+        }
         update();
     }
     QPoint pixel(QPointF point) const {
@@ -321,7 +785,36 @@ class Window : public QWidget {
         titleOutline(p, front, face, false);
         p.fillRect(0, 0, w, 1, white);
         p.fillRect(1, titleHeight - 1, w - 1, 1, black);
-        text(p, 34, 5, caption.left((captionEnd - 36) / 8));
+        const int totalChars = (captionEnd - 36) / 8;
+        if (folded && !foldedMeta.isEmpty() && totalChars > 0) {
+            auto fit = [](const QString &value, int chars) {
+                if (value.size() <= chars)
+                    return value;
+                if (chars <= 0)
+                    return QString();
+                if (chars <= 2)
+                    return value.left(chars);
+                return value.left(chars - 2) + "..";
+            };
+            QString counter = caption;
+            const QString elapsed = counter.section(" / ", 0, 0);
+            int counterChars = counter.size();
+            if (foldedMeta.size() > totalChars - counterChars - 1 &&
+                elapsed.size() < counterChars && totalChars - elapsed.size() - 1 >= 4) {
+                counter = elapsed;
+                counterChars = counter.size();
+            }
+            if (counter.isEmpty()) {
+                text(p, 34, 5, fit(foldedMeta, totalChars));
+            } else if (totalChars - counterChars - 1 <= 0) {
+                text(p, 34, 5, fit(foldedMeta, totalChars));
+            } else {
+                text(p, 34, 5, fit(foldedMeta, totalChars - counterChars - 1));
+                text(p, captionEnd - 2 - counterChars * 8, 5, counter);
+            }
+        } else {
+            text(p, 34, 5, caption.left(totalChars));
+        }
     }
     void paintEvent(QPaintEvent *) override {
         int w = qFloor(width() / scale), h = qFloor(height() / scale);
@@ -329,10 +822,12 @@ class Window : public QWidget {
         QPainter p(&canvas);
         gadgets.clear();
         drawTitle(p, w, h);
-        p.fillRect(4, titleHeight, w - 8, h - titleHeight - 3, grey);
-        draw(p, w, h);
-        if (allowResize)
-            blit(p, w - 6, h - 6, 6, resizePlanes);
+        if (!folded) {
+            p.fillRect(4, titleHeight, w - 8, h - titleHeight - 3, grey);
+            draw(p, w, h);
+            if (allowResize)
+                blit(p, w - 6, h - 6, 6, resizePlanes);
+        }
         p.end();
         QPainter target(this);
         target.fillRect(rect(), grey);
@@ -358,26 +853,38 @@ class Window : public QWidget {
 #ifdef Q_OS_MACOS
         MacWindow::restoreLevel(this);
 #endif
-        if (allowResize && pos.x() >= width() / scale - 9 && pos.y() >= height() / scale - 9) {
+        if (!folded && allowResize && pos.x() >= width() / scale - 9 &&
+            pos.y() >= height() / scale - 9) {
             windowHandle()->startSystemResize(Qt::BottomEdge | Qt::RightEdge);
             return;
         }
         held = hit(pos);
-        if (held < 0 && pos.y() < titleHeight)
-            windowHandle()->startSystemMove();
+        titleDragCandidate = false;
+        if (held < 0 && pos.y() < titleHeight && e->button() == Qt::LeftButton) {
+            titleDragCandidate = true;
+            titlePressGlobal = e->globalPosition();
+        }
         if (drag)
             drag(pos);
         update();
     }
     void mouseDoubleClickEvent(QMouseEvent *e) override {
         const auto pos = pixel(e->position());
-        if (hasZoomButton && pos.y() < titleHeight && hit(pos) < 0) {
-            zoomWindow();
-            return;
+        titleDragCandidate = false;
+        if (e->button() == Qt::LeftButton && pos.y() < titleHeight && hit(pos) < 0) {
+            if (shadeEnabled) {
+                toggleFolded();
+                return;
+            }
+            if (hasZoomButton) {
+                zoomWindow();
+                return;
+            }
         }
         mousePressEvent(e);
     }
     void mouseReleaseEvent(QMouseEvent *e) override {
+        titleDragCandidate = false;
         int i = held;
         held = -1;
         update();
@@ -388,6 +895,14 @@ class Window : public QWidget {
         }
     }
     void mouseMoveEvent(QMouseEvent *e) override {
+        if (titleDragCandidate && (e->buttons() & Qt::LeftButton)) {
+            const QPoint delta = (e->globalPosition() - titlePressGlobal).toPoint();
+            if (delta.manhattanLength() >= QApplication::startDragDistance()) {
+                titleDragCandidate = false;
+                windowHandle()->startSystemMove();
+                return;
+            }
+        }
         auto pos = pixel(e->position());
         int i = hit(pos);
         if (held >= 0 && drag)
@@ -447,10 +962,20 @@ class HippoOpenDialog : public QFileDialog {
 
 void spectrum(QPainter &p, const std::array<short, 2048> &pcm, int w, int h) {
     constexpr int n = 1024;
+    constexpr double sampleRate = 48000.;
+    constexpr double referenceHz = 1000.;
+    constexpr double lowestHz = 20.;
+    constexpr double highestHz = 20000.;
+    constexpr double dBFloor = -72.;
+    const double windowSum = n / 2.;
     std::array<std::complex<double>, n> a;
+    double mean = 0;
+    for (int i = 0; i < n; i++)
+        mean += (pcm[2 * i] + pcm[2 * i + 1]) / 65536.;
+    mean /= n;
     for (int i = 0, j = 0; i < n; i++) {
-        a[j] =
-            (pcm[2 * i] + pcm[2 * i + 1]) / 65536. * (.5 - .5 * cos(2 * std::numbers::pi * i / n));
+        const double sample = (pcm[2 * i] + pcm[2 * i + 1]) / 65536. - mean;
+        a[j] = sample * (.5 - .5 * cos(2 * std::numbers::pi * i / n));
         int bit = n / 2;
         while (bit && (j & bit)) {
             j ^= bit;
@@ -470,13 +995,41 @@ void spectrum(QPainter &p, const std::array<short, 2048> &pcm, int w, int h) {
             }
         }
     }
-    int bars = w / 5;
+    // One-sided power per bin, calibrated so a full-scale sine at the reference
+    // frequency is 0 dB. Weight by f^2: brown noise has power spectral density
+    // proportional to 1/f^2, so its weighted spectrum is flat.
+    const int maxBin = std::min(n / 2 - 1, int(highestHz * n / sampleRate));
+    std::array<double, n / 2> weightedPower{};
+    for (int k = 1; k <= maxBin; k++) {
+        const double f = k * sampleRate / n;
+        const double weight = (f / referenceHz) * (f / referenceHz);
+        weightedPower[k] = 2. * std::norm(a[k]) / (windowSum * windowSum) * weight;
+    }
+    const int bars = std::max(1, w / 5);
     for (int i = 0; i < bars; i++) {
-        int start = pow(480., double(i) / bars), end = pow(480., double(i + 1) / bars);
-        double peak = 0;
-        for (int j = start; j < std::max(start + 1, end); j++)
-            peak = std::max(peak, abs(a[j]));
-        int height = qBound(0, int(h * log1p(peak * 5) / 7), h);
+        const double lo = lowestHz * pow(highestHz / lowestHz, double(i) / bars);
+        const double hi = lowestHz * pow(highestHz / lowestHz, double(i + 1) / bars);
+        double sum = 0;
+        int count = 0;
+        for (int k = 1; k <= maxBin; k++) {
+            const double f = k * sampleRate / n;
+            if (f >= lo && f < hi) {
+                sum += weightedPower[k];
+                count++;
+            }
+        }
+        if (!count) {
+            // Below the FFT's resolution use the nearest resolved bin at its
+            // actual frequency, rather than applying an unreachable weight.
+            const int nearest = qBound(1, int(std::lround(std::sqrt(lo * hi) * n / sampleRate)),
+                                       maxBin);
+            sum = weightedPower[nearest];
+            count = 1;
+        }
+        const double power = sum / count;
+        const double db = 10. * log10(std::max(power * 2., 1e-30));
+        const int height =
+            qBound(0, int(std::lround(h * (db - dBFloor) / -dBFloor)), h);
         for (int y = 0; y < height; y += 3)
             p.fillRect(i * 5, h - y - 2, 4, 2, y > h * .8 ? QColor("#ff8844") : QColor("#55ee88"));
     }
@@ -492,6 +1045,27 @@ class Hippo : public Window {
     std::array<Window, 4> scopes{Window("HippoScope"), Window("Spectrum"), Window("PatternScope"),
                                  Window("Channel meters")};
     QStringList queue, favourites, browser, results;
+    QHash<QString, QString> remoteOrigins;
+    QList<OriginGroup> pendingOriginGroups;
+    int albumSortGeneration = 0;
+    QHash<QString, TrackMeta> playlistMetadata;
+    QHash<QString, TrackMeta> archiveMetadata;
+    QSet<QString> archiveRequests;
+    QNetworkAccessManager archiveNetwork;
+    QNetworkAccessManager searchNetwork;
+    SearchMode searchMode = SearchMode::Modland;
+    QHash<QString, RadioTheme> radioThemeByKey;
+    QHash<QString, ArchiveItem> archiveItemByKey;
+    QList<SearchSnapshot> searchHistory;
+    QHash<QString, QString> streamResolveCache;
+    QString searchStatus;
+    bool radioIndexBusy = false;
+    bool radioIndexLoaded = false;
+    QString hvscRoot;
+    QHash<QString, QVector<qint64>> hvscSongLengths;
+    QHash<QString, QString> hvscStil;
+    bool hvscLengthsLoaded = false;
+    bool hvscStilLoaded = false;
     QHash<QString, TrackMeta> metadataCache;
     QSet<QString> metadataPending;
     bool metadataJobRunning = false;
@@ -500,7 +1074,16 @@ class Hippo : public Window {
     QVariantMap favouriteSongs;
     QString directory, lastFind, scanStatus, lastModlandQuery;
     int scanCount = 0;
+    int scanGeneration = 0;
+    QList<std::shared_ptr<std::atomic_bool>> activeScanCancels;
+    QStringList archiveSaveQueue;
+    QString archiveSaveDir;
+    int archiveSaveTotal = 0;
+    int archiveSaveDone = 0;
+    int archiveSaveFailed = 0;
+    bool archiveSaveBusy = false;
     int modlandFormats = Modland::AllFormats;
+    int folderDividerColor = 0;
     int prefsTab = 0;
     int view = 0, selected = 0, top = 0, mode = 0, infoTop = 0;
     QSet<int> selection;
@@ -520,6 +1103,8 @@ class Hippo : public Window {
     int externalDropGap = -1;
     QPoint lastExternalDragPoint;
     bool restore = true, advance = false;
+    bool windowshade = true;
+    bool quitting = false;
     QSet<QString> failedTracks;
     int direction = 1;
     const QStringList modes{"Once", "Loop", "Song", "Rand"};
@@ -535,26 +1120,124 @@ class Hippo : public Window {
     int expandedHeight = 0;
 
     QString displayLabel(const QString &file) const {
-        if (file.startsWith("http") || file.startsWith(Modland::base) || divider(file))
+        if (divider(file))
             return nameOf(file);
-        const auto it = metadataCache.constFind(file);
-        if (it == metadataCache.constEnd() || it->isEmpty())
+        if (file.startsWith("radio-cat:")) {
+            const QString cat = file.mid(10);
+            if (cat == "top")
+                return "Top 500";
+            if (cat == "genres")
+                return "Genres";
+            if (cat == "countries")
+                return "Countries";
+        }
+        if (file.startsWith("hvsc-cat:")) {
+            const QString cat = file.mid(9);
+            if (cat == "composers")
+                return "Composers";
+            if (cat == "games")
+                return "Games";
+            if (cat == "demos")
+                return "Demos";
+        }
+        if (file.startsWith("hvsc-dir:"))
+            return QFileInfo(file.mid(9)).fileName() + "/";
+        if (const auto it = radioThemeByKey.constFind(file); it != radioThemeByKey.constEnd())
+            return it->name + " (" + QString::number(it->stations) + ")";
+        if (const auto it = archiveItemByKey.constFind(file); it != archiveItemByKey.constEnd()) {
+            QString label = it->title.isEmpty() ? it->identifier : it->title;
+            QStringList detail;
+            if (!it->creator.isEmpty())
+                detail << it->creator;
+            if (!it->date.isEmpty())
+                detail << it->date.left(10);
+            if (!detail.isEmpty())
+                label += " (" + detail.join(" - ") + ")";
+            return label;
+        }
+        TrackMeta m;
+        auto fill = [&](const TrackMeta &source) {
+            if (m.title.isEmpty())
+                m.title = source.title;
+            if (m.artist.isEmpty())
+                m.artist = source.artist;
+            if (m.album.isEmpty())
+                m.album = source.album;
+        };
+        if (const auto it = playlistMetadata.constFind(file);
+            it != playlistMetadata.constEnd())
+            fill(*it);
+        if (const auto it = archiveMetadata.constFind(file);
+            it != archiveMetadata.constEnd())
+            fill(*it);
+        if (const auto it = metadataCache.constFind(file);
+            it != metadataCache.constEnd())
+            fill(*it);
+        if (m.isEmpty())
             return nameOf(file);
-        const TrackMeta &m = *it;
         QString label = m.title.isEmpty() ? nameOf(file) : m.title;
-        QString details;
-        if (!m.artist.isEmpty() && !m.album.isEmpty())
-            details = m.artist + " - " + m.album;
-        else
-            details = !m.artist.isEmpty() ? m.artist : m.album;
-        if (!details.isEmpty())
-            label += " (" + details + ")";
+        if (!m.artist.isEmpty())
+            label += " [" + m.artist + "]";
         return label;
     }
 
+    QString playingMetadataLine() const {
+        if (audio.file.isEmpty())
+            return {};
+        const QString key = playing.isEmpty() ? audio.file : playing;
+        TrackMeta meta;
+        auto fill = [&](const TrackMeta &source) {
+            if (meta.title.isEmpty())
+                meta.title = source.title;
+            if (meta.artist.isEmpty())
+                meta.artist = source.artist;
+            if (meta.album.isEmpty())
+                meta.album = source.album;
+        };
+        if (const auto it = playlistMetadata.constFind(key);
+            it != playlistMetadata.constEnd())
+            fill(*it);
+        if (const auto it = archiveMetadata.constFind(key);
+            it != archiveMetadata.constEnd())
+            fill(*it);
+        if (const auto it = metadataCache.constFind(key);
+            it != metadataCache.constEnd())
+            fill(*it);
+        if (!audio.streaming)
+            fill({audio.title.trimmed(), audio.artist.trimmed(), audio.album.trimmed()});
+        QStringList parts;
+        auto add = [&](QString value) {
+            value = value.trimmed();
+            if (value.isEmpty() || value.compare("Live stream", Qt::CaseInsensitive) == 0)
+                return;
+            for (const auto &existing : parts)
+                if (existing.compare(value, Qt::CaseInsensitive) == 0)
+                    return;
+            parts << value;
+        };
+        if (audio.streaming) {
+            const QString host = QUrl(key).host();
+            const QString station = meta.title.isEmpty() ? audio.title : meta.title;
+            add(station);
+            if (!audio.title.isEmpty() && audio.title.compare(station, Qt::CaseInsensitive) != 0 &&
+                audio.title.compare(host, Qt::CaseInsensitive) != 0)
+                add(audio.title);
+            add(audio.streamSubtitle);
+            add(meta.artist);
+            add(meta.album);
+        } else {
+            add(meta.title.isEmpty() ? audio.title : meta.title);
+            add(meta.artist);
+            add(meta.album);
+            if (parts.isEmpty())
+                add(nameOf(key));
+        }
+        return parts.join(" - ");
+    }
+
     void syncAudioMetadata() {
-        if (audio.file.isEmpty() || audio.file.startsWith("http") ||
-            audio.file.startsWith(Modland::base))
+        if (audio.file.isEmpty() || audio.file.startsWith(Modland::base) ||
+            (audio.file.startsWith("http") && audio.streaming))
             return;
         TrackMeta current{audio.title.trimmed(), audio.artist.trimmed(), audio.album.trimmed()};
         if (current.isEmpty())
@@ -635,15 +1318,24 @@ class Hippo : public Window {
         }));
     }
     void toggleListBox() {
+        const int compactHeight = qCeil((listY() + 3) * scale);
+        const int baseHeight = qCeil((titleHeight + 126) * scale);
         if (allowResize) {
-            expandedHeight = height();
+            expandedHeight = folded ? unfoldedHeight : height();
             allowResize = false;
-            setFixedHeight(qCeil((listY() + 3) * scale));
+            setNormalHeightRange(compactHeight, compactHeight);
+            if (folded)
+                unfoldedHeight = compactHeight;
+            else
+                resize(width(), compactHeight);
         } else {
             allowResize = true;
-            setMaximumHeight(QWIDGETSIZE_MAX);
-            setMinimumHeight(qCeil((titleHeight + 126) * scale));
-            resize(width(), expandedHeight);
+            setNormalHeightRange(baseHeight, QWIDGETSIZE_MAX);
+            const int target = std::max(baseHeight, expandedHeight);
+            if (folded)
+                unfoldedHeight = target;
+            else
+                resize(width(), target);
         }
         update();
     }
@@ -664,6 +1356,23 @@ class Hippo : public Window {
         const QStringList names{"Main list", "Favorites", "File browser", "Search view"};
         for (int i = 0; i < names.size(); ++i)
             add(names[i], true, [this, i] { setView(i); }, true, view == i);
+        menu.addSeparator();
+        add("Open files...\tO", true, [this] { choose(true); });
+        add("Load playlist...\tP", true, [this] { program(false); });
+        if (view == 3 && searchMode == SearchMode::RadioThemes)
+            add("Save radio theme M3U...\tW", selected >= 0 && selected < results.size(),
+                [this] { if (selected >= 0 && selected < results.size()) saveRadioTheme(results.at(selected)); });
+        else
+            add("Save playlist...\tW", !list().isEmpty() && view != 2, [this] { program(true); });
+        const QStringList allArchive = allArchiveUrls();
+        if (!allArchive.isEmpty()) {
+            const QStringList selectedArchive = archiveUrlsInRows(actionRows());
+            add("Save Archive.org selected locally...", !selectedArchive.isEmpty(),
+                [this, selectedArchive] { saveArchiveUrls(selectedArchive); });
+            add("Save all Archive.org tracks locally...", true,
+                [this, allArchive] { saveArchiveUrls(allArchive); });
+        }
+        menu.addSeparator();
         const bool hasList = !list().isEmpty();
         const bool canSelect = view != 2 && hasList;
         const bool canMove = view != 2 && hasList;
@@ -682,11 +1391,67 @@ class Hippo : public Window {
         menu.addSeparator();
         add("Reverse order", canMove && list().size() > 1, [this] { reverseList(); });
         add("Randomize order", canMove && list().size() > 1, [this] { randomizeList(); });
-        add("Sort by filename\tS", canMove, [this] { sortList(); });
+        add("Sort by filename\tS", canMove, [this] { sortList(SortMode::Filename); });
+        add("Sort by folder", canMove, [this] { sortList(SortMode::Folder); });
+        add("Sort by album metadata", canMove, [this] { sortList(SortMode::Album); });
         menu.exec(globalPos.isNull() ? mapToGlobal(QPoint(9, listY() + 14) * scale) : globalPos);
     }
     const QString dividerPrefix = "#HIPPO-DIVIDER:";
     bool divider(const QString &entry) const { return entry.startsWith(dividerPrefix); }
+    static QString dividerPrefixForColor(int color) {
+        static const char *prefixes[] = {"#HIPPO-DIVIDER:", "#HIPPO-DIVIDER:@blue:",
+                                         "#HIPPO-DIVIDER:@black:", "#HIPPO-DIVIDER:@white:"};
+        return QString::fromLatin1(prefixes[qBound(0, color, 3)]);
+    }
+    QString makeDivider(const QString &label, int color) const {
+        return dividerPrefixForColor(color) + label;
+    }
+    int dividerColor(const QString &entry) const {
+        if (!divider(entry))
+            return 0;
+        const QString rest = entry.mid(dividerPrefix.size());
+        if (!rest.startsWith('@'))
+            return 0;
+        const int colon = rest.indexOf(':');
+        if (colon <= 0)
+            return 0;
+        const QString tag = rest.mid(1, colon - 1).toLower();
+        if (tag == "blue")
+            return 1;
+        if (tag == "black")
+            return 2;
+        if (tag == "white")
+            return 3;
+        return 0;
+    }
+    QString dividerLabel(const QString &entry) const {
+        if (!divider(entry))
+            return entry;
+        const QString rest = entry.mid(dividerPrefix.size());
+        if (rest.startsWith('@')) {
+            const int colon = rest.indexOf(':');
+            if (colon > 0) {
+                const QString tag = rest.mid(1, colon - 1).toLower();
+                if (tag == "blue" || tag == "black" || tag == "white")
+                    return rest.mid(colon + 1);
+            }
+        }
+        return rest;
+    }
+    static void dividerPalette(int color, QColor &background, QColor &foreground) {
+        background = grey;
+        foreground = black;
+        if (color == 1) {
+            background = blue;
+            foreground = white;
+        } else if (color == 2) {
+            background = black;
+            foreground = white;
+        } else if (color == 3) {
+            background = white;
+            foreground = black;
+        }
+    }
     void ensureCursorVisible() {
         top = qBound(std::max(0, selected - rows() + 1), top, selected);
         top = std::min(top, std::max(0, int(list().size()) - rows()));
@@ -822,32 +1587,378 @@ class Hippo : public Window {
         // Select the first real entry rather than the "[..]" parent row.
         select((!dir.isRoot() && browser.size() > 1) ? 1 : 0);
     }
-    static QStringList scanFolder(const QString &path) {
-        QStringList files;
-        QDirIterator it(path, QDir::Files, QDirIterator::Subdirectories);
-        while (it.hasNext()) {
-            it.next();
-            const auto info = it.fileInfo();
-            if (supported(info) && info.isFile() && info.isReadable())
-                files << info.absoluteFilePath();
-        }
-        return files;
+    std::shared_ptr<std::atomic_bool> beginScan() {
+        auto cancel = std::make_shared<std::atomic_bool>(false);
+        activeScanCancels.append(cancel);
+        return cancel;
+    }
+    void endScan(const std::shared_ptr<std::atomic_bool> &cancel) {
+        for (int i = activeScanCancels.size() - 1; i >= 0; --i)
+            if (activeScanCancels.at(i) == cancel)
+                activeScanCancels.removeAt(i);
+    }
+    void cancelScans() {
+        ++scanGeneration;
+        ++albumSortGeneration;
+        for (const auto &cancel : activeScanCancels)
+            cancel->store(true);
+        activeScanCancels.clear();
+        scanCount = 0;
+        scanStatus.clear();
     }
     void addFolderAsync(const QString &path) {
-        ++scanCount;
-        scanStatus = "Scanning folder...";
-        update();
-        auto *watcher = new QFutureWatcher<QStringList>(this);
-        connect(watcher, &QFutureWatcher<QStringList>::finished, this, [this, watcher] {
-            const auto files = watcher->result();
-            watcher->deleteLater();
-            if (--scanCount == 0)
-                scanStatus.clear();
-            if (!files.isEmpty())
-                add(files);
-            update();
+        auto batch = std::make_shared<DropBatch>();
+        batch->sources.append({path, {}});
+        batch->generation = scanGeneration;
+        batch->collecting = false;
+        finishDropBatch(batch);
+    }
+    static QString originUrlForChild(const QString &base, const QString &root,
+                                     const QString &absolutePath) {
+        if (base.isEmpty())
+            return {};
+        QUrl parent(base);
+        QString path = parent.path(QUrl::FullyEncoded);
+        if (!path.endsWith('/'))
+            path += '/';
+        const QString relative = QDir(root).relativeFilePath(absolutePath);
+        QStringList encoded;
+        for (const auto &segment : relative.split('/', Qt::SkipEmptyParts))
+            encoded << QString::fromLatin1(QUrl::toPercentEncoding(segment));
+        path += encoded.join('/');
+        parent.setPath(path, QUrl::StrictMode);
+        return parent.toString(QUrl::FullyEncoded);
+    }
+    static DropStageResult collectDropSources(
+        const QList<DropSource> &sources, std::function<void(QString)> progress,
+        std::function<void(QStringList, QHash<QString, QString>)> deliver = {},
+        const std::shared_ptr<std::atomic_bool> &cancel = {},
+        const QString &folderDividerPrefix = "#HIPPO-DIVIDER:") {
+        DropStageResult result;
+        auto stopped = [&] { return cancel && cancel->load(); };
+        QStringList batchFiles;
+        QHash<QString, QString> batchOrigins;
+        auto flush = [&] {
+            if (batchFiles.isEmpty() || stopped())
+                return;
+            if (deliver) {
+                deliver(batchFiles, batchOrigins);
+                batchFiles.clear();
+                batchOrigins.clear();
+            }
+        };
+        auto addItem = [&](const QString &path, const QString &origin) {
+            if (stopped())
+                return;
+            if (deliver) {
+                batchFiles << path;
+                if (!origin.isEmpty())
+                    batchOrigins.insert(path, origin);
+                if (batchFiles.size() >= 64)
+                    flush();
+            } else {
+                result.files << path;
+                if (!origin.isEmpty())
+                    result.origins.insert(path, origin);
+            }
+        };
+        QElapsedTimer reportClock;
+        auto report = [&](const QString &status) {
+            if (!reportClock.isValid() || reportClock.elapsed() >= 120) {
+                progress(status);
+                reportClock.restart();
+            }
+        };
+        auto processFile = [&](const QFileInfo &info, const QString &root,
+                               const DropSource &item, bool allowPlaylist = false) {
+            if (stopped() || !info.isFile() || !info.isReadable())
+                return;
+            const QString suffix = info.suffix().toLower();
+            const bool playlist = QStringList{"m3u", "m3u8", "pls"}.contains(suffix);
+            if (!(allowPlaylist && playlist) && !supported(info))
+                return;
+            const QString absolute = info.absoluteFilePath();
+            QString origin;
+            if (!item.origin.isEmpty()) {
+                origin = root.isEmpty() ? item.origin
+                                        : originUrlForChild(item.origin, root, absolute);
+            }
+            addItem(absolute, origin);
+        };
+        int directoryCount = 0;
+        QList<DropSource> orderedSources;
+        QList<DropSource> directorySources;
+        for (const auto &item : sources) {
+            const bool isDir = !item.source.startsWith("http://") &&
+                               !item.source.startsWith("https://") &&
+                               QFileInfo(item.source).isDir();
+            if (isDir) {
+                ++directoryCount;
+                directorySources << item;
+            } else {
+                orderedSources << item;
+            }
+        }
+        if (directoryCount > 1) {
+            std::sort(directorySources.begin(), directorySources.end(),
+                      [](const DropSource &a, const DropSource &b) {
+                          const int order = QFileInfo(a.source).fileName().compare(
+                              QFileInfo(b.source).fileName(), Qt::CaseInsensitive);
+                          return order == 0 ? a.source < b.source : order < 0;
+                      });
+            orderedSources = directorySources + orderedSources;
+        } else {
+            orderedSources = sources;
+        }
+        std::function<bool(const QString &, const QString &, const DropSource &)> scanDirectory;
+        scanDirectory = [&](const QString &dirPath, const QString &root,
+                            const DropSource &item) {
+            if (stopped())
+                return false;
+            QDir dir(dirPath);
+            QStringList audioFiles;
+            for (const auto &info : dir.entryInfoList(QDir::Files, QDir::Name | QDir::IgnoreCase))
+                if (supported(info) && info.isFile() && info.isReadable())
+                    audioFiles << info.absoluteFilePath();
+            if (!audioFiles.isEmpty()) {
+                const QString name =
+                    QFileInfo(dirPath).fileName().isEmpty() ? dirPath : QFileInfo(dirPath).fileName();
+                addItem(folderDividerPrefix + name, {});
+                for (const auto &file : audioFiles)
+                    processFile(QFileInfo(file), root, item);
+                if (stopped())
+                    return false;
+            }
+            for (const auto &sub :
+                 dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name | QDir::IgnoreCase)) {
+                if (stopped() || !scanDirectory(sub.absoluteFilePath(), root, item))
+                    return false;
+            }
+            return true;
+        };
+        for (const auto &item : orderedSources) {
+            if (stopped())
+                break;
+            if (item.source.startsWith("http://") || item.source.startsWith("https://")) {
+                addItem(item.source, {});
+                continue;
+            }
+            const QFileInfo info(item.source);
+            if (info.isDir()) {
+                report("Scanning " + info.fileName() + "...");
+                scanDirectory(item.source, item.source, item);
+            } else if (info.isFile()) {
+                processFile(info, {}, item, true);
+            } else if (!item.origin.isEmpty() || isNetworkPath(item.source)) {
+                result.errors << "Could not open dropped network file";
+            } else if (supported(info)) {
+                result.errors << "Could not open " + info.fileName();
+            }
+        }
+        flush();
+        return result;
+    }
+#ifdef Q_OS_LINUX
+    void resolveWithKioFuse(const QUrl &url, int depth, std::function<void(QString)> ok,
+                            std::function<void(QString)> unavailable) {
+        auto connection = QDBusConnection::sessionBus();
+        if (!connection.isConnected()) {
+            unavailable({});
+            return;
+        }
+        QDBusMessage message = QDBusMessage::createMethodCall(
+            "org.kde.KIOFuse", "/org/kde/KIOFuse", "org.kde.KIOFuse.VFS", "mountUrl");
+        message << url.toString(QUrl::FullyEncoded);
+        auto *watcher =
+            new QDBusPendingCallWatcher(connection.asyncCall(message, 60000), this);
+        connect(watcher, &QDBusPendingCallWatcher::finished, this,
+                [this, watcher, url, depth, ok, unavailable](QDBusPendingCallWatcher *call) {
+                    call->deleteLater();
+                    const QDBusPendingReply<QString> reply = *call;
+                    if (reply.isError()) {
+                        unavailable({});
+                        return;
+                    }
+                    const QString path = reply.value();
+                    if (!path.isEmpty() && QFileInfo::exists(path)) {
+                        ok(path);
+                        return;
+                    }
+                    if (depth == 0) {
+                        const QString encodedPath = url.path(QUrl::FullyEncoded);
+                        const int slash = encodedPath.lastIndexOf('/');
+                        if (slash > 0) {
+                            const QString name =
+                                QUrl::fromPercentEncoding(encodedPath.mid(slash + 1).toUtf8());
+                            QUrl parent = url;
+                            parent.setPath(encodedPath.left(slash), QUrl::StrictMode);
+                            resolveWithKioFuse(
+                                parent, 1,
+                                [ok, unavailable, name](QString parentPath) {
+                                    const QString candidate =
+                                        QDir(parentPath).absoluteFilePath(name);
+                                    if (QFileInfo::exists(candidate))
+                                        ok(candidate);
+                                    else
+                                        unavailable({});
+                                },
+                                unavailable);
+                            return;
+                        }
+                    }
+                    unavailable({});
+                });
+    }
+#endif
+    void resolveRemoteDropUrl(const QUrl &url, std::function<void(QString)> ok,
+                              std::function<void(QString)> fail) {
+        const QString target = displayRemoteUrl(url);
+        const QString alreadyMounted = mountedPathForUrl(url);
+        if (!alreadyMounted.isEmpty()) {
+            ok(alreadyMounted);
+            return;
+        }
+#ifdef Q_OS_LINUX
+        resolveWithKioFuse(url, 0, ok, [this, url, target, ok, fail](QString) {
+            const QString gio = QStandardPaths::findExecutable("gio");
+            if (gio.isEmpty()) {
+                fail("Cannot open " + target +
+                     ": install kio-fuse or mount the share in the file manager");
+                return;
+            }
+            auto *process = new QProcess(this);
+            auto completed = std::make_shared<bool>(false);
+            auto finish = [this, process, completed, url, target, ok, fail](bool success) {
+                if (*completed)
+                    return;
+                *completed = true;
+                process->deleteLater();
+                if (success) {
+                    const QString path = gvfsPathForUrl(url);
+                    if (!path.isEmpty()) {
+                        ok(path);
+                        return;
+                    }
+                }
+                fail("Cannot open " + target +
+                     ": mount the share in the file manager or install kio-fuse");
+            };
+            connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+                    [finish](int code, QProcess::ExitStatus status) {
+                        finish(code == 0 && status == QProcess::NormalExit);
+                    });
+            connect(process, &QProcess::errorOccurred, this,
+                    [finish](QProcess::ProcessError error) {
+                        if (error == QProcess::FailedToStart)
+                            finish(false);
+                    });
+            QTimer::singleShot(30000, process, [process] {
+                if (process->state() != QProcess::NotRunning)
+                    process->kill();
+            });
+            process->start(gio, {"mount", url.toString(QUrl::FullyEncoded)});
         });
-        watcher->setFuture(QtConcurrent::run([path] { return scanFolder(path); }));
+#else
+        fail("Cannot open " + target + ": mount the network share first");
+#endif
+    }
+    void finishDropBatch(const std::shared_ptr<DropBatch> &batch) {
+        if (batch->collecting || batch->started || batch->generation != scanGeneration)
+            return;
+        batch->started = true;
+        if (batch->sources.isEmpty()) {
+            if (!batch->errors.isEmpty()) {
+                scanStatus = batch->errors.first();
+                update();
+            }
+            return;
+        }
+        QHash<QString, int> seen;
+        QList<DropSource> unique;
+        for (const auto &source : batch->sources) {
+            const auto it = seen.constFind(source.source);
+            if (it == seen.constEnd()) {
+                seen.insert(source.source, unique.size());
+                unique.append(source);
+            } else if (unique[it.value()].origin.isEmpty() && !source.origin.isEmpty()) {
+                unique[it.value()].origin = source.origin;
+            }
+        }
+        ++scanCount;
+        if (scanStatus.isEmpty())
+            scanStatus = "Reading dropped files...";
+        update();
+        const int jobGeneration = scanGeneration;
+        auto cancel = beginScan();
+        QPointer<Hippo> guard(this);
+        auto active = [guard, cancel, jobGeneration] {
+            return guard && !cancel->load() && guard->scanGeneration == jobGeneration;
+        };
+        auto progress = [guard, cancel, jobGeneration](QString status) {
+            if (!guard || cancel->load() || guard->scanGeneration != jobGeneration)
+                return;
+            QMetaObject::invokeMethod(
+                guard,
+                [guard, cancel, jobGeneration, status] {
+                    if (guard && !cancel->load() && guard->scanGeneration == jobGeneration) {
+                        guard->scanStatus = status;
+                        guard->update();
+                    }
+                },
+                Qt::QueuedConnection);
+        };
+        auto nextInsert = std::make_shared<int>(batch->insertAt);
+        auto startPending = std::make_shared<bool>(batch->start);
+        auto addChunk = [this, nextInsert, startPending, cancel, jobGeneration](
+                            QStringList files, QHash<QString, QString> origins) {
+            if (files.isEmpty() || cancel->load() || scanGeneration != jobGeneration)
+                return;
+            for (auto it = origins.constBegin(); it != origins.constEnd(); ++it)
+                remoteOrigins.insert(it.key(), it.value());
+            const int at = *nextInsert;
+            const int before = queue.size();
+            add(files, false, *startPending, false, at, true);
+            if (at >= 0)
+                *nextInsert = at + std::max(0, int(queue.size() - before));
+            *startPending = false;
+        };
+        auto deliver = [guard, addChunk](QStringList files, QHash<QString, QString> origins) {
+            if (!guard)
+                return;
+            QMetaObject::invokeMethod(
+                guard,
+                [guard, addChunk, files = std::move(files), origins = std::move(origins)] {
+                    if (guard)
+                        addChunk(files, origins);
+                },
+                Qt::QueuedConnection);
+        };
+        auto *watcher = new QFutureWatcher<DropStageResult>(this);
+        connect(watcher, &QFutureWatcher<DropStageResult>::finished, this,
+                [this, watcher, batch, addChunk, cancel, jobGeneration, active] {
+                    const auto result = watcher->result();
+                    watcher->deleteLater();
+                    endScan(cancel);
+                    if (!active())
+                        return;
+                    addChunk(result.files, result.origins);
+                    if (--scanCount == 0)
+                        scanStatus.clear();
+                    QStringList errors = batch->errors + result.errors;
+                    if (!errors.isEmpty()) {
+                        scanStatus = errors.size() == 1
+                                         ? errors.first()
+                                         : QString("%1 dropped files could not be read")
+                                               .arg(errors.size());
+                    }
+                    update();
+                });
+        const QString dividerPrefixForFolder = dividerPrefixForColor(folderDividerColor);
+        watcher->setFuture(QtConcurrent::run([unique, progress, deliver, cancel,
+                                               dividerPrefixForFolder] {
+            return collectDropSources(unique, progress, deliver, cancel,
+                                      dividerPrefixForFolder);
+        }));
     }
     void moveRows(const QList<int> &rowsIn, int insertAt, int cursorInBlock = 0) {
         auto &entries = list();
@@ -975,6 +2086,7 @@ class Hippo : public Window {
         update();
     }
     void clearQueue() {
+        cancelScans();
         stop();
         queue.clear();
         selection.clear();
@@ -982,16 +2094,57 @@ class Hippo : public Window {
         selected = selectionAnchor = top = 0;
         setView(0);
     }
-    void sortList() {
+    TrackMeta mergedMetadata(const QString &entry) const {
+        TrackMeta meta;
+        auto fill = [&](const TrackMeta &source) {
+            if (meta.title.isEmpty())
+                meta.title = source.title;
+            if (meta.artist.isEmpty())
+                meta.artist = source.artist;
+            if (meta.album.isEmpty())
+                meta.album = source.album;
+        };
+        if (const auto it = playlistMetadata.constFind(entry);
+            it != playlistMetadata.constEnd())
+            fill(*it);
+        if (const auto it = archiveMetadata.constFind(entry);
+            it != archiveMetadata.constEnd())
+            fill(*it);
+        if (const auto it = metadataCache.constFind(entry); it != metadataCache.constEnd())
+            fill(*it);
+        return meta;
+    }
+    void applySort(SortMode mode) {
         if (view == 2 || list().isEmpty())
             return;
         auto &entries = list();
         const QString cursorPath = entries.value(selected);
+        std::function<bool(const QString &, const QString &)> less;
+        if (mode == SortMode::Folder) {
+            less = byFolderThenName;
+        } else if (mode == SortMode::Album) {
+            less = [this](const QString &a, const QString &b) {
+                const TrackMeta ma = mergedMetadata(a), mb = mergedMetadata(b);
+                const QString aa = ma.album.trimmed().isEmpty() ? folderKey(a)
+                                                                 : ma.album.trimmed();
+                const QString ab = mb.album.trimmed().isEmpty() ? folderKey(b)
+                                                                 : mb.album.trimmed();
+                int order = aa.compare(ab, Qt::CaseInsensitive);
+                if (order != 0)
+                    return order < 0;
+                order = ma.artist.trimmed().compare(mb.artist.trimmed(), Qt::CaseInsensitive);
+                if (order != 0)
+                    return order < 0;
+                return byName(a, b);
+            };
+        } else {
+            less = byName;
+        }
         int first = 0;
         for (int j = 0; j <= entries.size(); ++j) {
             if (j < entries.size() && !divider(entries[j]))
                 continue;
-            std::sort(entries.begin() + first, entries.begin() + j, byName);
+            std::sort(entries.begin() + first, entries.begin() + j, less);
             first = j + 1;
         }
         markedRows.clear();
@@ -1003,6 +2156,54 @@ class Hippo : public Window {
         selected = selectionAnchor = cursor;
         ensureCursorVisible();
         update();
+    }
+    void sortList(SortMode mode = SortMode::Filename) {
+        if (view == 2 || list().isEmpty())
+            return;
+        const int serial = ++albumSortGeneration;
+        if (mode != SortMode::Album) {
+            applySort(mode);
+            return;
+        }
+        QStringList needed;
+        for (const auto &entry : list()) {
+            if (divider(entry) || entry.startsWith("http://") || entry.startsWith("https://") ||
+                entry.startsWith("radio-") || entry.startsWith("archive-") ||
+                entry.startsWith("hvsc-"))
+                continue;
+            if (mergedMetadata(entry).album.isEmpty() && !metadataCache.contains(entry) &&
+                QFileInfo(entry).isFile())
+                needed << entry;
+        }
+        if (needed.isEmpty()) {
+            applySort(SortMode::Album);
+            return;
+        }
+        const bool statusWasEmpty = scanStatus.isEmpty();
+        if (statusWasEmpty)
+            scanStatus = "Reading album metadata...";
+        update();
+        auto *watcher = new QFutureWatcher<QList<QPair<QString, TrackMeta>>>(this);
+        connect(watcher, &QFutureWatcher<QList<QPair<QString, TrackMeta>>>::finished, this,
+                [this, watcher, serial, statusWasEmpty] {
+                    const auto results = watcher->result();
+                    watcher->deleteLater();
+                    if (serial != albumSortGeneration)
+                        return;
+                    for (const auto &item : results) {
+                        if (!metadataCache.contains(item.first))
+                            metadataCache.insert(item.first, item.second);
+                    }
+                    if (statusWasEmpty && scanStatus == "Reading album metadata...")
+                        scanStatus.clear();
+                    applySort(SortMode::Album);
+                });
+        watcher->setFuture(QtConcurrent::run([needed] {
+            QList<QPair<QString, TrackMeta>> results;
+            for (const auto &entry : needed)
+                results.append({entry, readTrackMetadata(entry)});
+            return results;
+        }));
     }
     void reverseList() {
         if (view == 2 || list().isEmpty())
@@ -1088,10 +2289,44 @@ class Hippo : public Window {
         else
             select(0);
     }
+    void pushSearchHistory() {
+        if (view != 3)
+            return;
+        searchHistory.append({searchMode, results, {}, {}});
+    }
+    void goBackSearch() {
+        if (searchHistory.isEmpty())
+            return;
+        const auto previous = searchHistory.takeLast();
+        results = previous.results;
+        searchMode = previous.mode;
+        searchStatus.clear();
+        if (view != 3)
+            setView(3);
+        select(0);
+        update();
+    }
+    void setSearchResults(const QStringList &items, SearchMode mode, const QString &status) {
+        results = items;
+        searchMode = mode;
+        searchStatus = status;
+        if (view != 3)
+            setView(3);
+        select(0);
+        update();
+    }
+    void resetSearchView() {
+        results.clear();
+        searchHistory.clear();
+        searchStatus.clear();
+        if (view != 3)
+            setView(3);
+    }
     void runModlandSearch(const QString &query, bool switchView) {
         lastModlandQuery = query;
         if (switchView) {
-            results.clear();
+            resetSearchView();
+            searchMode = SearchMode::Modland;
             setView(3);
         } else {
             results.clear();
@@ -1102,16 +2337,781 @@ class Hippo : public Window {
         }
         catalogue.search(query, modlandFormats, [this](QStringList hits) {
             results = hits;
+            searchMode = SearchMode::Modland;
+            searchStatus.clear();
             if (view == 3)
                 select(0);
             update();
         });
     }
-    void search() {
-        auto query = QInputDialog::getText(this, "Search Modland", "Artist or title:").trimmed();
-        if (query.isEmpty())
+    QString searchCacheDir() {
+        const QString dir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) +
+                            "/online-search";
+        QDir().mkpath(dir);
+        return dir;
+    }
+    void fetchCachedText(const QString &url, const QString &cachePath, int maxAgeHours,
+                         std::function<void(QByteArray)> done, std::function<void(QString)> fail) {
+        const bool exists = QFileInfo::exists(cachePath) && QFileInfo(cachePath).size() > 0;
+        if (exists &&
+            QFileInfo(cachePath).lastModified().secsTo(QDateTime::currentDateTime()) <
+                maxAgeHours * 3600) {
+            QFile cached(cachePath);
+            if (cached.open(QIODevice::ReadOnly)) {
+                done(cached.readAll());
+                return;
+            }
+        }
+        QNetworkRequest request(url);
+        request.setHeader(QNetworkRequest::UserAgentHeader, "HippoPlayer/" HIPPO_VERSION);
+        request.setTransferTimeout(30000);
+        QNetworkReply *reply = searchNetwork.get(request);
+        connect(reply, &QNetworkReply::finished, this, [=, this] {
+            reply->deleteLater();
+            if (reply->error() == QNetworkReply::NoError) {
+                const QByteArray data = reply->readAll();
+                QDir().mkpath(QFileInfo(cachePath).absolutePath());
+                QSaveFile file(cachePath);
+                if (file.open(QIODevice::WriteOnly) && file.write(data) == data.size())
+                    file.commit();
+                done(data);
+                return;
+            }
+            QFile stale(cachePath);
+            if (exists && stale.open(QIODevice::ReadOnly)) {
+                done(stale.readAll());
+                return;
+            }
+            fail(reply->errorString());
+        });
+    }
+    void loadRadioIndex(std::function<void()> ready, std::function<void(QString)> fail = {}) {
+        if (radioIndexLoaded) {
+            ready();
             return;
-        runModlandSearch(query, true);
+        }
+        radioIndexBusy = true;
+        fetchCachedText(
+            "https://raw.githubusercontent.com/AlonDrilich/radio-playlists/main/index.json",
+            searchCacheDir() + "/radio-index.json", 24,
+            [this, ready](QByteArray data) {
+                QJsonDocument doc = QJsonDocument::fromJson(data);
+                QJsonArray playlists;
+                if (doc.isObject())
+                    playlists = doc.object().value("playlists").toArray();
+                else if (doc.isArray())
+                    playlists = doc.array();
+                if (playlists.isEmpty()) {
+                    radioIndexBusy = false;
+                    searchStatus = "Radio playlist index was empty";
+                    update();
+                    return;
+                }
+                radioThemeByKey.clear();
+                for (const auto &value : playlists) {
+                    const auto obj = value.toObject();
+                    RadioTheme theme;
+                    theme.type = obj.value("type").toString();
+                    theme.id = obj.value("id").toString();
+                    theme.name = obj.value("name").toString();
+                    theme.path = obj.value("path").toString();
+                    theme.url = obj.value("url").toString();
+                    theme.stations = obj.value("stations").toInt();
+                    if (theme.type.isEmpty() || theme.name.isEmpty() || theme.url.isEmpty())
+                        continue;
+                    theme.key = "radio-theme:" + theme.type + ":" + theme.id;
+                    radioThemeByKey.insert(theme.key, theme);
+                }
+                radioIndexLoaded = true;
+                radioIndexBusy = false;
+                ready();
+            },
+            [this, fail](QString error) {
+                radioIndexBusy = false;
+                if (fail)
+                    fail(error);
+                else {
+                    searchStatus = "Radio index error: " + error;
+                    update();
+                }
+            });
+    }
+    static QString jsonValueText(const QJsonValue &value) {
+        if (value.isString())
+            return value.toString();
+        if (value.isArray()) {
+            QStringList parts;
+            for (const auto &entry : value.toArray())
+                if (entry.isString())
+                    parts << entry.toString();
+            return parts.join(", ");
+        }
+        return {};
+    }
+    void openRadioRoot() {
+        pushSearchHistory();
+        setSearchResults({"radio-cat:top", "radio-cat:genres", "radio-cat:countries"},
+                         SearchMode::RadioRoot, "Radio: choose Top, Genres or Countries");
+    }
+    void openRadioCategory(const QString &category) {
+        QStringList items;
+        for (auto it = radioThemeByKey.constBegin(); it != radioThemeByKey.constEnd(); ++it) {
+            const auto &theme = it.value();
+            if (category == "genres" && theme.type == "genre")
+                items << it.key();
+            else if (category == "countries" && theme.type == "country")
+                items << it.key();
+            else if (category == "top" && (theme.type == "top" || theme.path.startsWith("top/")))
+                items << it.key();
+        }
+        std::sort(items.begin(), items.end(), [&](const QString &a, const QString &b) {
+            return radioThemeByKey.value(a).name.compare(radioThemeByKey.value(b).name,
+                                                         Qt::CaseInsensitive) < 0;
+        });
+        pushSearchHistory();
+        setSearchResults(items, SearchMode::RadioThemes,
+                         "Radio: " + category + " - Enter opens, W saves M3U");
+    }
+    void openRadioTheme(const QString &key) {
+        const RadioTheme theme = radioThemeByKey.value(key);
+        if (theme.url.isEmpty())
+            return;
+        const QString cachePath = searchCacheDir() + "/playlists/" + theme.path;
+        searchStatus = "Radio: loading " + theme.name + "...";
+        update();
+        fetchCachedText(
+            theme.url, cachePath, 24,
+            [this, theme](QByteArray data) {
+                QStringList items;
+                QHash<QString, TrackMeta> meta;
+                parseStationPlaylist(data, items, meta);
+                for (auto it = meta.constBegin(); it != meta.constEnd(); ++it)
+                    playlistMetadata.insert(it.key(), it.value());
+                pushSearchHistory();
+                setSearchResults(items, SearchMode::RadioStations,
+                                 "Radio: " + theme.name + " - " +
+                                     QString::number(items.size()) + " stations");
+            },
+            [this, theme](QString error) {
+                searchStatus = "Radio playlist error: " + error;
+                update();
+            });
+    }
+    void searchRadioStations(const QString &query) {
+        QUrl url("https://all.api.radio-browser.info/json/stations/search");
+        QUrlQuery params;
+        params.addQueryItem("name", query);
+        params.addQueryItem("limit", "100");
+        params.addQueryItem("hidebroken", "true");
+        params.addQueryItem("order", "votes");
+        params.addQueryItem("reverse", "true");
+        url.setQuery(params);
+        resetSearchView();
+        searchStatus = "Searching radio stations...";
+        setView(3);
+        update();
+        QNetworkRequest request(url);
+        request.setHeader(QNetworkRequest::UserAgentHeader, "HippoPlayer/" HIPPO_VERSION);
+        request.setTransferTimeout(30000);
+        QNetworkReply *reply = searchNetwork.get(request);
+        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            reply->deleteLater();
+            if (reply->error() != QNetworkReply::NoError) {
+                searchStatus = "Radio search error: " + reply->errorString();
+                update();
+                return;
+            }
+            const auto array = QJsonDocument::fromJson(reply->readAll()).array();
+            QStringList items;
+            for (const auto &value : array) {
+                const auto station = value.toObject();
+                QString stream = station.value("url_resolved").toString();
+                if (stream.isEmpty())
+                    stream = station.value("url").toString();
+                if (!stream.startsWith("http://") && !stream.startsWith("https://"))
+                    continue;
+                if (!items.contains(stream))
+                    items << stream;
+                TrackMeta meta;
+                meta.title = station.value("name").toString().trimmed();
+                meta.artist = station.value("country").toString().trimmed();
+                const QString tags = station.value("tags").toString().trimmed();
+                if (!tags.isEmpty())
+                    meta.album = tags.section(',', 0, 1).trimmed();
+                if (!meta.isEmpty())
+                    playlistMetadata.insert(stream, meta);
+            }
+            setSearchResults(items, SearchMode::RadioStations,
+                             items.isEmpty() ? QString("No radio stations found")
+                                             : QString("Radio: %1 stations").arg(items.size()));
+        });
+    }
+    void searchArchive(const QString &query, bool liveOnly) {
+        QString q = "(" + query + ") AND ";
+        q += liveOnly ? "collection:(etree) AND -mediatype:(collection)" : "mediatype:(audio)";
+        QUrl url("https://archive.org/advancedsearch.php");
+        QUrlQuery params;
+        params.addQueryItem("q", q);
+        for (const QString &field : {"identifier", "title", "creator", "date", "year"})
+            params.addQueryItem("fl[]", field);
+        params.addQueryItem("rows", "50");
+        params.addQueryItem("page", "1");
+        params.addQueryItem("output", "json");
+        params.addQueryItem("sort[]", "downloads desc");
+        url.setQuery(params);
+        resetSearchView();
+        searchStatus = "Searching Archive.org audio...";
+        setView(3);
+        update();
+        QNetworkRequest request(url);
+        request.setHeader(QNetworkRequest::UserAgentHeader, "HippoPlayer/" HIPPO_VERSION);
+        request.setTransferTimeout(30000);
+        QNetworkReply *reply = searchNetwork.get(request);
+        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            reply->deleteLater();
+            if (reply->error() != QNetworkReply::NoError) {
+                searchStatus = "Archive.org error: " + reply->errorString();
+                update();
+                return;
+            }
+            const auto docs =
+                QJsonDocument::fromJson(reply->readAll()).object().value("response").toObject()
+                    .value("docs").toArray();
+            QStringList items;
+            archiveItemByKey.clear();
+            for (const auto &value : docs) {
+                const auto obj = value.toObject();
+                ArchiveItem item;
+                item.identifier = obj.value("identifier").toString();
+                if (item.identifier.isEmpty())
+                    continue;
+                item.key = "archive-item:" + item.identifier;
+                item.title = jsonValueText(obj.value("title"));
+                item.creator = jsonValueText(obj.value("creator"));
+                item.date = obj.value("date").toString(obj.value("year").toString());
+                archiveItemByKey.insert(item.key, item);
+                items << item.key;
+            }
+            setSearchResults(items, SearchMode::ArchiveItems,
+                             items.isEmpty() ? QString("No Archive.org audio items found")
+                                             : QString("Archive.org: %1 items").arg(items.size()));
+        });
+    }
+    void openArchiveItem(const QString &key) {
+        const ArchiveItem item = archiveItemByKey.value(key);
+        if (item.identifier.isEmpty())
+            return;
+        searchStatus = "Archive.org: loading " + item.identifier + "...";
+        update();
+        QNetworkRequest request(QUrl("https://archive.org/metadata/" +
+                                     QString::fromLatin1(QUrl::toPercentEncoding(item.identifier))));
+        request.setHeader(QNetworkRequest::UserAgentHeader, "HippoPlayer/" HIPPO_VERSION);
+        request.setTransferTimeout(30000);
+        QNetworkReply *reply = archiveNetwork.get(request);
+        connect(reply, &QNetworkReply::finished, this, [this, reply, item] {
+            reply->deleteLater();
+            if (reply->error() != QNetworkReply::NoError) {
+                searchStatus = "Archive.org error: " + reply->errorString();
+                update();
+                return;
+            }
+            const auto root = QJsonDocument::fromJson(reply->readAll()).object();
+            const auto itemMeta = root.value("metadata").toObject();
+            const QString itemCreator = jsonValueText(itemMeta.value("creator"));
+            const QString itemTitle = jsonValueText(itemMeta.value("title"));
+            struct Candidate {
+                QString name;
+                TrackMeta meta;
+                int rank = 99;
+            };
+            QHash<QString, Candidate> best;
+            auto audioExt = [](const QString &name) {
+                const QString ext = QFileInfo(name).suffix().toLower();
+                return QStringList{"mp3", "flac", "ogg", "oga", "opus", "m4a", "aac", "wav", "aiff"}
+                    .contains(ext);
+            };
+            for (const auto &value : root.value("files").toArray()) {
+                const auto file = value.toObject();
+                const QString name = file.value("name").toString();
+                if (name.isEmpty() || !audioExt(name))
+                    continue;
+                const QString format = file.value("format").toString().toLower();
+                if (format.contains("metadata") || format.contains("spectrogram"))
+                    continue;
+                TrackMeta meta;
+                meta.title = jsonValueText(file.value("title"));
+                if (meta.title.isEmpty())
+                    meta.title = QFileInfo(name).completeBaseName();
+                meta.artist = jsonValueText(file.value("creator"));
+                if (meta.artist.isEmpty())
+                    meta.artist = jsonValueText(file.value("artist"));
+                if (meta.artist.isEmpty())
+                    meta.artist = itemCreator;
+                meta.album = jsonValueText(file.value("album"));
+                if (meta.album.isEmpty())
+                    meta.album = itemTitle;
+                int rank = 4;
+                const QString ext = QFileInfo(name).suffix().toLower();
+                if (ext == "mp3" || format.contains("mp3"))
+                    rank = 1;
+                else if (ext == "ogg" || ext == "opus" || format.contains("ogg") ||
+                         format.contains("opus"))
+                    rank = 2;
+                else if (ext == "flac" || format.contains("flac"))
+                    rank = 3;
+                const QString original = file.value("original").toString();
+                const QString trackKey = original.isEmpty() ? name : original;
+                if (!best.contains(trackKey) || rank < best.value(trackKey).rank)
+                    best.insert(trackKey, {name, meta, rank});
+            }
+            QStringList tracks;
+            QList<Candidate> ordered = best.values();
+            std::sort(ordered.begin(), ordered.end(), [](const Candidate &a, const Candidate &b) {
+                return a.name.compare(b.name, Qt::CaseInsensitive) < 0;
+            });
+            for (const auto &candidate : ordered) {
+                const QString encoded =
+                    QString::fromLatin1(QUrl::toPercentEncoding(candidate.name, "/"));
+                const QString stream =
+                    "https://archive.org/download/" +
+                    QString::fromLatin1(QUrl::toPercentEncoding(item.identifier)) + "/" + encoded;
+                archiveMetadata.insert(stream, candidate.meta);
+                tracks << stream;
+            }
+            if (tracks.isEmpty()) {
+                searchStatus = "Archive.org: no playable audio tracks in this item";
+                update();
+                return;
+            }
+            pushSearchHistory();
+            setSearchResults(tracks, SearchMode::ArchiveTracks,
+                             "Archive.org: " + item.title + " - " +
+                                 QString::number(tracks.size()) + " tracks");
+        });
+    }
+    void saveRadioTheme(const QString &key) {
+        const RadioTheme theme = radioThemeByKey.value(key);
+        if (theme.url.isEmpty())
+            return;
+        auto safeName = theme.name;
+        safeName.replace('/', '-');
+        auto path = QFileDialog::getSaveFileName(this, "Save radio playlist",
+                                                 directory + "/Radio - " + safeName + ".m3u",
+                                                 "M3U (*.m3u)");
+        if (path.isEmpty())
+            return;
+        const QString cachePath = searchCacheDir() + "/playlists/" + theme.path;
+        fetchCachedText(
+            theme.url, cachePath, 24,
+            [this, path](QByteArray data) {
+                QSaveFile file(path);
+                if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() ||
+                    !file.commit()) {
+                    QMessageBox::warning(this, "Save failed", "Could not save radio playlist");
+                    return;
+                }
+                searchStatus = "Saved " + QFileInfo(path).fileName();
+                update();
+            },
+            [this](QString error) {
+                searchStatus = "Radio playlist error: " + error;
+                update();
+            });
+    }
+    static bool isArchiveDownloadUrl(const QString &url) {
+        QString identifier, fileName;
+        return archiveFileParts(url, identifier, fileName);
+    }
+    static QString safeFilenamePart(QString text, int maxBytes = 0) {
+        text = text.simplified();
+        QString cleaned;
+        const QString invalid = "<>:\"/\\|?*";
+        for (QChar ch : text) {
+            if (ch.unicode() < 32 || invalid.contains(ch))
+                cleaned += '_';
+            else
+                cleaned += ch;
+        }
+        cleaned = cleaned.trimmed();
+        while (cleaned.endsWith('.'))
+            cleaned.chop(1);
+        if (maxBytes > 0) {
+            while (!cleaned.isEmpty() && cleaned.toUtf8().size() > maxBytes)
+                cleaned.chop(1);
+            cleaned = cleaned.trimmed();
+            while (cleaned.endsWith('.'))
+                cleaned.chop(1);
+        }
+        return cleaned;
+    }
+    QString archiveAlbumFolder(const QString &url) const {
+        const TrackMeta meta = mergedMetadata(url);
+        const QString album = safeFilenamePart(meta.album, 120);
+        return album.isEmpty() ? QString("Archive-downloads") : album;
+    }
+    QString archiveSaveStem(const QString &url) const {
+        const TrackMeta meta = mergedMetadata(url);
+        const QString originalName = QUrl::fromPercentEncoding(QUrl(url).fileName().toUtf8());
+        const QFileInfo originalInfo(originalName);
+        QString artist = safeFilenamePart(meta.artist);
+        if (artist.isEmpty())
+            artist = "Unknown Artist";
+        QString title = safeFilenamePart(meta.title);
+        if (title.isEmpty())
+            title = safeFilenamePart(originalInfo.completeBaseName());
+        if (title.isEmpty())
+            title = "Unknown Track";
+        QString album = safeFilenamePart(meta.album, 120);
+        if (album.isEmpty())
+            album = "Archive-downloads";
+        QString stem = artist + " - " + title + " - " + album;
+        while (stem.toUtf8().size() > 220 && stem.size() > 3)
+            stem.chop(1);
+        stem = stem.trimmed();
+        while (stem.endsWith('.'))
+            stem.chop(1);
+        if (stem.isEmpty())
+            stem = "Archive-downloads";
+        return stem;
+    }
+    void saveArchiveProcessNext() {
+        if (archiveSaveQueue.isEmpty()) {
+            archiveSaveBusy = false;
+            const QString message =
+                archiveSaveFailed > 0
+                    ? QString("Saved %1 Archive.org tracks, %2 failed")
+                          .arg(archiveSaveDone)
+                          .arg(archiveSaveFailed)
+                    : QString("Saved %1 Archive.org tracks").arg(archiveSaveDone);
+            scanStatus = message;
+            update();
+            QTimer::singleShot(5000, this, [this, message] {
+                if (scanStatus == message) {
+                    scanStatus.clear();
+                    update();
+                }
+            });
+            return;
+        }
+        const QString url = archiveSaveQueue.takeFirst();
+        const QString originalName = QUrl::fromPercentEncoding(QUrl(url).fileName().toUtf8());
+        const QFileInfo originalInfo(QFileInfo(originalName).fileName());
+        const QString suffix =
+            originalInfo.suffix().isEmpty() ? QString() : "." + originalInfo.suffix();
+        const QString folderName = archiveAlbumFolder(url);
+        const QString targetDir = QDir(archiveSaveDir).absoluteFilePath(folderName);
+        const QString base = archiveSaveStem(url);
+        QString target = QDir(targetDir).absoluteFilePath(base + suffix);
+        int counter = 2;
+        while (QFileInfo::exists(target)) {
+            target = QDir(targetDir).absoluteFilePath(
+                QString("%1 (%2)%3").arg(base).arg(counter++).arg(suffix));
+        }
+        const int current = archiveSaveDone + archiveSaveFailed + 1;
+        scanStatus = QString("Saving Archive.org %1/%2: %3/%4")
+                         .arg(current)
+                         .arg(archiveSaveTotal)
+                         .arg(folderName, QFileInfo(target).fileName());
+        update();
+        if (!QDir().mkpath(targetDir)) {
+            ++archiveSaveFailed;
+            QTimer::singleShot(0, this, [this] { saveArchiveProcessNext(); });
+            return;
+        }
+        auto *output = new QSaveFile(target);
+        if (!output->open(QIODevice::WriteOnly)) {
+            delete output;
+            ++archiveSaveFailed;
+            QTimer::singleShot(0, this, [this] { saveArchiveProcessNext(); });
+            return;
+        }
+        QNetworkRequest request{QUrl(url)};
+        request.setHeader(QNetworkRequest::UserAgentHeader, "HippoPlayer/" HIPPO_VERSION);
+        request.setTransferTimeout(60000);
+        QNetworkReply *reply = archiveNetwork.get(request);
+        connect(reply, &QNetworkReply::readyRead, this, [reply, output] {
+            const QByteArray data = reply->readAll();
+            if (!data.isEmpty() && output->write(data) != data.size())
+                output->cancelWriting();
+        });
+        connect(reply, &QNetworkReply::finished, this, [this, reply, output] {
+            const bool ok = reply->error() == QNetworkReply::NoError && output->commit();
+            if (!ok && reply->error() == QNetworkReply::NoError)
+                output->cancelWriting();
+            reply->deleteLater();
+            delete output;
+            if (ok)
+                ++archiveSaveDone;
+            else
+                ++archiveSaveFailed;
+            QTimer::singleShot(0, this, [this] { saveArchiveProcessNext(); });
+        });
+    }
+    void saveArchiveUrls(QStringList urls, const QString &destination = {}) {
+        QStringList filtered;
+        for (const auto &url : urls)
+            if (isArchiveDownloadUrl(url) && !filtered.contains(url))
+                filtered << url;
+        if (filtered.isEmpty())
+            return;
+        if (archiveSaveBusy) {
+            scanStatus = "An Archive.org save is already running";
+            update();
+            return;
+        }
+        QString dir = destination;
+        if (dir.isEmpty())
+            dir = QFileDialog::getExistingDirectory(this, "Save Archive.org tracks", directory);
+        if (dir.isEmpty())
+            return;
+        archiveSaveDir = QDir(dir).absolutePath();
+        archiveSaveQueue = filtered;
+        archiveSaveTotal = filtered.size();
+        archiveSaveDone = archiveSaveFailed = 0;
+        archiveSaveBusy = true;
+        saveArchiveProcessNext();
+    }
+    QStringList archiveUrlsInRows(const QList<int> &rows) const {
+        QStringList urls;
+        for (int row : rows) {
+            const QString value = list().value(row);
+            if (isArchiveDownloadUrl(value) && !urls.contains(value))
+                urls << value;
+        }
+        return urls;
+    }
+    QStringList allArchiveUrls() const {
+        QStringList urls;
+        for (int i = 0; i < list().size(); ++i) {
+            const QString value = list().at(i);
+            if (isArchiveDownloadUrl(value) && !urls.contains(value))
+                urls << value;
+        }
+        return urls;
+    }
+    QString validHvscRoot(QString path) const {
+        if (path.isEmpty())
+            return {};
+        const QDir dir(path);
+        if (QFileInfo::exists(path + "/C64Music"))
+            return QDir(path + "/C64Music").absolutePath();
+        if (dir.dirName().compare("C64Music", Qt::CaseInsensitive) == 0 ||
+            (QFileInfo::exists(path + "/MUSICIANS") && QFileInfo::exists(path + "/GAMES")))
+            return dir.absolutePath();
+        return {};
+    }
+    bool ensureHvscRoot() {
+        hvscRoot = validHvscRoot(hvscRoot);
+        if (!hvscRoot.isEmpty())
+            return true;
+        const QString picked = QFileDialog::getExistingDirectory(
+            this, "Locate HVSC folder (HVSC or C64Music)", directory);
+        if (picked.isEmpty())
+            return false;
+        hvscRoot = validHvscRoot(picked);
+        if (hvscRoot.isEmpty()) {
+            QMessageBox::warning(this, "HVSC", "That folder does not look like an HVSC collection.");
+            return false;
+        }
+        settings.setValue("hvscRoot", hvscRoot);
+        settings.sync();
+        return true;
+    }
+    void loadHvscSongLengths() {
+        if (hvscLengthsLoaded)
+            return;
+        hvscLengthsLoaded = true;
+        QFile file(hvscRoot + "/DOCUMENTS/Songlengths.md5");
+        if (!file.open(QIODevice::ReadOnly))
+            return;
+        while (!file.atEnd()) {
+            const QString line = QString::fromUtf8(file.readLine()).trimmed();
+            const int eq = line.indexOf('=');
+            if (eq <= 0)
+                continue;
+            QVector<qint64> lengths;
+            for (const auto &part : line.mid(eq + 1).split(' ', Qt::SkipEmptyParts)) {
+                const auto pieces = part.split(':');
+                if (pieces.size() != 2)
+                    continue;
+                const double secs = pieces[0].toDouble() * 60. + pieces[1].toDouble();
+                lengths << qint64(secs * 1000.);
+            }
+            if (!lengths.isEmpty())
+                hvscSongLengths.insert(line.left(eq).trimmed().toLower(), lengths);
+        }
+    }
+    void applyHvscSongLength(const QString &path, int sub) {
+        if (hvscRoot.isEmpty() || !path.startsWith(hvscRoot) ||
+            QFileInfo(path).suffix().toLower() != "sid")
+            return;
+        loadHvscSongLengths();
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly))
+            return;
+        const QString md5 =
+            QString::fromLatin1(QCryptographicHash::hash(file.readAll(), QCryptographicHash::Md5)
+                                    .toHex());
+        const auto lengths = hvscSongLengths.value(md5);
+        if (!lengths.isEmpty())
+            audio.duration = lengths.at(qBound(0, sub, int(lengths.size()) - 1));
+    }
+    void openHvscDirectory(const QString &path, bool recordHistory = true) {
+        QDir dir(path);
+        QStringList items;
+        for (const auto &info :
+             dir.entryInfoList(QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot,
+                               QDir::DirsFirst | QDir::Name | QDir::IgnoreCase)) {
+            if (info.isDir()) {
+                items << "hvsc-dir:" + info.absoluteFilePath();
+            } else {
+                const QString ext = info.suffix().toLower();
+                if (ext == "sid" || ext == "rsid")
+                    items << info.absoluteFilePath();
+            }
+        }
+        if (recordHistory)
+            pushSearchHistory();
+        setSearchResults(items, SearchMode::Hvsc,
+                         "HVSC: " + QDir(hvscRoot).relativeFilePath(path));
+    }
+    void openHvscRoot() {
+        pushSearchHistory();
+        setSearchResults({"hvsc-cat:composers", "hvsc-cat:games", "hvsc-cat:demos"},
+                         SearchMode::Hvsc, "HVSC: choose a category or search by name");
+    }
+    void searchHvsc(const QString &query) {
+        resetSearchView();
+        searchStatus = "Searching HVSC...";
+        setView(3);
+        update();
+        const QString root = hvscRoot;
+        const QStringList terms = query.split(' ', Qt::SkipEmptyParts);
+        QPointer<Hippo> guard(this);
+        auto *watcher = new QFutureWatcher<QStringList>(this);
+        connect(watcher, &QFutureWatcher<QStringList>::finished, this, [this, watcher] {
+            const QStringList hits = watcher->result();
+            watcher->deleteLater();
+            setSearchResults(hits, SearchMode::Hvsc,
+                             hits.isEmpty() ? QString("HVSC: no matches")
+                                            : QString("HVSC: %1 matches").arg(hits.size()));
+        });
+        watcher->setFuture(QtConcurrent::run([root, terms] {
+            QHash<QString, QString> stil;
+            QFile stilFile(root + "/DOCUMENTS/STIL.txt");
+            if (stilFile.open(QIODevice::ReadOnly)) {
+                QString current;
+                QStringList block;
+                while (!stilFile.atEnd()) {
+                    const QString line = QString::fromUtf8(stilFile.readLine()).trimmed();
+                    if (line.startsWith('/')) {
+                        if (!current.isEmpty())
+                            stil.insert(current.toLower(), block.join(' '));
+                        current = line;
+                        block.clear();
+                    } else if (!line.isEmpty()) {
+                        block << line;
+                    }
+                }
+                if (!current.isEmpty())
+                    stil.insert(current.toLower(), block.join(' '));
+            }
+            QStringList hits;
+            QDirIterator it(root, {"*.sid", "*.SID", "*.rsid", "*.RSID"}, QDir::Files,
+                            QDirIterator::Subdirectories);
+            while (it.hasNext() && hits.size() < 2000) {
+                it.next();
+                const QString rel = QDir(root).relativeFilePath(it.filePath());
+                bool match = true;
+                for (const QString &term : terms) {
+                    QString needle = term.toLower();
+                    const QString path = rel.toLower();
+                    if (!path.contains(needle)) {
+                        const QString notes = stil.value("/" + rel, stil.value(rel));
+                        if (!notes.contains(needle, Qt::CaseInsensitive)) {
+                            match = false;
+                            break;
+                        }
+                    }
+                }
+                if (match)
+                    hits << it.filePath();
+            }
+            std::sort(hits.begin(), hits.end(), [&](const QString &a, const QString &b) {
+                return QDir(root).relativeFilePath(a).compare(
+                           QDir(root).relativeFilePath(b), Qt::CaseInsensitive) < 0;
+            });
+            return hits;
+        }));
+    }
+    void onlineSearch() {
+        QDialog dialog(this);
+        dialog.setWindowTitle("Online Search");
+        auto *layout = new QVBoxLayout(&dialog);
+        auto *form = new QFormLayout();
+        auto *source = new QComboBox(&dialog);
+        source->addItem("Modland");
+        source->addItem("Radio");
+        source->addItem("Archive.org audio");
+        source->addItem("HVSC (local)");
+        auto *query = new QLineEdit(&dialog);
+        query->setPlaceholderText("Artist, title or station");
+        source->setCurrentIndex(qBound(0, settings.value("searchSource", 0).toInt(), 3));
+        auto *live = new QCheckBox("Live Music Archive only", &dialog);
+        form->addRow("Source", source);
+        form->addRow("Search", query);
+        form->addRow(QString(), live);
+        layout->addLayout(form);
+        auto *buttons =
+            new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+        layout->addWidget(buttons);
+        auto updateFields = [&] {
+            const int src = source->currentIndex();
+            live->setVisible(src == 2);
+            query->setPlaceholderText(
+                src == 1   ? "Station name (empty: browse curated lists)"
+                : src == 2 ? "Archive.org audio search"
+                : src == 3 ? "HVSC composer, game or title (empty: browse)"
+                           : "Modland artist or title");
+        };
+        connect(source, &QComboBox::currentIndexChanged, &dialog, [&] { updateFields(); });
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        updateFields();
+        if (dialog.exec() != QDialog::Accepted)
+            return;
+        settings.setValue("searchSource", source->currentIndex());
+        const QString text = query->text().trimmed();
+        if (source->currentIndex() == 0) {
+            if (!text.isEmpty())
+                runModlandSearch(text, true);
+        } else if (source->currentIndex() == 1) {
+            if (!text.isEmpty())
+                searchRadioStations(text);
+            else {
+                resetSearchView();
+                setView(3);
+                searchStatus = "Radio: loading curated playlists...";
+                update();
+                loadRadioIndex([this] { openRadioRoot(); });
+            }
+        } else if (source->currentIndex() == 2) {
+            if (!text.isEmpty())
+                searchArchive(text, live->isChecked());
+        } else {
+            if (!ensureHvscRoot())
+                return;
+            if (!text.isEmpty()) {
+                searchHvsc(text);
+            } else {
+                resetSearchView();
+                setView(3);
+                openHvscRoot();
+            }
+        }
+    }
+    void search() {
+        onlineSearch();
     }
     void saveModule() {
         auto url = list().value(selected);
@@ -1146,20 +3146,181 @@ class Hippo : public Window {
         const int order = nameOf(a).compare(nameOf(b), Qt::CaseInsensitive);
         return order == 0 ? a < b : order < 0;
     }
+    static QString folderKey(const QString &entry) {
+        if (entry.startsWith("http://") || entry.startsWith("https://"))
+            return QUrl(entry).adjusted(QUrl::RemoveFilename).toString(QUrl::RemoveQuery);
+        return QFileInfo(entry).absolutePath();
+    }
+    static bool byFolderThenName(const QString &a, const QString &b) {
+        const QString fa = folderKey(a), fb = folderKey(b);
+        const int order = fa.compare(fb, Qt::CaseInsensitive);
+        if (order != 0)
+            return order < 0;
+        return byName(a, b);
+    }
+    void requestArchiveMetadata() {
+        auto jsonText = [](const QJsonValue &value) {
+            if (value.isString())
+                return value.toString();
+            if (value.isArray()) {
+                for (const auto &entry : value.toArray())
+                    if (entry.isString())
+                        return entry.toString();
+            }
+            return QString();
+        };
+        auto scan = [&](const QStringList &entries) {
+            for (const auto &entry : entries) {
+                if (!entry.startsWith("http://") && !entry.startsWith("https://"))
+                    continue;
+                if (archiveMetadata.contains(entry))
+                    continue;
+                QString identifier, fileName;
+                if (!archiveFileParts(entry, identifier, fileName) ||
+                    archiveRequests.contains(identifier))
+                    continue;
+                archiveRequests.insert(identifier);
+                QNetworkRequest request(
+                    QUrl("https://archive.org/metadata/" +
+                         QString::fromLatin1(QUrl::toPercentEncoding(identifier))));
+                request.setHeader(QNetworkRequest::UserAgentHeader, "HippoPlayer/" HIPPO_VERSION);
+                QNetworkReply *reply = archiveNetwork.get(request);
+                connect(reply, &QNetworkReply::finished, this,
+                        [this, reply, identifier, jsonText] {
+                    reply->deleteLater();
+                    if (reply->error() != QNetworkReply::NoError) {
+                        archiveRequests.remove(identifier);
+                        return;
+                    }
+                    const auto document = QJsonDocument::fromJson(reply->readAll());
+                    if (!document.isObject())
+                        return;
+                    const auto root = document.object();
+                    const auto item = root.value("metadata").toObject();
+                    const QString itemCreator = jsonText(item.value("creator"));
+                    const QString itemTitle = jsonText(item.value("title"));
+                    QHash<QString, TrackMeta> byName;
+                    for (const auto &value : root.value("files").toArray()) {
+                        const auto file = value.toObject();
+                        const QString name = file.value("name").toString();
+                        if (name.isEmpty())
+                            continue;
+                        TrackMeta meta;
+                        meta.title = jsonText(file.value("title"));
+                        meta.artist = jsonText(file.value("creator"));
+                        if (meta.artist.isEmpty())
+                            meta.artist = jsonText(file.value("artist"));
+                        if (meta.artist.isEmpty())
+                            meta.artist = itemCreator;
+                        meta.album = jsonText(file.value("album"));
+                        if (meta.album.isEmpty())
+                            meta.album = itemTitle;
+                        if (!meta.isEmpty())
+                            byName.insert(name, meta);
+                    }
+                    if (byName.isEmpty())
+                        return;
+                    QStringList entries = queue + favourites;
+                    entries.removeDuplicates();
+                    for (const auto &entry : entries) {
+                        QString id, name;
+                        if (archiveFileParts(entry, id, name) && id == identifier) {
+                            const auto it = byName.constFind(name);
+                            if (it != byName.constEnd())
+                                archiveMetadata.insert(entry, *it);
+                        }
+                    }
+                    update();
+                });
+            }
+        };
+        scan(queue);
+        scan(favourites);
+    }
     void add(QStringList paths, bool replace = false, bool start = false, bool insert = false,
-             int insertAt = -1) {
+             int insertAt = -1, bool preserveView = false) {
         QStringList items;
+        QString preservedCursor;
+        QString preservedTop;
+        QStringList preservedSelection;
+        if (preserveView) {
+            if (view != 0)
+                setView(0);
+            const auto &before = list();
+            preservedCursor = before.value(selected);
+            preservedTop = before.value(top);
+            for (int row : selection)
+                if (row >= 0 && row < before.size())
+                    preservedSelection << before.at(row);
+        }
         // File pickers and drops may deliver a directory as an unordered
         // selection of files. Sort both forms, but keep playlists and URLs in place.
         qsizetype batchStart = 0;
         auto sortBatch = [&] {
-            std::sort(items.begin() + batchStart, items.end(), byName);
+            std::sort(items.begin() + batchStart, items.end(), byFolderThenName);
         };
-        auto appendFile = [&](const QFileInfo &file) {
-            if (supported(file) && file.isFile() && file.isReadable())
-                items << file.absoluteFilePath();
+        QHash<QString, TrackMeta> imported;
+        auto appendFile = [&](const QFileInfo &file, const TrackMeta &meta = {}) {
+            if (!supported(file) || !file.isFile() || !file.isReadable())
+                return;
+            const QString absolute = file.absoluteFilePath();
+            items << absolute;
+            if (!meta.isEmpty())
+                imported.insert(absolute, meta);
+        };
+        int directoryCount = 0;
+        for (const auto &path : paths) {
+            if (divider(path) || path.startsWith("http://") || path.startsWith("https://"))
+                continue;
+            if (QFileInfo(path).isDir())
+                ++directoryCount;
+        }
+        if (directoryCount > 1) {
+            QStringList dirs, others;
+            for (const auto &path : paths) {
+                if (!divider(path) && !path.startsWith("http://") &&
+                    !path.startsWith("https://") && QFileInfo(path).isDir())
+                    dirs << path;
+                else
+                    others << path;
+            }
+            std::sort(dirs.begin(), dirs.end(), [](const QString &a, const QString &b) {
+                const int order = QFileInfo(a).fileName().compare(QFileInfo(b).fileName(),
+                                                                  Qt::CaseInsensitive);
+                return order == 0 ? a < b : order < 0;
+            });
+            paths = dirs + others;
+        }
+        auto addDirectoryGroups = [&](const QString &rootPath) {
+            std::function<void(const QDir &)> visit = [&](const QDir &dir) {
+                QStringList folderFiles;
+                for (const auto &info :
+                     dir.entryInfoList(QDir::Files, QDir::Name | QDir::IgnoreCase)) {
+                    if (supported(info) && info.isFile() && info.isReadable())
+                        folderFiles << info.absoluteFilePath();
+                }
+                if (!folderFiles.isEmpty()) {
+                    sortBatch();
+                    const QString name = dir.dirName().isEmpty() ? dir.absolutePath()
+                                                                 : dir.dirName();
+                    items << makeDivider(name, folderDividerColor);
+                    items += folderFiles;
+                    batchStart = items.size();
+                }
+                for (const auto &sub :
+                     dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot,
+                                       QDir::Name | QDir::IgnoreCase))
+                    visit(QDir(sub.absoluteFilePath()));
+            };
+            visit(QDir(rootPath));
         };
         for (auto path : paths) {
+            if (divider(path)) {
+                sortBatch();
+                items << path;
+                batchStart = items.size();
+                continue;
+            }
             if (path.startsWith("http://") || path.startsWith("https://")) {
                 sortBatch();
                 items << path;
@@ -1168,35 +3329,93 @@ class Hippo : public Window {
             }
             QFileInfo fi(path);
             if (fi.isDir()) {
-                QDirIterator it(path, QDir::Files, QDirIterator::Subdirectories);
-                while (it.hasNext()) {
-                    it.next();
-                    appendFile(it.fileInfo());
-                }
+                addDirectoryGroups(path);
             } else if (QStringList{"m3u", "m3u8", "pls"}.contains(fi.suffix().toLower())) {
                 QFile f(path);
                 if (!f.open(QFile::ReadOnly))
                     continue;
                 sortBatch();
-                while (!f.atEnd()) {
-                    QString line = QString::fromUtf8(f.readLine()).trimmed();
-                    if (fi.suffix().toLower() == "pls") {
-                        if (!line.startsWith("File", Qt::CaseInsensitive))
-                            continue;
-                        line = line.section('=', 1);
+                auto addEntry = [&](const QString &raw, const TrackMeta &meta) {
+                    const QString entry = raw.trimmed();
+                    if (entry.isEmpty() || divider(entry))
+                        return;
+                    if (entry.startsWith("http://") || entry.startsWith("https://")) {
+                        items << entry;
+                        if (!meta.isEmpty())
+                            imported.insert(entry, meta);
+                        return;
                     }
-                    if (divider(line)) {
-                        items << line;
-                        continue;
-                    }
-                    if (line.isEmpty() || line.startsWith('#'))
-                        continue;
-                    if (line.startsWith("http://") || line.startsWith("https://"))
-                        items << line;
-                    else if (line.startsWith("file:", Qt::CaseInsensitive))
-                        appendFile(QFileInfo(QUrl(line).toLocalFile()));
+                    QFileInfo target;
+                    if (entry.startsWith("file:", Qt::CaseInsensitive))
+                        target = QFileInfo(QUrl(entry).toLocalFile());
+                    else if (QDir::isAbsolutePath(entry))
+                        target = QFileInfo(entry);
                     else
-                        appendFile(QFileInfo(fi.dir(), line));
+                        target = QFileInfo(fi.dir(), entry);
+                    appendFile(target, meta);
+                };
+                if (fi.suffix().toLower() == "pls") {
+                    QMap<int, QString> files;
+                    QHash<int, TrackMeta> metas;
+                    while (!f.atEnd()) {
+                        const QString line = QString::fromUtf8(f.readLine()).trimmed();
+                        const auto eq = line.indexOf('=');
+                        if (eq <= 0)
+                            continue;
+                        const QString key = line.left(eq).trimmed();
+                        const QString value = line.mid(eq + 1).trimmed();
+                        auto indexed = [&](const QString &prefix, int &index) {
+                            if (!key.startsWith(prefix, Qt::CaseInsensitive))
+                                return false;
+                            bool ok = false;
+                            index = key.mid(prefix.size()).toInt(&ok);
+                            return ok;
+                        };
+                        int index = -1;
+                        if (indexed("File", index))
+                            files[index] = value;
+                        else if (indexed("Title", index)) {
+                            metas[index].title = value;
+                        } else if (indexed("Artist", index)) {
+                            metas[index].artist = value;
+                        } else if (indexed("Album", index)) {
+                            metas[index].album = value;
+                        }
+                    }
+                    for (auto it = files.constBegin(); it != files.constEnd(); ++it)
+                        addEntry(it.value(), metas.value(it.key()));
+                } else {
+                    TrackMeta pending;
+                    bool hasPending = false;
+                    while (!f.atEnd()) {
+                        QString line = QString::fromUtf8(f.readLine()).trimmed();
+                        if (line.startsWith(QChar(0xFEFF)))
+                            line.remove(0, 1);
+                        if (divider(line)) {
+                            items << line;
+                            pending = {};
+                            hasPending = false;
+                            continue;
+                        }
+                        if (line.isEmpty())
+                            continue;
+                        if (line.startsWith('#')) {
+                            if (line.startsWith("#EXTINF:", Qt::CaseInsensitive)) {
+                                pending = parseExtInf(line.mid(8));
+                                hasPending = true;
+                            } else if (line.startsWith("#EXTART:", Qt::CaseInsensitive)) {
+                                pending.artist = line.mid(8).trimmed();
+                                hasPending = true;
+                            } else if (line.startsWith("#EXTALB:", Qt::CaseInsensitive)) {
+                                pending.album = line.mid(8).trimmed();
+                                hasPending = true;
+                            }
+                            continue;
+                        }
+                        addEntry(line, hasPending ? pending : TrackMeta{});
+                        pending = {};
+                        hasPending = false;
+                    }
                 }
                 batchStart = items.size();
             } else
@@ -1206,6 +3425,7 @@ class Hippo : public Window {
         if (items.isEmpty())
             return;
         if (replace) {
+            cancelScans();
             stop();
             queue.clear();
         }
@@ -1225,9 +3445,49 @@ class Hippo : public Window {
             queue += items;
         if (view != 0)
             setView(0);
-        select(index);
-        if (start)
-            play();
+        for (auto it = imported.constBegin(); it != imported.constEnd(); ++it)
+            if (!it.value().isEmpty())
+                playlistMetadata.insert(it.key(), it.value());
+        if (preserveView) {
+            auto &entries = list();
+            if (preservedCursor.isEmpty() || !entries.contains(preservedCursor)) {
+                selected = qBound(0, index, std::max(0, int(entries.size()) - 1));
+                selection.clear();
+                if (!entries.isEmpty())
+                    selection.insert(selected);
+            } else {
+                selected = entries.indexOf(preservedCursor);
+                selection.clear();
+                for (const auto &path : preservedSelection) {
+                    const int row = entries.indexOf(path);
+                    if (row >= 0)
+                        selection.insert(row);
+                }
+                if (selection.isEmpty())
+                    selection.insert(selected);
+            }
+            selectionAnchor = selected;
+            if (!preservedTop.isEmpty() && entries.contains(preservedTop))
+                top = entries.indexOf(preservedTop);
+            else
+                top = qBound(0, top, std::max(0, int(entries.size()) - rows()));
+            if (start) {
+                selected = qBound(0, index, std::max(0, int(entries.size()) - 1));
+                selection.clear();
+                selection.insert(selected);
+                selectionAnchor = selected;
+                play();
+            }
+            update();
+        } else {
+            select(index);
+            if (start)
+                play();
+        }
+        if (std::any_of(items.begin(), items.end(), [](const QString &item) {
+                return item.startsWith("http://") || item.startsWith("https://");
+            }))
+            requestArchiveMetadata();
     }
     QStringList pickPaths(const QString &caption, const QStringList &filters = {}) {
 #ifdef Q_OS_MACOS
@@ -1274,12 +3534,52 @@ class Hippo : public Window {
                 add(paths, true);
             return;
         }
+        if (view == 3 && searchMode == SearchMode::RadioThemes) {
+            if (selected >= 0 && selected < results.size())
+                saveRadioTheme(results.at(selected));
+            return;
+        }
         auto path = QFileDialog::getSaveFileName(this, "Save program", directory + "/Hippo.m3u8",
                                                  "M3U (*.m3u8 *.m3u)");
         if (path.isEmpty())
             return;
+        QStringList lines{"#EXTM3U"};
+        for (const auto &entry : list()) {
+            if (divider(entry))
+                continue;
+            if (entry.startsWith("radio-cat:") || entry.startsWith("hvsc-cat:") ||
+                entry.startsWith("hvsc-dir:") || radioThemeByKey.contains(entry) ||
+                archiveItemByKey.contains(entry))
+                continue;
+            TrackMeta meta;
+            auto fill = [&](const TrackMeta &source) {
+                if (meta.title.isEmpty())
+                    meta.title = source.title;
+                if (meta.artist.isEmpty())
+                    meta.artist = source.artist;
+                if (meta.album.isEmpty())
+                    meta.album = source.album;
+            };
+            if (const auto it = playlistMetadata.constFind(entry);
+                it != playlistMetadata.constEnd())
+                fill(*it);
+            if (const auto it = archiveMetadata.constFind(entry);
+                it != archiveMetadata.constEnd())
+                fill(*it);
+            if (const auto it = metadataCache.constFind(entry); it != metadataCache.constEnd())
+                fill(*it);
+            if (!meta.artist.isEmpty() && !meta.title.isEmpty())
+                lines << "#EXTINF:-1," + meta.artist + " - " + meta.title;
+            else if (!meta.title.isEmpty())
+                lines << "#EXTINF:-1," + meta.title;
+            if (!meta.artist.isEmpty())
+                lines << "#EXTART:" + meta.artist;
+            if (!meta.album.isEmpty())
+                lines << "#EXTALB:" + meta.album;
+            lines << entry;
+        }
         QSaveFile f(path);
-        auto bytes = ("#EXTM3U\n" + list().join('\n') + "\n").toUtf8();
+        auto bytes = (lines.join('\n') + "\n").toUtf8();
         if (!f.open(QFile::WriteOnly) || f.write(bytes) != bytes.size() || !f.commit())
             QMessageBox::warning(this, "Save failed", f.errorString());
     }
@@ -1290,6 +3590,42 @@ class Hippo : public Window {
         playing.clear();
         current = -1;
         markedRows.clear();
+    }
+    void playStreamOrWrapper(const QString &url, int sub) {
+        const QString lower = url.toLower();
+        const bool wrapper =
+            (lower.contains(".m3u") && !lower.contains(".m3u8")) || lower.contains(".pls");
+        if (streamResolveCache.contains(url)) {
+            audio.play(streamResolveCache.value(url), sub);
+            return;
+        }
+        if (!wrapper) {
+            audio.play(url, sub);
+            return;
+        }
+        QNetworkRequest request(url);
+        request.setHeader(QNetworkRequest::UserAgentHeader, "HippoPlayer/" HIPPO_VERSION);
+        request.setTransferTimeout(15000);
+        QNetworkReply *reply = searchNetwork.get(request);
+        connect(reply, &QNetworkReply::finished, this, [this, reply, url, sub] {
+            reply->deleteLater();
+            QString resolved;
+            if (reply->error() == QNetworkReply::NoError) {
+                const QString text = QString::fromUtf8(reply->readAll());
+                for (QString line : text.split('\n')) {
+                    line = line.trimmed();
+                    if (line.startsWith("File", Qt::CaseInsensitive) && line.contains('='))
+                        line = line.section('=', 1).trimmed();
+                    if (line.startsWith("http://") || line.startsWith("https://")) {
+                        resolved = line;
+                        break;
+                    }
+                }
+            }
+            if (!resolved.isEmpty())
+                streamResolveCache.insert(url, resolved);
+            audio.play(resolved.isEmpty() ? url : resolved, sub);
+        });
     }
     void startTrack(int index) {
         auto &tracks = items(source);
@@ -1307,10 +3643,42 @@ class Hippo : public Window {
         int sub = source == 1 ? favouriteSongs.value(playing).toInt() : 0;
         if (playing.startsWith(Modland::base))
             download.fetch(playing, [this, sub](QString path) { audio.play(path, sub); });
-        else
+        else if (playing.startsWith("http://") || playing.startsWith("https://"))
+            playStreamOrWrapper(playing, sub);
+        else {
             audio.play(playing, sub);
+            QTimer::singleShot(0, this, [this, path = playing, sub] {
+                applyHvscSongLength(path, sub);
+            });
+        }
     }
     void play() {
+        if (view == 3 && selected >= 0 && selected < results.size()) {
+            const QString item = results.at(selected);
+            if (item.startsWith("radio-cat:")) {
+                openRadioCategory(item.mid(10));
+                return;
+            }
+            if (radioThemeByKey.contains(item)) {
+                openRadioTheme(item);
+                return;
+            }
+            if (archiveItemByKey.contains(item)) {
+                openArchiveItem(item);
+                return;
+            }
+            if (item.startsWith("hvsc-cat:")) {
+                const QString cat = item.mid(9);
+                openHvscDirectory(hvscRoot + "/" + (cat == "composers" ? "MUSICIANS"
+                                                                    : cat == "games" ? "GAMES"
+                                                                                     : "DEMOS"));
+                return;
+            }
+            if (item.startsWith("hvsc-dir:")) {
+                openHvscDirectory(item.mid(9));
+                return;
+            }
+        }
         if (list().isEmpty()) {
             choose(true);
             return;
@@ -1376,7 +3744,10 @@ class Hippo : public Window {
     }
     void favourite() {
         auto path = list().value(selected);
-        if (path.isEmpty() || divider(path) || QFileInfo(path).isDir())
+        if (path.isEmpty() || divider(path) || QFileInfo(path).isDir() ||
+            path.startsWith("radio-cat:") || path.startsWith("hvsc-cat:") ||
+            path.startsWith("hvsc-dir:") || radioThemeByKey.contains(path) ||
+            archiveItemByKey.contains(path))
             return;
         if (!favourites.removeAll(path)) {
             favourites << path;
@@ -1407,6 +3778,145 @@ class Hippo : public Window {
             win.show();
             win.raise();
         }
+        win.saveOpenState(win.isVisible());
+    }
+    void hideWindow(Window &win) {
+        win.hide();
+        win.saveOpenState(false);
+    }
+    void applyWindowshade(bool enabled) {
+        windowshade = enabled;
+        setShadeEnabled(enabled);
+        info.setShadeEnabled(enabled);
+        prefs.setShadeEnabled(enabled);
+        for (auto &scope : scopes)
+            scope.setShadeEnabled(enabled);
+    }
+    void restoreSavedFold(Window &win) {
+        const QString prefix = "windows/" + win.objectName() + "/";
+        win.restoreFoldedState(settings.value(prefix + "folded", false).toBool(),
+                               settings.value(prefix + "unfoldedHeight", 0).toInt());
+    }
+    void restoreOpenWindows() {
+        auto restore = [this](Window &win) {
+            restoreSavedFold(win);
+            const QString key = "windows/" + win.objectName() + "/open";
+            if (!settings.value(key, false).toBool())
+                return;
+            win.setAttribute(Qt::WA_ShowWithoutActivating, true);
+            win.show();
+            win.setAttribute(Qt::WA_ShowWithoutActivating, false);
+        };
+        restore(info);
+        restore(prefs);
+        for (auto &scope : scopes)
+            restore(scope);
+    }
+    static QString remoteMountRoot(const QString &path) {
+#ifdef Q_OS_LINUX
+        const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+        const QStringList prefixes{runtime + "/kio-fuse", runtime + "/gvfs/",
+                                   QDir::homePath() + "/.gvfs/"};
+        for (const auto &prefix : prefixes) {
+            if (!path.startsWith(prefix))
+                continue;
+            const int slash = path.indexOf('/', prefix.size());
+            return slash < 0 ? path : path.left(slash);
+        }
+#else
+        Q_UNUSED(path);
+#endif
+        return {};
+    }
+    void replaceOriginPath(const QString &oldPath, const QString &newPath, const QString &origin) {
+        if (oldPath.isEmpty() || newPath.isEmpty() || oldPath == newPath)
+            return;
+        for (auto &path : queue)
+            if (path == oldPath)
+                path = newPath;
+        for (auto &path : favourites)
+            if (path == oldPath)
+                path = newPath;
+        if (playing == oldPath)
+            playing = newPath;
+        if (favouriteSongs.contains(oldPath)) {
+            const QVariant sub = favouriteSongs.take(oldPath);
+            favouriteSongs.insert(newPath, sub);
+        }
+        remoteOrigins.remove(oldPath);
+        remoteOrigins.insert(newPath, origin);
+    }
+    void resolveNextOriginGroup() {
+        if (pendingOriginGroups.isEmpty())
+            return;
+        const OriginGroup group = pendingOriginGroups.takeFirst();
+        const auto next = [this] { QTimer::singleShot(0, this, [this] { resolveNextOriginGroup(); }); };
+        if (group.items.isEmpty()) {
+            next();
+            return;
+        }
+        auto resolveFirst = [this, group, next] {
+            const QString oldPath = group.items.first().first;
+            const QString origin = group.items.first().second;
+            const QUrl url(origin);
+            if (!url.isValid()) {
+                next();
+                return;
+            }
+            resolveRemoteDropUrl(
+                url,
+                [this, group, oldPath, origin, next](QString newPath) {
+                    if (newPath == oldPath) {
+                        next();
+                        return;
+                    }
+                    QString newRoot;
+                    if (!group.root.isEmpty()) {
+                        const QString suffix = oldPath.mid(group.root.size());
+                        if (!suffix.isEmpty() && newPath.endsWith(suffix))
+                            newRoot = newPath.left(newPath.size() - suffix.size());
+                    }
+                    bool changed = false;
+                    for (const auto &item : group.items) {
+                        QString replacement = item.first;
+                        if (item.first == oldPath)
+                            replacement = newPath;
+                        else if (!newRoot.isEmpty())
+                            replacement = newRoot + item.first.mid(group.root.size());
+                        if (replacement != item.first) {
+                            replaceOriginPath(item.first, replacement, item.second);
+                            changed = true;
+                        }
+                    }
+                    if (changed)
+                        update();
+                    next();
+                },
+                [next](QString) { next(); });
+        };
+        // Ask KIOFuse/GVFS for the current mount path without touching the old
+        // network mount synchronously; a stale FUSE root can block for minutes.
+        resolveFirst();
+    }
+    void restoreRemoteOrigins() {
+        pendingOriginGroups.clear();
+        QHash<QString, int> groupIndex;
+        const auto saved = remoteOrigins;
+        for (auto it = saved.constBegin(); it != saved.constEnd(); ++it) {
+            const QString oldPath = it.key();
+            if (!queue.contains(oldPath) && !favourites.contains(oldPath) && playing != oldPath)
+                continue;
+            const QString root = remoteMountRoot(oldPath);
+            const QString groupKey = root.isEmpty() ? "path:" + oldPath : root;
+            auto existing = groupIndex.constFind(groupKey);
+            if (existing == groupIndex.constEnd()) {
+                groupIndex.insert(groupKey, pendingOriginGroups.size());
+                pendingOriginGroups.append({root, {{oldPath, it.value()}}});
+            } else {
+                pendingOriginGroups[existing.value()].items.append({oldPath, it.value()});
+            }
+        }
+        QTimer::singleShot(0, this, [this] { resolveNextOriginGroup(); });
     }
     // HippoPlayer 2.59 rightButtonActionsList. Keep the marker and tooltip
     // tied to the same secondary action, including mode-specific availability.
@@ -1511,6 +4021,15 @@ class Hippo : public Window {
                 choose(true);
             break;
         case 11:
+            if (view == 3 && selected >= 0 && selected < results.size() &&
+                (results.at(selected).startsWith("radio-cat:") ||
+                 results.at(selected).startsWith("hvsc-cat:") ||
+                 results.at(selected).startsWith("hvsc-dir:") ||
+                 radioThemeByKey.contains(results.at(selected)) ||
+                 archiveItemByKey.contains(results.at(selected)))) {
+                play();
+                break;
+            }
             if (right)
                 add(pickPaths("Insert music"), false, false, true);
             else if (view == 2 && !list().isEmpty()) {
@@ -1558,11 +4077,38 @@ class Hippo : public Window {
             if (view == 2 || list().isEmpty())
                 break;
             if (right) {
-                bool ok = false;
-                auto label = QInputDialog::getText(this, "Add divider", "Section name:",
-                                                   QLineEdit::Normal, {}, &ok);
-                if (ok) {
-                    queue.insert(selected + 1, dividerPrefix + label);
+                QDialog dialog(this);
+                dialog.setWindowTitle("Add divider");
+                auto *layout = new QVBoxLayout(&dialog);
+                auto *form = new QFormLayout();
+                auto *nameEdit = new QLineEdit(&dialog);
+                auto *colorBox = new QComboBox(&dialog);
+                colorBox->addItems({"Default", "Blue", "Black", "White"});
+                colorBox->setCurrentIndex(qBound(0, folderDividerColor, 3));
+                auto *preview = new QLabel(&dialog);
+                preview->setAlignment(Qt::AlignCenter);
+                auto updatePreview = [&] {
+                    QColor background, foreground;
+                    dividerPalette(colorBox->currentIndex(), background, foreground);
+                    preview->setText("-- Preview --");
+                    preview->setStyleSheet(QString("background-color:%1;color:%2;padding:4px;")
+                                               .arg(background.name(), foreground.name()));
+                };
+                connect(colorBox, &QComboBox::currentIndexChanged, &dialog,
+                        [&] { updatePreview(); });
+                updatePreview();
+                form->addRow("Section name", nameEdit);
+                form->addRow("Colour", colorBox);
+                form->addRow("Preview", preview);
+                layout->addLayout(form);
+                auto *buttons =
+                    new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+                layout->addWidget(buttons);
+                connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+                connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+                if (dialog.exec() == QDialog::Accepted) {
+                    queue.insert(selected + 1,
+                                 makeDivider(nameEdit->text(), colorBox->currentIndex()));
                     if (source == 0 && current > selected)
                         ++current;
                     markedRows.clear();
@@ -1655,7 +4201,7 @@ class Hippo : public Window {
         if (view == 2)
             first = directory.right(chars);
         if (view == 3)
-            second = catalogue.status;
+            second = searchStatus.isEmpty() ? catalogue.status : searchStatus;
         if (!download.status.isEmpty())
             second = download.status;
         if (!scanStatus.isEmpty())
@@ -1692,7 +4238,7 @@ class Hippo : public Window {
                                "New list",
                                "Add / Shift: add folder",
                                "Remove from list",
-                               "Load program",
+                               "Load playlist (P) / right-click: Save playlist (W)",
                                "Move: mark, select destination, press again",
                                "Sort",
                                "Preferences and scopes"};
@@ -1774,27 +4320,35 @@ class Hippo : public Window {
             int j = top + i, y = y0 + 2 + i * 9;
             auto &file = list()[j];
             QString label = displayLabel(file);
-            if (divider(file))
-                label = "-- " + file.mid(dividerPrefix.size()) + " --";
-            else if (view == 2 && QFileInfo(file).isDir())
+            QColor dividerBg = grey, dividerFg = black;
+            const int dColor = dividerColor(file);
+            if (divider(file)) {
+                label = "-- " + dividerLabel(file) + " --";
+                dividerPalette(dColor, dividerBg, dividerFg);
+            } else if (view == 2 && QFileInfo(file).isDir()) {
                 label = (j == 0 && !QDir(directory).isRoot()) ? "[..]" : "[" + nameOf(file) + "]";
+            }
             // While dragging external files in, keep the list visually quiet so
             // the single blue insertion line is unambiguous.
             const bool rowSelected = !externalDragActive && selection.contains(j);
             if (rowSelected) {
                 p.fillRect(31, y - 1, w - 40, 9, blue);
-            } else if (!externalDragActive && j == selected) {
-                p.fillRect(31, y - 1, w - 40, 1, blue);
-                p.fillRect(31, y + 7, w - 40, 1, blue);
-                p.fillRect(31, y - 1, 1, 9, blue);
-                p.fillRect(w - 10, y - 1, 1, 9, blue);
+            } else {
+                if (divider(file) && dColor > 0)
+                    p.fillRect(31, y - 1, w - 40, 9, dividerBg);
+                if (!externalDragActive && j == selected) {
+                    p.fillRect(31, y - 1, w - 40, 1, blue);
+                    p.fillRect(31, y + 7, w - 40, 1, blue);
+                    p.fillRect(31, y - 1, 1, 9, blue);
+                    p.fillRect(w - 10, y - 1, 1, 9, blue);
+                }
             }
             const QChar marker = file == playing             ? QChar('>')
                                  : markedRows.contains(j)     ? QChar('M')
                                  : favourites.contains(file)  ? QChar('*')
                                                               : QChar(' ');
             text(p, 31, y, QString(marker) + label.left((w - 48) / 8),
-                 rowSelected ? white : black);
+                 rowSelected ? white : divider(file) ? dividerFg : black);
             gadgets.append({{30, y - 1, w - 40, 9}, file, {}});
         }
         const bool externalDrop =
@@ -1812,7 +4366,7 @@ class Hippo : public Window {
         } else if (list().isEmpty()) {
             text(p, 32, y0 + 4,
                  view == 1   ? "No favourites"
-                 : view == 3 ? "Ctrl+S: Search Modland"
+                 : view == 3 ? "Ctrl+S: Search online"
                              : "Drop files here or use Add");
         }
     }
@@ -1826,9 +4380,9 @@ class Hippo : public Window {
             scopes[i].dimensions(i == 2 ? 360 : 264, 96, z);
     }
     void preferences(QPainter &p, int, int) {
-        const QString tabs[] = {"General", "SID", "Modland"};
-        for (int i = 0; i < 3; ++i)
-            prefs.gadget(p, {9 + 83 * i, titleHeight + 2, 80, 13}, tabs[i], "Preferences page",
+        const QString tabs[] = {"General", "SID", "Modland", "List"};
+        for (int i = 0; i < 4; ++i)
+            prefs.gadget(p, {9 + 60 * i, titleHeight + 2, 58, 13}, tabs[i], "Preferences page",
                          [this, i](bool) { prefsTab = i; }, prefsTab == i);
 
         if (prefsTab == 0) {
@@ -1853,6 +4407,10 @@ class Hippo : public Window {
                          [this](bool) { setView(2); });
             prefs.gadget(p, {9, 120, 120, 14}, "Play: " + modes[mode], "Playback mode",
                          [this](bool) { mode = (mode + 1) % 4; });
+            prefs.gadget(p, {9, 137, 246, 14},
+                         windowshade ? "Windowshade: On" : "Windowshade: Off",
+                         "Double-click a title bar to fold or unfold the window",
+                         [this](bool) { applyWindowshade(!windowshade); });
         } else if (prefsTab == 1) {
             const int rowY = titleHeight + 22;
             static const QStringList sidModels{"Auto", "6581", "8580"};
@@ -1902,7 +4460,7 @@ class Hippo : public Window {
             text(p, 9, statusY, headerLine.left(30));
             text(p, 9, statusY + 9, usingLine.left(30));
             text(p, 9, statusY + 18, engineLine.left(30));
-        } else {
+        } else if (prefsTab == 2) {
             text(p, 9, titleHeight + 23, "Format filters");
             auto formatToggle = [&](int x, int y, int w, const QString &label, int bit,
                                     const QString &hint) {
@@ -1953,19 +4511,33 @@ class Hippo : public Window {
             for (int i = 0; i < summaryLines.size() && i < 3; ++i)
                 text(p, 9, 91 + i * 9, summaryLines[i]);
 
-            prefs.gadget(p, {9, 125, 120, 14}, "Search Modland", "Search Modland modules",
+            prefs.gadget(p, {9, 125, 120, 14}, "Search online", "Modland, radio or Archive.org",
                          [this](bool) { search(); });
             prefs.gadget(p, {132, 125, 123, 14}, "Save selection",
                          "Save the selected Modland result to a file",
                          [this](bool) { saveModule(); });
+        } else if (prefsTab == 3) {
+            const QString labels[] = {"Default", "Blue", "Black", "White"};
+            text(p, 9, 40, "Folder divider colour");
+            for (int i = 0; i < 4; ++i)
+                prefs.gadget(p, {9 + 60 * i, 53, 58, 14}, labels[i],
+                             "Colour for dividers created by folder scans",
+                             [this, i](bool) { folderDividerColor = i; },
+                             folderDividerColor == i);
+            QColor background, foreground;
+            dividerPalette(folderDividerColor, background, foreground);
+            bevel(p, {9, 76, 246, 18}, false, background);
+            const QString sample = "-- Example --";
+            text(p, 9 + (246 - sample.size() * 8) / 2, 81, sample, foreground);
+            text(p, 9, 105, "Applies to newly scanned folder dividers.");
         }
 
         prefs.gadget(p, {9, 155, 120, 14}, "Save", "Save settings", [this](bool) {
             save();
-            prefs.hide();
+            hideWindow(prefs);
         });
         prefs.gadget(p, {132, 155, 123, 14}, "Close", "Close preferences",
-                     [this](bool) { prefs.hide(); });
+                     [this](bool) { hideWindow(prefs); });
     }
     void url() {
         auto address = QInputDialog::getText(this, "Open stream", "HTTP or HTTPS URL:").trimmed();
@@ -1976,16 +4548,27 @@ class Hippo : public Window {
         QStringList lines;
         if (audio.file.isEmpty())
             lines << "HippoPlayer" << "Amiga original: K-P Koljonen" << ""
-                  << "A: Add    Space: Pause" << "F: Find   I: Info   R: Prefs"
-                  << "1-4: Toggle scopes" << "Shift+M: Cycle lists" << "Ctrl+F: Favourite"
-                  << "Ctrl+U: Stream" << "Ctrl+S: Modland search";
+                  << "A: Add  Shift+A: Add folder  N: New  O: Open"
+                  << "P: Load playlist   W: Save playlist"
+                  << "Space: Pause   F: Find   I: Info   R: Prefs"
+                  << "1-4: Toggle scopes   Shift+M: Cycle lists"
+                  << "Ctrl+F: Favourite   Ctrl+U: Stream   Ctrl+S: Search online"
+                  << "Right-click list: file and playlist commands";
         else if (audio.streaming) {
             lines << (audio.title.isEmpty() ? QString("Live stream") : audio.title)
                   << audio.streamSubtitle << "" << audio.description.split('\n');
-        } else
-            lines << nameOf(playing) << audio.title
-                  << QString("Subsong %1 / %2").arg(audio.song + 1).arg(audio.songs)
+        } else {
+            lines << nameOf(playing) << audio.title;
+            QString details;
+            if (!audio.artist.isEmpty() && !audio.album.isEmpty())
+                details = audio.artist + " - " + audio.album;
+            else
+                details = !audio.artist.isEmpty() ? audio.artist : audio.album;
+            if (!details.isEmpty())
+                lines << details;
+            lines << QString("Subsong %1 / %2").arg(audio.song + 1).arg(audio.songs)
                   << audio.description.split('\n');
+        }
         int visible = (h - titleHeight - 5) / 9;
         infoTop = qBound(0, infoTop, std::max(0, int(lines.size()) - visible));
         for (int i = 0; i < visible; i++)
@@ -2073,23 +4656,50 @@ class Hippo : public Window {
         audio.sidSettings.filter = settings.value("sidFilter", true).toBool();
         modlandFormats =
             settings.value("modlandFormats", int(Modland::AllFormats)).toInt() & Modland::AllFormats;
+        folderDividerColor = qBound(0, settings.value("folderDividerColor", 0).toInt(), 3);
         restore = settings.value("restore", true).toBool();
+        windowshade = settings.value("windowshade", true).toBool();
+        hvscRoot = settings.value("hvscRoot").toString();
         directory = settings.value("directory", QDir::homePath()).toString();
         mode = qBound(0, settings.value("mode", 0).toInt(), 3);
         favourites = settings.value("favourites").toStringList();
         favouriteSongs = settings.value("subSongs").toMap();
         if (restore)
             queue = settings.value("queue").toStringList();
+        const auto savedOrigins = settings.value("remoteOrigins").toMap();
+        for (auto it = savedOrigins.constBegin(); it != savedOrigins.constEnd(); ++it)
+            if (!it.key().isEmpty() && !it.value().toString().isEmpty())
+                remoteOrigins.insert(it.key(), it.value().toString());
+        const auto savedPlaylistMeta = settings.value("playlistMetadata").toMap();
+        for (auto it = savedPlaylistMeta.constBegin(); it != savedPlaylistMeta.constEnd(); ++it) {
+            const auto fields = it.value().toMap();
+            TrackMeta meta{fields.value("title").toString(), fields.value("artist").toString(),
+                           fields.value("album").toString()};
+            if (!it.key().isEmpty() && !meta.isEmpty())
+                playlistMetadata.insert(it.key(), meta);
+        }
         // The old geometry included a permanently visible seek bar and oversized default.
         const auto factor = settings.value("compact/scale", 1).toDouble();
         resizeAll(std::find(scales.begin(), scales.end(), factor) != scales.end() ? factor : 1);
         resize(settings.value("compact/size", size()).toSize());
+        applyWindowshade(windowshade);
+        restoreSavedFold(*this);
         select(settings.value("selected", 0).toInt());
         draw = [this](auto &p, int w, int h) { mainPanel(p, w, h); };
         prefs.draw = [this](auto &p, int w, int h) { preferences(p, w, h); };
         info.draw = [this](auto &p, int w, int h) { information(p, w, h); };
         for (int i = 0; i < 4; i++)
             scopes[i].draw = [this, i](auto &p, int w, int h) { scope(p, w, h, i); };
+        auto bindClosed = [this](Window &win) {
+            win.closed = [this, &win] {
+                if (!quitting)
+                    win.saveOpenState(false);
+            };
+        };
+        bindClosed(info);
+        bindClosed(prefs);
+        for (auto &scope : scopes)
+            bindClosed(scope);
         info.scroll = [this](int delta) {
             infoTop += delta;
             info.update();
@@ -2122,14 +4732,26 @@ class Hippo : public Window {
             }
             if (advance)
                 step(1, true);
-            if (!allowResize && height() != qCeil((listY() + 3) * scale))
-                setFixedHeight(qCeil((listY() + 3) * scale));
+            if (!allowResize) {
+                const int compactHeight = qCeil((listY() + 3) * scale);
+                const bool needsUpdate =
+                    normalMinHeight != compactHeight || normalMaxHeight != compactHeight ||
+                    (folded ? unfoldedHeight != compactHeight : height() != compactHeight);
+                if (needsUpdate) {
+                    setNormalHeightRange(compactHeight, compactHeight);
+                    if (folded)
+                        unfoldedHeight = compactHeight;
+                    else
+                        resize(width(), compactHeight);
+                }
+            }
             syncAudioMetadata();
             requestVisibleMetadata();
             caption = clockText(audio.position);
             if (!audio.file.isEmpty() && !audio.streaming)
                 caption += " / " +
                            (audio.duration ? clockText(audio.duration) : "--:--");
+            foldedMeta = playingMetadataLine();
             update();
             if (info.isVisible())
                 info.update();
@@ -2140,6 +4762,7 @@ class Hippo : public Window {
                     s.update();
         });
         timer.start(33);
+        requestArchiveMetadata();
     }
     bool eventFilter(QObject *watched, QEvent *event) override {
         if (event->type() == QEvent::KeyPress) {
@@ -2168,6 +4791,12 @@ class Hippo : public Window {
         prefs.saveWindowState();
         for (auto &scope : scopes)
             scope.saveWindowState();
+        info.saveOpenState(info.isVisible());
+        prefs.saveOpenState(prefs.isVisible());
+        for (auto &scope : scopes)
+            scope.saveOpenState(scope.isVisible());
+        settings.setValue("windowshade", windowshade);
+        settings.setValue("hvscRoot", hvscRoot);
         settings.setValue("volume", audio.volume);
         settings.setValue("compact/scale", scale);
         settings.setValue("amiga", audio.amiga);
@@ -2177,6 +4806,7 @@ class Hippo : public Window {
         settings.setValue("digiBoost", audio.sidSettings.digiBoost);
         settings.setValue("sidFilter", audio.sidSettings.filter);
         settings.setValue("modlandFormats", modlandFormats);
+        settings.setValue("folderDividerColor", folderDividerColor);
         settings.setValue("compact/size", allowResize ? size() : QSize(width(), expandedHeight));
         settings.setValue("mode", mode);
         settings.setValue("directory", directory);
@@ -2184,10 +4814,36 @@ class Hippo : public Window {
         settings.setValue("favourites", favourites);
         settings.setValue("subSongs", favouriteSongs);
         settings.setValue("queue", restore ? queue : QStringList{});
+        QVariantMap origins;
+        for (auto it = remoteOrigins.constBegin(); it != remoteOrigins.constEnd(); ++it)
+            if (queue.contains(it.key()) || favourites.contains(it.key()) || playing == it.key())
+                origins.insert(it.key(), it.value());
+        remoteOrigins = [&] {
+            QHash<QString, QString> kept;
+            for (auto it = origins.constBegin(); it != origins.constEnd(); ++it)
+                kept.insert(it.key(), it.value().toString());
+            return kept;
+        }();
+        settings.setValue("remoteOrigins", origins);
+        QVariantMap playlistMeta;
+        QHash<QString, TrackMeta> keptPlaylistMeta;
+        for (auto it = playlistMetadata.constBegin(); it != playlistMetadata.constEnd(); ++it) {
+            if (!queue.contains(it.key()) && !favourites.contains(it.key()))
+                continue;
+            keptPlaylistMeta.insert(it.key(), it.value());
+            QVariantMap fields;
+            fields.insert("title", it.value().title);
+            fields.insert("artist", it.value().artist);
+            fields.insert("album", it.value().album);
+            playlistMeta.insert(it.key(), fields);
+        }
+        playlistMetadata = keptPlaylistMeta;
+        settings.setValue("playlistMetadata", playlistMeta);
         settings.setValue("selected", view == 0 ? selected : 0);
         settings.sync();
     }
     void closeEvent(QCloseEvent *) override {
+        quitting = true;
         save();
         QApplication::quit();
     }
@@ -2405,21 +5061,38 @@ class Hippo : public Window {
         Window::mouseDoubleClickEvent(e);
     }
     QPoint dragLocalPoint(const QPointF &eventPos) const { return pixel(eventPos); }
-    void dragEnterEvent(QDragEnterEvent *e) override {
-        if (e->mimeData()->hasUrls()) {
-            externalDragActive = true;
-            updateExternalDropGap(dragLocalPoint(e->position()));
-            update();
-            e->acceptProposedAction();
+    bool acceptableDrop(const QMimeData *mime) const {
+        if (!mime || !mime->hasUrls())
+            return false;
+        for (const auto &url : mime->urls()) {
+            const QString scheme = url.scheme().toLower();
+            if (url.isLocalFile() || scheme == "http" || scheme == "https" ||
+                isRemoteFileUrl(url))
+                return true;
         }
+        return false;
+    }
+    void dragEnterEvent(QDragEnterEvent *e) override {
+        if (!acceptableDrop(e->mimeData()) || !(e->possibleActions() & Qt::CopyAction)) {
+            e->ignore();
+            return;
+        }
+        externalDragActive = true;
+        updateExternalDropGap(dragLocalPoint(e->position()));
+        update();
+        e->setDropAction(Qt::CopyAction);
+        e->accept();
     }
     void dragMoveEvent(QDragMoveEvent *e) override {
-        if (e->mimeData()->hasUrls()) {
-            externalDragActive = true;
-            updateExternalDropGap(dragLocalPoint(e->position()));
-            update();
-            e->acceptProposedAction();
+        if (!acceptableDrop(e->mimeData()) || !(e->possibleActions() & Qt::CopyAction)) {
+            e->ignore();
+            return;
         }
+        externalDragActive = true;
+        updateExternalDropGap(dragLocalPoint(e->position()));
+        update();
+        e->setDropAction(Qt::CopyAction);
+        e->accept();
     }
     void dragLeaveEvent(QDragLeaveEvent *e) override {
         clearExternalDrag();
@@ -2427,24 +5100,69 @@ class Hippo : public Window {
         QWidget::dragLeaveEvent(e);
     }
     void dropEvent(QDropEvent *e) override {
+        if (!acceptableDrop(e->mimeData()) || !(e->possibleActions() & Qt::CopyAction)) {
+            clearExternalDrag();
+            update();
+            e->ignore();
+            return;
+        }
         const QPoint pt = dragLocalPoint(e->position());
         int insertAt = -1;
         if (view == 0 && listPanePointPx(pt))
             insertAt = dropGapForPoint(pt);
         clearExternalDrag();
-        QStringList paths;
-        for (auto url : e->mimeData()->urls()) {
+        if (scanCount == 0)
+            scanStatus.clear();
+        auto batch = std::make_shared<DropBatch>();
+        batch->insertAt = insertAt;
+        batch->start = audio.file.isEmpty();
+        batch->generation = scanGeneration;
+        for (const auto &url : e->mimeData()->urls()) {
             QString path;
             if (url.isLocalFile())
                 path = url.toLocalFile();
             else if (url.scheme().startsWith("http"))
                 path = url.toString();
-            if (!path.isEmpty() && !paths.contains(path))
-                paths << path;
+            else if (isRemoteFileUrl(url)) {
+                ++batch->pending;
+                const QString target = displayRemoteUrl(url);
+                resolveRemoteDropUrl(
+                    url,
+                    [this, batch, url](QString localPath) {
+                        batch->sources.append({localPath, url.toString(QUrl::FullyEncoded)});
+                        if (--batch->pending == 0)
+                            finishDropBatch(batch);
+                    },
+                    [this, batch](QString error) {
+                        batch->errors << error;
+                        if (--batch->pending == 0)
+                            finishDropBatch(batch);
+                    });
+                continue;
+            } else {
+                if (!url.scheme().isEmpty())
+                    batch->errors << "Cannot open " + displayRemoteUrl(url);
+                continue;
+            }
+            if (!path.isEmpty()) {
+                QString origin = url.isLocalFile() ? remoteOrigins.value(path) : QString();
+#ifdef Q_OS_LINUX
+                if (origin.isEmpty() && url.isLocalFile())
+                    origin = originUrlForNetworkPath(path);
+#endif
+                batch->sources.append({path, origin});
+            }
+        }
+        batch->collecting = false;
+        if (batch->pending == 0)
+            finishDropBatch(batch);
+        else {
+            scanStatus = "Opening dropped network files...";
+            update();
         }
         update();
-        add(paths, false, audio.file.isEmpty(), false, insertAt);
-        e->acceptProposedAction();
+        e->setDropAction(Qt::CopyAction);
+        e->accept();
     }
     void keyPressEvent(QKeyEvent *e) override {
         const bool ctrl = e->modifiers() & Qt::ControlModifier,
@@ -2579,6 +5297,10 @@ class Hippo : public Window {
             break;
         case Qt::Key_Delete:
         case Qt::Key_Backspace:
+            if (view == 3 && !searchHistory.isEmpty()) {
+                goBackSearch();
+                break;
+            }
             if (ctrl && shift) {
                 if (view == 0)
                     clearQueue();
@@ -2679,10 +5401,54 @@ int main(int argc, char **argv) {
     app.setOrganizationName("HippoPlayer");
     app.setApplicationName("HippoPlayer");
     app.setApplicationVersion(HIPPO_VERSION);
+    QString lockDir = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    if (lockDir.isEmpty())
+        lockDir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+    QDir().mkpath(lockDir);
+    const QString instanceId =
+        QString::fromLatin1(QCryptographicHash::hash(QDir::homePath().toUtf8(),
+                                                     QCryptographicHash::Sha256)
+                                .toHex()
+                                .left(16));
+    const QString serverName = "hippoplayer-" + instanceId;
+    QLockFile instanceLock(lockDir + "/hippoplayer-" + instanceId + ".lock");
+    if (!instanceLock.tryLock(0)) {
+        QLocalSocket socket;
+        socket.connectToServer(serverName);
+        if (socket.waitForConnected(700)) {
+            socket.write("raise\n");
+            socket.waitForBytesWritten(500);
+            socket.disconnectFromServer();
+        }
+        return 0;
+    }
     Hippo hip;
     app.setDesktopFileName("hippoplayer");
     app.setWindowIcon(QIcon(assetPath("hippo-blue.png")));
+    QLocalServer instanceServer;
+    QLocalServer::removeServer(serverName);
+    if (instanceServer.listen(serverName)) {
+        QObject::connect(&instanceServer, &QLocalServer::newConnection, &app, [&] {
+            while (QLocalSocket *socket = instanceServer.nextPendingConnection()) {
+                QObject::connect(socket, &QLocalSocket::disconnected, socket,
+                                 &QObject::deleteLater);
+                QObject::connect(socket, &QLocalSocket::readyRead, &hip, [&hip, socket] {
+                    if (!socket->readAll().contains("raise"))
+                        return;
+                    if (hip.isMinimized())
+                        hip.showNormal();
+                    hip.show();
+                    hip.raise();
+                    hip.activateWindow();
+                    if (hip.windowHandle())
+                        hip.windowHandle()->requestActivate();
+                });
+            }
+        });
+    }
     hip.show();
+    hip.restoreOpenWindows();
+    hip.restoreRemoteOrigins();
     if (argc > 1)
         hip.add(app.arguments().mid(1), false, true);
     return app.exec();

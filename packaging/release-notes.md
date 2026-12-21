@@ -1,3 +1,16 @@
+## What's new in 1.0.6
+
+- Added unified online search for **Modland**, **Radio**, **Archive.org audio** and a local **High Voltage SID Collection**. Radio search uses Radio Browser and includes curated Top 500, genre and country playlists from 72FM `radio-playlists`, with direct M3U saving. Archive.org search expands items into metadata-rich track lists, and local HVSC browsing supports STIL search and Songlengths durations.
+- Added rich playlist metadata support: `#EXTINF`, `#EXTART`, `#EXTALB` and quoted attributes in M3U/M3U8, paired metadata in PLS, Archive.org item metadata and embedded tags from remote audio. Rows use concise **Title [Artist]** labels while retaining album metadata for sorting and information.
+- Added local saving of Archive.org tracks with metadata-based album folders and `Artist - Song - Album.ext` filenames, atomic downloads and collision-safe naming.
+- Reworked folder imports and list organization: directories are grouped by immediate parent with folder-name dividers, folder and metadata-album sorting are available, and divider colours use the Amiga palette with a List preference for scanned folders. Manual dividers can choose Default, Blue, Black or White styling.
+- Made large folder and network imports progressive and non-blocking, preserving the user's cursor, selection and scroll position. Clearing or replacing the list cancels active scans, and startup no longer waits on stale network mount paths.
+- Added direct streaming from SMB/KIOFuse, GVFS, `gio mount`, UNC paths and macOS mounted network volumes, with asynchronous remounting of saved remote entries and no automatic local copying. Dragged M3U playlists now open correctly.
+- Added Windowshade folding with a preference to disable it, restored open/folded windows at startup, and a static metadata line with compact playback counter in the folded main title bar.
+- Added single-instance behaviour: launching HippoPlayer again raises the existing window instead of starting a second copy.
+- Improved Shortcut discoverability with Open/Load/Save entries in the list menu, Prg tooltips, an expanded Information cheat sheet and radio theme hints.
+- Reworked the Spectrum visualiser with calibrated dB bands from 20 Hz to 20,000 Hz and brown-noise weighting so brown noise displays flat.
+
 ## What's new in 1.0.5
 
 - Improved audio reliability on slower or busy machines: larger output buffering and prefill, smoother flushing on seek, reduced GUI/audio lock contention for tracker modules, and an automatic lower-CPU SID fallback when reSIDfp cannot keep up.

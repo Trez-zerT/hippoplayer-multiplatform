@@ -40,6 +40,10 @@ SID playback uses [libsidplayfp](https://github.com/libsidplayfp/libsidplayfp) w
 
 Modland catalogue indexing uses [libarchive](https://www.libarchive.org/), Copyright © libarchive contributors, under the BSD 2-Clause license, and [zlib](https://zlib.net/), Copyright © zlib contributors, under the zlib License.
 
+## Online data sources
+
+Radio search uses the public-domain [Radio Browser](https://www.radio-browser.info) directory. Curated country, genre and top radio playlists are provided by [72FM radio-playlists](https://github.com/AlonDrilich/radio-playlists) under CC0 1.0; station names, logos and streams belong to their respective stations. Archive.org search, item metadata and streamed recordings are provided by [Internet Archive](https://archive.org/) under their own terms. The [High Voltage SID Collection](https://hvsc.c64.org/) is freeware and is accessed only when the user selects an existing local copy.
+
 ## Bundled libraries
 
 Qt 6, FFmpeg, libarchive, zlib, libopenmpt, Game Music Emu and libsidplayfp are linked at build time and keep their own licenses. Release packages bundle their runtime libraries alongside HippoPlayer; the corresponding license texts are available from those projects. The embedded Furnace engine is built from the bundled submodule and its sources are part of this repository.

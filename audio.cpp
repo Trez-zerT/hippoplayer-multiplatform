@@ -1204,12 +1204,21 @@ void Audio::play(QString path, int sub) {
     if (remote || (!chip && !tracker)) {
         if (remote) {
             const QUrl url(path);
-            streaming = true;
-            title = url.host().isEmpty() ? path : url.host();
-            streamSubtitle = "Live stream";
-            description = "Live stream\nConnecting...\nURL: " + path;
-            playMediaFile(path);
-            streamInfo.open(path);
+            const auto parts = url.path(QUrl::FullyEncoded).split('/', Qt::SkipEmptyParts);
+            const bool archiveFile =
+                url.host().endsWith("archive.org", Qt::CaseInsensitive) && parts.size() >= 3 &&
+                parts.first().compare("download", Qt::CaseInsensitive) == 0;
+            if (archiveFile) {
+                streaming = false;
+                playMediaFile(path);
+            } else {
+                streaming = true;
+                title = url.host().isEmpty() ? path : url.host();
+                streamSubtitle = "Live stream";
+                description = "Live stream\nConnecting...\nURL: " + path;
+                playMediaFile(path);
+                streamInfo.open(path);
+            }
         } else {
             file = path;
             player.setSource(QUrl::fromLocalFile(path));
