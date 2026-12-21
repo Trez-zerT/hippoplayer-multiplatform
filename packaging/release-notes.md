@@ -1,3 +1,9 @@
+## What's new in 1.1.2 (experimental Windows/macOS bugfix)
+
+- **Windows:** initialize GLEW in the projectM OpenGL context before creating projectM. This fixes the crash in the projectM visualiser; the built-in visualiser remains available.
+- **macOS:** render projectM into an offscreen OpenGL context and framebuffer, read the frame back into an image, and present it through the normal raster widget path used by the built-in visualiser. This avoids the broken macOS window-surface OpenGL path.
+- Linux behaviour is unchanged. These Windows and macOS projectM fixes are experimental and should be verified on the target systems.
+
 ## What's new in 1.1.1
 
 - **projectM 4 is now bundled and ready to run in every build**, including its classic MilkDrop preset collection and texture pack. It is the default full-screen visualiser (key **5**); the built-in Amiga-style visualiser remains available as the fallback and as a selectable engine in **Preferences → Visual**.

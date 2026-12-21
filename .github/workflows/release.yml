@@ -132,6 +132,7 @@ jobs:
             mingw-w64-ucrt-x86_64-libgme
             mingw-w64-ucrt-x86_64-libsidplayfp
             mingw-w64-ucrt-x86_64-libprojectm
+            mingw-w64-ucrt-x86_64-glew
             mingw-w64-ucrt-x86_64-zlib
       - name: Fetch Furnace engine
         run: |

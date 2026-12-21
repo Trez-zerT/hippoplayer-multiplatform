@@ -18,7 +18,7 @@
 # Portions adapted from HippoPlayer by Kari-Pekka Koljonen remain under
 # the MIT notice in assets/LICENSE.md.
 cmake_minimum_required(VERSION 3.21)
-project(HippoPlayer VERSION 1.1.1 LANGUAGES C CXX)
+project(HippoPlayer VERSION 1.1.2 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -47,7 +47,7 @@ if(APPLE)
     enable_language(OBJCXX)
 endif()
 
-find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Multimedia Network Concurrent OpenGLWidgets)
+find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Multimedia Network Concurrent OpenGL OpenGLWidgets)
 find_package(LibArchive REQUIRED)
 find_package(ZLIB REQUIRED)
 
@@ -104,7 +104,18 @@ endif()
 find_path(PROJECTM4_INCLUDE projectM-4/core.h REQUIRED)
 find_library(PROJECTM4 projectM-4 REQUIRED)
 target_include_directories(hippo PRIVATE ${PROJECTM4_INCLUDE})
-target_link_libraries(hippo PRIVATE Qt6::OpenGLWidgets ${PROJECTM4})
+target_link_libraries(hippo PRIVATE Qt6::OpenGL Qt6::OpenGLWidgets ${PROJECTM4})
+if(WIN32)
+    find_package(GLEW REQUIRED)
+    target_include_directories(hippo PRIVATE ${GLEW_INCLUDE_DIRS})
+    if(TARGET GLEW::GLEW)
+        target_link_libraries(hippo PRIVATE GLEW::GLEW)
+    elseif(TARGET GLEW::glew)
+        target_link_libraries(hippo PRIVATE GLEW::glew)
+    else()
+        target_link_libraries(hippo PRIVATE ${GLEW_LIBRARIES})
+    endif()
+endif()
 target_compile_definitions(hippo PRIVATE WITH_PROJECTM)
 
 set(HIPPO_PROJECTM_PRESETS "${CMAKE_CURRENT_BINARY_DIR}/projectm-data" CACHE PATH
