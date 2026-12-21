@@ -60,8 +60,17 @@ cp -R "$APP" "$STAGE/HippoPlayer.app"
 ln -s /Applications "$STAGE/Applications"
 
 OUTPUT="$BUILD_DIR/HippoPlayer-${VERSION}-macOS-${ARCH_LABEL}.dmg"
-rm -f "$OUTPUT"
-hdiutil create -volname "HippoPlayer ${VERSION}" -srcfolder "$STAGE" -ov -format UDZO "$OUTPUT"
+for attempt in 1 2 3 4 5; do
+    rm -f "$OUTPUT"
+    if hdiutil create -volname "HippoPlayer ${VERSION}" -srcfolder "$STAGE" -ov -format UDZO "$OUTPUT"; then
+        break
+    fi
+    if [ "$attempt" = 5 ]; then
+        echo "hdiutil failed after $attempt attempts" >&2
+        exit 1
+    fi
+    sleep 5
+done
 
 # Verify the bundled executable loads its libraries and starts without
 # inheriting Qt or library paths from the build machine.

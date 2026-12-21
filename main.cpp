@@ -1892,7 +1892,12 @@ class VisualizerWindow : public QWidget {
 #include <projectM-4/parameters.h>
 #include <projectM-4/render_opengl.h>
 #ifdef Q_OS_WIN
-#include <GL/glew.h>
+// Avoid pulling GL/glew.h after Qt's OpenGL headers (which typedef the same
+// extension entry points). Only the two GLEW symbols we call are needed.
+extern "C" {
+unsigned int glewInit(void);
+extern unsigned char glewExperimental;
+}
 #endif
 
 class ProjectMGlVisualizerWindow : public QWidget {
@@ -2015,8 +2020,8 @@ class ProjectMGlVisualizerWindow : public QWidget {
         }
         void initializeGL() override {
 #ifdef Q_OS_WIN
-            glewExperimental = GL_TRUE;
-            if (glewInit() != GLEW_OK) {
+            glewExperimental = 1;
+            if (glewInit() != 0) {
                 notifyFailure();
                 return;
             }
@@ -2445,8 +2450,8 @@ class ProjectMOffscreenVisualizerWindow : public QWidget {
             return;
         }
 #ifdef Q_OS_WIN
-        glewExperimental = GL_TRUE;
-        if (glewInit() != GLEW_OK) {
+        glewExperimental = 1;
+        if (glewInit() != 0) {
             glContext->doneCurrent();
             notifyFailure();
             return;
