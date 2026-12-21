@@ -1,5 +1,6 @@
-## What's new in 1.1.2 (experimental Windows/macOS bugfix)
+## What's new in 1.1.2
 
+- **Experimental Windows/macOS bugfix release.**
 - **Windows:** initialize GLEW in the projectM OpenGL context before creating projectM. This fixes the crash in the projectM visualiser; the built-in visualiser remains available.
 - **macOS:** render projectM into an offscreen OpenGL context and framebuffer, read the frame back into an image, and present it through the normal raster widget path used by the built-in visualiser. This avoids the broken macOS window-surface OpenGL path.
 - Linux behaviour is unchanged. These Windows and macOS projectM fixes are experimental and should be verified on the target systems.
