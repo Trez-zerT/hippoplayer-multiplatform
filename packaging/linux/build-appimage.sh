@@ -37,6 +37,20 @@ ln -sf linuxdeploy-plugin-qt-x86_64.AppImage "$TOOLS/linuxdeploy-plugin-qt"
 rm -rf "$APPDIR"
 "$CMAKE" --install "$BUILD_DIR" --prefix "$APPDIR/usr"
 
+# libprojectM is built locally and is not installed into a system prefix.
+# Copy its shared library into the AppDir and make it discoverable by ldd
+# while linuxdeploy resolves the executable's remaining dependencies.
+PROJECTM_PREFIX="${PROJECTM_PREFIX:-$BUILD_DIR/projectm-deps}"
+PROJECTM_LIB_DIR="${PROJECTM_LIB_DIR:-$PROJECTM_PREFIX/lib}"
+if [ -d "$PROJECTM_LIB_DIR" ] && compgen -G "$PROJECTM_LIB_DIR/libprojectM-4.so*" >/dev/null; then
+    mkdir -p "$APPDIR/usr/lib"
+    cp -L "$PROJECTM_LIB_DIR"/libprojectM-4.so* "$APPDIR/usr/lib/"
+fi
+if [ ! -d "$APPDIR/usr/share/hippoplayer/visualizers/projectm/presets" ]; then
+    echo "projectM presets were not installed into the AppDir" >&2
+    exit 1
+fi
+
 # linuxdeploy downloads and runs its Qt plugin as a separate AppImage. Extract
 # both instead of depending on FUSE being available on build machines.
 export APPIMAGE_EXTRACT_AND_RUN=1
@@ -53,6 +67,9 @@ export EXTRA_PLATFORM_PLUGINS="${EXTRA_PLATFORM_PLUGINS:-libqwayland-egl.so;libq
 rm -f "$DIST"/*.AppImage
 (
     cd "$DIST"
+    if [ -d "$PROJECTM_LIB_DIR" ]; then
+        export LD_LIBRARY_PATH="$PROJECTM_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    fi
     "$TOOLS/linuxdeploy-x86_64.AppImage" \
         --appdir "$APPDIR" \
         --executable "$APPDIR/usr/bin/hippo" \
@@ -65,6 +82,10 @@ rm -f "$DIST"/*.AppImage
 if [ "${REQUIRE_WAYLAND_PLUGIN:-0}" = "1" ] &&
    [ ! -f "$APPDIR/usr/plugins/platforms/libqwayland-generic.so" ]; then
     echo "The Wayland platform plugin was not bundled into the AppImage" >&2
+    exit 1
+fi
+if ! find "$APPDIR/usr/lib" -maxdepth 1 -name 'libprojectM-4.so*' | grep -q .; then
+    echo "libprojectM-4 was not bundled into the AppImage" >&2
     exit 1
 fi
 
