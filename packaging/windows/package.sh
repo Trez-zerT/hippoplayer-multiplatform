@@ -14,6 +14,7 @@ CMAKE="${CMAKE:-cmake}"
 VERSION="${HIPPO_VERSION:-$(sed -nE 's/^project\(HippoPlayer VERSION ([0-9.]+).*/\1/p' "$ROOT/CMakeLists.txt")}"
 DIST_ROOT="$BUILD_DIR/dist"
 DIST="$DIST_ROOT/HippoPlayer"
+APP="$DIST/app"
 OUTPUT="$BUILD_DIR/HippoPlayer-${VERSION}-windows-x64.zip"
 
 if [ ! -f "$BUILD_DIR/HippoPlayer.exe" ]; then
@@ -28,20 +29,35 @@ if [ -z "$WINDEPLOYQT" ]; then
 fi
 
 rm -rf "$DIST"
-mkdir -p "$DIST"
-"$CMAKE" --install "$BUILD_DIR" --prefix "$DIST"
+mkdir -p "$APP"
+"$CMAKE" --install "$BUILD_DIR" --prefix "$APP"
+
+mkdir -p "$DIST/resources" "$DIST/licenses" "$DIST/plugins"
+for asset in Topaz_a1200_v1.0.raw hippo.png hippo-blue.png; do
+    [ ! -f "$APP/$asset" ] || mv "$APP/$asset" "$DIST/resources/"
+done
+if [ -d "$APP/licenses" ]; then
+    mv "$APP/licenses/"* "$DIST/licenses/" 2>/dev/null || true
+    rmdir "$APP/licenses"
+fi
 
 "$WINDEPLOYQT" --release --no-translations --compiler-runtime \
-    --dir "$DIST" "$DIST/HippoPlayer.exe"
+    --dir "$APP" "$APP/HippoPlayer.exe"
 
 # Qt looks in the executable directory by default, but an explicit qt.conf
-# prevents a build-machine MSYS2 prefix from leaking into end-user installs.
-cat > "$DIST/qt.conf" <<'EOF'
+# points the relocated layout at plugins/resources outside app/.
+cat > "$APP/qt.conf" <<'EOF'
 [Paths]
-Prefix = .
-Plugins = .
-Translations = .
+Prefix = ..
+Plugins = plugins
+Translations = translations
 EOF
+
+for dir in platforms styles imageformats multimedia iconengines networkinformation tls generic; do
+    if [ -d "$APP/$dir" ]; then
+        mv "$APP/$dir" "$DIST/plugins/"
+    fi
+done
 
 # windeployqt copies Qt and its direct dependencies. Pull in the remaining
 # UCRT64 runtime DLLs (libopenmpt, libgme, libarchive, libsidplayfp, FFmpeg,
@@ -55,12 +71,12 @@ copy_dependencies() {
             [ -n "$dll" ] || continue
             local name
             name="$(basename "$dll")"
-            if [ ! -f "$DIST/$name" ]; then
-                cp "$dll" "$DIST/$name"
+            if [ ! -f "$APP/$name" ]; then
+                cp "$dll" "$APP/$name"
                 changed=1
             fi
         done < <(
-            find "$DIST" -type f \( -iname '*.exe' -o -iname '*.dll' \) -print0 |
+            find "$APP" -type f \( -iname '*.exe' -o -iname '*.dll' \) -print0 |
                 xargs -0 ldd 2>/dev/null |
                 awk -v root="$MINGW_BIN" '
                     index($0, "=> " root) { print $3; next }
@@ -76,14 +92,30 @@ copy_dependencies
 # at runtime). GUI-subsystem binaries may not print to the terminal, so the
 # process exit status is the meaningful check. A timeout also prevents a
 # missing-DLL message box from hanging a non-interactive build.
-MISSING="$(find "$DIST" -type f \( -iname '*.exe' -o -iname '*.dll' \) -print0 |
+MISSING="$(find "$APP" -type f \( -iname '*.exe' -o -iname '*.dll' \) -print0 |
     xargs -0 ldd 2>/dev/null | grep 'not found' || true)"
 if [ -n "$MISSING" ]; then
     echo "Packaged binaries have unresolved DLL dependencies:" >&2
     echo "$MISSING" >&2
     exit 1
 fi
-timeout 20 "$DIST/HippoPlayer.exe" --version
+
+# Small root launcher keeps the visible folder tidy while the real executable
+# and its DLLs stay together in app/ for the Windows loader.
+windres "$ROOT/packaging/windows/launcher.rc" -O coff -o "$BUILD_DIR/launcher.res.o"
+g++ -O2 -municode -mwindows -static "$ROOT/packaging/windows/launcher.cpp" \
+    "$BUILD_DIR/launcher.res.o" -o "$DIST/HippoPlayer.exe" -lshell32
+
+cat > "$DIST/README.txt" <<'EOF'
+HippoPlayer portable for Windows
+
+Run HippoPlayer.exe to start the player.
+The application and its libraries live in app/, Qt plugins in plugins/,
+runtime assets in resources/ and licenses in licenses/.
+Your music, playlists and settings are not stored inside this folder.
+EOF
+
+timeout 20 "$APP/HippoPlayer.exe" --version
 
 rm -f "$OUTPUT"
 (cd "$DIST_ROOT" && zip -qr9 "$OUTPUT" HippoPlayer)

@@ -139,7 +139,7 @@ jobs:
           cmake --build build --parallel
       - name: Package portable ZIP
         run: bash packaging/windows/package.sh build
-      - name: Upload Windows ZIP
+      - name: Upload Windows portable ZIP
         uses: actions/upload-artifact@v4
         with:
           name: HippoPlayer-windows-x64

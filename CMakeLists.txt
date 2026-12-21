@@ -18,7 +18,7 @@
 # Portions adapted from HippoPlayer by Kari-Pekka Koljonen remain under
 # the MIT notice in assets/LICENSE.md.
 cmake_minimum_required(VERSION 3.21)
-project(HippoPlayer VERSION 1.0.6 LANGUAGES C CXX)
+project(HippoPlayer VERSION 1.1.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -99,6 +99,15 @@ if(SID AND SID_INCLUDE)
     target_include_directories(hippo PRIVATE ${SID_INCLUDE})
     target_link_libraries(hippo PRIVATE ${SID})
     target_compile_definitions(hippo PRIVATE WITH_SID)
+endif()
+
+find_path(PROJECTM4_INCLUDE projectM-4/core.h)
+find_library(PROJECTM4 projectM-4)
+if(PROJECTM4 AND PROJECTM4_INCLUDE)
+    find_package(Qt6 REQUIRED COMPONENTS OpenGLWidgets)
+    target_include_directories(hippo PRIVATE ${PROJECTM4_INCLUDE})
+    target_link_libraries(hippo PRIVATE Qt6::OpenGLWidgets ${PROJECTM4})
+    target_compile_definitions(hippo PRIVATE WITH_PROJECTM)
 endif()
 
 set(HIPPO_RUNTIME_FILES

@@ -496,6 +496,7 @@ class PlaybackWorker : public QObject {
     }
 
     void publishPcm(const short *pcm, int count) {
+        owner->appendVisualizerPcm(pcm, count);
         std::lock_guard<std::mutex> lock(owner->pcmMutex);
         auto &dst = owner->workerPcm;
         const int len = std::min(count, int(dst.size()));
@@ -1059,9 +1060,28 @@ void Audio::workerError(quint64 s, const QString &why) {
     fail(why);
 }
 
+void Audio::appendVisualizerPcm(const short *samples, int count) {
+    if (!samples || count <= 0)
+        return;
+    std::lock_guard<std::mutex> lock(visualizerMutex);
+    const int maxBytes = 48000 * 2 * 2 * 2; // about two seconds of stereo int16
+    visualizerPcm.append(reinterpret_cast<const char *>(samples),
+                         count * int(sizeof(short)));
+    if (visualizerPcm.size() > maxBytes)
+        visualizerPcm.remove(0, visualizerPcm.size() - maxBytes);
+}
+
+QByteArray Audio::takeVisualizerPcm() {
+    std::lock_guard<std::mutex> lock(visualizerMutex);
+    QByteArray result;
+    result.swap(visualizerPcm);
+    return result;
+}
+
 void Audio::samples(const short *p, int n) {
     if (n <= 0)
         return;
+    appendVisualizerPcm(p, n);
     int len = std::min(n, int(pcm.size()));
     std::move(pcm.begin() + len, pcm.end(), pcm.begin());
     std::copy_n(p + n - len, len, pcm.end() - len);
@@ -1088,6 +1108,10 @@ void Audio::stop() {
     }
     format.setSampleRate(48000);
     pcm.fill(0);
+    {
+        std::lock_guard<std::mutex> lock(visualizerMutex);
+        visualizerPcm.clear();
+    }
     sharedPosition.store(0);
     position = duration = song = 0;
     songs = 1;

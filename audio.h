@@ -79,7 +79,9 @@ class Audio : public QObject {
     mutable QHash<quint64, QString> patternLineCache;
     // Audio-thread PCM is published to the GUI-side snapshot by visualRefresh.
     std::mutex pcmMutex;
-    std::array<short, 2048> workerPcm{};
+    std::array<short, 4096> workerPcm{};
+    std::mutex visualizerMutex;
+    QByteArray visualizerPcm;
     std::atomic<qint64> sharedPosition{0};
     void clearModuleSnapshot();
     bool custom = false;
@@ -102,7 +104,9 @@ class Audio : public QObject {
     int song = 0, songs = 1, volume = 80;
     qint64 position = 0, duration = 0;
     bool paused = false, amiga = true, streaming = false;
-    std::array<short, 2048> pcm{};
+    std::array<short, 4096> pcm{};
+    void appendVisualizerPcm(const short *samples, int count);
+    QByteArray takeVisualizerPcm();
     static bool sidFastSupported();
     Audio();
     ~Audio() override;

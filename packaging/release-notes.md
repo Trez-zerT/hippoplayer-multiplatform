@@ -1,3 +1,13 @@
+## What's new in 1.1.0
+
+- Added a full-screen visualiser (key **5**) with six built-in Amiga-style effects: **Copper bars**, **Vertical bars**, **Plasma**, **Checker floor**, **Rotozoomer** and **Starfield**. Rendering uses a low-resolution indexed framebuffer whose height follows the display aspect ratio, 12-bit RGB palettes, stepped ramps and nearest-neighbour scaling, without dithering.
+- Added five curated built-in palette themes (**Copper**, **Ice**, **Sunset**, **Emerald** and **Violet Dusk**) selected per launch, with **C** to cycle themes for the current session, occasional gentle hue cycling and slight per-launch variation in bar thickness, animation speed and hue-cycle intensity. Copper bars are slightly quicker and stay within separate lanes.
+- Built-in bars now follow the same logarithmic FFT frequency bands as the Spectrum scope. The shared analyser uses a wider 2048-frame window with sub-bin interpolation, so bass bands move independently. Plasma, copper bars, checker stars and the starfield respond to live audio.
+- Added optional **projectM 4** MilkDrop visualisation when libprojectM-4 is available, with preset selection/random cycling, automatic change interval, native full-resolution rendering, preset lock and name notice.
+- Added a **Visual** preferences tab for the default visualiser engine, built-in effect, projectM preset, change interval and now-playing overlay mode, with hints for the visualiser keys. Press **I** to show the current effect/theme or projectM preset name; press **L** to lock the current automatic effect or preset. The mouse cursor is hidden while the visualiser is open.
+- The visualiser shows **Artist - Track - Album** (available fields only) when the track changes, including late metadata and radio updates.
+- Reorganised the Windows portable package around a native root `HippoPlayer.exe` launcher, with application binaries in `app/`, Qt plugins in `plugins/`, assets in `resources/` and licenses in `licenses/`.
+
 ## What's new in 1.0.6
 
 - Added unified online search for **Modland**, **Radio**, **Archive.org audio** and a local **High Voltage SID Collection**. Radio search uses Radio Browser and includes curated Top 500, genre and country playlists from 72FM `radio-playlists`, with direct M3U saving. Archive.org search expands items into metadata-rich track lists, and local HVSC browsing supports STIL search and Songlengths durations.

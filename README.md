@@ -20,7 +20,7 @@ Prebuilt packages are attached to [GitHub Releases](https://github.com/Trez-zerT
 
 - **Linux x86_64:** download `HippoPlayer-<version>-linux-x86_64.AppImage`, make it executable and run it (`chmod +x …`). Requires glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+, Fedora 36+). If FUSE 2 is unavailable, run it with `--appimage-extract-and-run`.
 - **macOS:** download `HippoPlayer-<version>-macOS-arm64.dmg` for Apple Silicon or `HippoPlayer-<version>-macOS-x86_64.dmg` for Intel. Requires macOS 14 or newer. Drag HippoPlayer to Applications. The unsigned build needs Gatekeeper approval on first launch; see [macOS installation](GUIDE.md#macos-dmg-unsigned).
-- **Windows x86_64:** download `HippoPlayer-<version>-windows-x64.zip`, extract the whole folder and run `HippoPlayer.exe`. Keep the DLLs and plugin folders beside the executable.
+- **Windows x86_64:** download `HippoPlayer-<version>-windows-x64.zip`, extract the whole folder and run `HippoPlayer.exe`. The portable folder has a root `HippoPlayer.exe` launcher with application files in `app/`, plugins in `plugins/`, assets/resources and licenses in their own folders.
 
 ## Quick start
 
@@ -28,7 +28,7 @@ Drop files or folders onto the player. Double-click a track to play it. Press **
 
 - **Pr** opens preferences, including window scale, Windowshade and folder-divider colours.
 - **Ctrl+S** opens online search for Modland, radio stations, Archive.org audio or a local HVSC collection.
-- **1–4** toggle visualisers; **P** loads and **W** saves playlists.
+- **1–4** toggle scope windows; **5** opens the full-screen demoscene visualiser; **P** loads and **W** saves playlists.
 - Double-click a title bar to fold it into Windowshade.
 - A folded corner means you can right-click the button for another action.
 
