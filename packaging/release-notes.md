@@ -1,9 +1,3 @@
-## What's new in 1.1.2
-
-- Fixed the black projectM window on macOS by requesting an OpenGL 4.1 Core context and rendering into Qt's actual default framebuffer instead of hard-coding framebuffer 0.
-- Updated the bundled libprojectM build to keep its final composite pass in the host-bound framebuffer, fixing black output on layer-backed macOS OpenGL views.
-- If the OpenGL framebuffer is unavailable, projectM now falls back to the built-in visualiser instead of showing a black screen.
-
 ## What's new in 1.1.1
 
 - **projectM 4 is now bundled and ready to run in every build**, including its classic MilkDrop preset collection and texture pack. It is the default full-screen visualiser (key **5**); the built-in Amiga-style visualiser remains available as the fallback and as a selectable engine in **Preferences → Visual**.
