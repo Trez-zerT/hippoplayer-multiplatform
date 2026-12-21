@@ -4,6 +4,7 @@
 - If projectM cannot start (for example, unavailable OpenGL support or missing presets), HippoPlayer automatically switches to the built-in visualiser and remembers that choice.
 - Added the projectM runtime and preset packs to the Linux AppImage, macOS DMGs and Windows portable ZIP packaging, plus the upstream license notices.
 - Fixed black projectM output on macOS by requesting an OpenGL 4.1 Core context, rendering into Qt's actual default framebuffer, and keeping projectM's final composite pass in the host-bound framebuffer. If the OpenGL framebuffer is unavailable, projectM falls back to the built-in visualiser instead of showing a black screen.
+- Fixed projectM rendering only a corner of the screen on HiDPI and ultrawide displays by using Qt's actual OpenGL viewport size and keeping the native projectM surface matched to the full-screen window.
 
 ## What's new in 1.1.0
 

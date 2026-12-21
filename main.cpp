@@ -1996,12 +1996,11 @@ class ProjectMVisualizerWindow : public QWidget {
                 presetRemembered(presetFiles.at(presetIndex));
             return presetName();
         }
-        void resetViewport() {
+        void syncViewport(int pw, int ph) {
             if (!pm)
                 return;
-            const qreal dpr = devicePixelRatio();
-            const int pw = std::max(1, int(std::lround(width() * dpr)));
-            const int ph = std::max(1, int(std::lround(height() * dpr)));
+            pw = std::max(1, pw);
+            ph = std::max(1, ph);
             if (pw != lastW || ph != lastH) {
                 lastW = pw;
                 lastH = ph;
@@ -2072,7 +2071,7 @@ class ProjectMVisualizerWindow : public QWidget {
             loadPresetIndex(start);
             ready = true;
         }
-        void resizeGL(int, int) override { resetViewport(); }
+        void resizeGL(int, int) override {}
         void keyPressEvent(QKeyEvent *e) override {
             if (keyHandler)
                 keyHandler(e);
@@ -2082,7 +2081,6 @@ class ProjectMVisualizerWindow : public QWidget {
         void paintGL() override {
             if (!pm)
                 return;
-            resetViewport();
             if (!presetLocked && presetClock.elapsed() > qint64(presetInterval) * 1000)
                 nextPreset(1, false);
             const QByteArray chunk = takePcm();
@@ -2107,6 +2105,14 @@ class ProjectMVisualizerWindow : public QWidget {
                     return;
                 }
             }
+            // Qt has already configured the viewport for this paint call in
+            // device pixels. Use that instead of guessing from the logical
+            // window size and devicePixelRatio, which can disagree on HiDPI
+            // and ultrawide displays.
+            GLint viewport[4] = {0, 0, 0, 0};
+            glGetIntegerv(GL_VIEWPORT, viewport);
+            if (viewport[2] > 0 && viewport[3] > 0)
+                syncViewport(viewport[2], viewport[3]);
             glViewport(0, 0, lastW, lastH);
             glDisable(GL_SCISSOR_TEST);
             glDisable(GL_STENCIL_TEST);
@@ -2207,7 +2213,11 @@ class ProjectMVisualizerWindow : public QWidget {
         qApp->installEventFilter(this);
         if (screen)
             setGeometry(screen->geometry());
-        connect(&timer, &QTimer::timeout, this, [this] { gl->update(); });
+        connect(&timer, &QTimer::timeout, this, [this] {
+            if (glContainer->geometry() != rect())
+                glContainer->setGeometry(rect());
+            gl->update();
+        });
         timer.start(16);
     }
     ~ProjectMVisualizerWindow() override { qApp->removeEventFilter(this); }
@@ -2222,6 +2232,9 @@ class ProjectMVisualizerWindow : public QWidget {
         showFullScreen();
         glContainer->setGeometry(rect());
         glContainer->show();
+        QTimer::singleShot(0, this, [this] {
+            glContainer->setGeometry(rect());
+        });
         cursor.hide();
         setFocus();
         QTimer::singleShot(4000, this, [this] {
