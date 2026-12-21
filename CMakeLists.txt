@@ -18,7 +18,7 @@
 # Portions adapted from HippoPlayer by Kari-Pekka Koljonen remain under
 # the MIT notice in assets/LICENSE.md.
 cmake_minimum_required(VERSION 3.21)
-project(HippoPlayer VERSION 1.1.0 LANGUAGES C CXX)
+project(HippoPlayer VERSION 1.1.1 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -47,7 +47,7 @@ if(APPLE)
     enable_language(OBJCXX)
 endif()
 
-find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Multimedia Network Concurrent)
+find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Multimedia Network Concurrent OpenGLWidgets)
 find_package(LibArchive REQUIRED)
 find_package(ZLIB REQUIRED)
 
@@ -101,13 +101,16 @@ if(SID AND SID_INCLUDE)
     target_compile_definitions(hippo PRIVATE WITH_SID)
 endif()
 
-find_path(PROJECTM4_INCLUDE projectM-4/core.h)
-find_library(PROJECTM4 projectM-4)
-if(PROJECTM4 AND PROJECTM4_INCLUDE)
-    find_package(Qt6 REQUIRED COMPONENTS OpenGLWidgets)
-    target_include_directories(hippo PRIVATE ${PROJECTM4_INCLUDE})
-    target_link_libraries(hippo PRIVATE Qt6::OpenGLWidgets ${PROJECTM4})
-    target_compile_definitions(hippo PRIVATE WITH_PROJECTM)
+find_path(PROJECTM4_INCLUDE projectM-4/core.h REQUIRED)
+find_library(PROJECTM4 projectM-4 REQUIRED)
+target_include_directories(hippo PRIVATE ${PROJECTM4_INCLUDE})
+target_link_libraries(hippo PRIVATE Qt6::OpenGLWidgets ${PROJECTM4})
+target_compile_definitions(hippo PRIVATE WITH_PROJECTM)
+
+set(HIPPO_PROJECTM_PRESETS "${CMAKE_CURRENT_BINARY_DIR}/projectm-data" CACHE PATH
+    "Directory containing the bundled projectM presets/ tree")
+if(NOT EXISTS "${HIPPO_PROJECTM_PRESETS}/presets")
+    message(FATAL_ERROR "projectM presets not found at ${HIPPO_PROJECTM_PRESETS}/presets. Run packaging/projectm/fetch-presets.sh first (or set HIPPO_PROJECTM_PRESETS).")
 endif()
 
 set(HIPPO_RUNTIME_FILES
@@ -121,6 +124,8 @@ set(HIPPO_LICENSE_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/assets/Topaz-README.txt
     ${CMAKE_CURRENT_SOURCE_DIR}/assets/GPL-2.0.txt
     ${CMAKE_CURRENT_SOURCE_DIR}/assets/Font-exception-2.0.txt
+    ${CMAKE_CURRENT_SOURCE_DIR}/assets/projectM-LICENSE.txt
+    ${CMAKE_CURRENT_SOURCE_DIR}/assets/projectM-COPYING.txt
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/furnace/LICENSE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/furnace/LICENSE.GPLv2
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/furnace/LICENSE.GPLv3)
@@ -146,7 +151,12 @@ if(APPLE)
                 "$<TARGET_BUNDLE_CONTENT_DIR:hippo>/Resources"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 ${HIPPO_LICENSE_FILES}
-                "$<TARGET_BUNDLE_CONTENT_DIR:hippo>/Resources/licenses")
+                "$<TARGET_BUNDLE_CONTENT_DIR:hippo>/Resources/licenses"
+        COMMAND ${CMAKE_COMMAND} -E make_directory
+                "$<TARGET_BUNDLE_CONTENT_DIR:hippo>/Resources/visualizers/projectm/presets"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+                "${HIPPO_PROJECTM_PRESETS}/presets"
+                "$<TARGET_BUNDLE_CONTENT_DIR:hippo>/Resources/visualizers/projectm/presets")
     target_sources(hippo PRIVATE macos_window.mm)
     find_library(APPKIT_FRAMEWORK AppKit REQUIRED)
     target_link_libraries(hippo PRIVATE ${APPKIT_FRAMEWORK})
@@ -156,6 +166,7 @@ else()
         set(HIPPO_OUTPUT_NAME "HippoPlayer")
         set(HIPPO_RUNTIME_DESTINATION ".")
         set(HIPPO_LICENSE_DESTINATION "licenses")
+        set(HIPPO_PRESET_DESTINATION "visualizers/projectm")
         # Keep the icon beside the generated resource file so windres sees a
         # simple relative path instead of a drive-letter absolute path.
         configure_file(packaging/windows/hippo.ico
@@ -168,15 +179,24 @@ else()
         include(GNUInstallDirs)
         set(HIPPO_RUNTIME_DESTINATION ${CMAKE_INSTALL_BINDIR})
         set(HIPPO_LICENSE_DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/hippo)
+        set(HIPPO_PRESET_DESTINATION ${CMAKE_INSTALL_DATADIR}/hippoplayer/visualizers/projectm)
     endif()
     if(WIN32)
         set_target_properties(hippo PROPERTIES OUTPUT_NAME "${HIPPO_OUTPUT_NAME}")
     endif()
     add_custom_command(TARGET hippo POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
         ${HIPPO_RUNTIME_FILES} "$<TARGET_FILE_DIR:hippo>")
+    add_custom_command(TARGET hippo POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory
+                "$<TARGET_FILE_DIR:hippo>/visualizers/projectm/presets"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+                "${HIPPO_PROJECTM_PRESETS}/presets"
+                "$<TARGET_FILE_DIR:hippo>/visualizers/projectm/presets")
     install(TARGETS hippo RUNTIME DESTINATION ${HIPPO_RUNTIME_DESTINATION})
     install(FILES ${HIPPO_RUNTIME_FILES} DESTINATION ${HIPPO_RUNTIME_DESTINATION})
     install(FILES ${HIPPO_LICENSE_FILES} DESTINATION ${HIPPO_LICENSE_DESTINATION})
+    install(DIRECTORY "${HIPPO_PROJECTM_PRESETS}/presets/"
+            DESTINATION "${HIPPO_PRESET_DESTINATION}/presets")
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

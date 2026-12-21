@@ -101,7 +101,7 @@
 #endif
 
 #ifndef HIPPO_VERSION
-#define HIPPO_VERSION "1.1.0"
+#define HIPPO_VERSION "1.1.1"
 #endif
 
 const QColor grey("#aaaaaa"), blue("#6688bb"), black("#000000"), white("#ffffff");
@@ -1146,7 +1146,7 @@ struct VisualizerCursor {
 };
 
 struct VisualizerSettings {
-    int engine = 0;
+    int engine = 1;
     int effect = 0;
     int overlay = 0;
     int interval = 15;
@@ -1154,9 +1154,13 @@ struct VisualizerSettings {
 };
 
 static QStringList projectMPresetCandidates() {
+    const QString appDir = QCoreApplication::applicationDirPath();
     return {
-        QDir(QCoreApplication::applicationDirPath()).absoluteFilePath("visualizers/projectm"),
-        QDir(QCoreApplication::applicationDirPath()).absoluteFilePath("../visualizers/projectm"),
+        QDir(appDir).absoluteFilePath("visualizers/projectm"),
+        QDir(appDir).absoluteFilePath("../visualizers/projectm"),
+        QDir(appDir).absoluteFilePath("../resources/visualizers/projectm"),
+        QDir(appDir).absoluteFilePath("../share/hippoplayer/visualizers/projectm"),
+        QDir(appDir).absoluteFilePath("../Resources/visualizers/projectm"),
         QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) +
             "/visualizers/projectm",
         QDir::current().absoluteFilePath("build/visualizers/projectm"),
@@ -1906,9 +1910,11 @@ class ProjectMVisualizerWindow : public QWidget {
         bool overlayActive = false;
         QString noticeText;
         QElapsedTimer noticeClock;
+        std::function<void()> failureHandler;
         QByteArray remainder;
         bool presetLocked = false;
         bool ready = false;
+        bool failureNotified = false;
         int lastW = 0, lastH = 0;
 
       public:
@@ -1938,13 +1944,26 @@ class ProjectMVisualizerWindow : public QWidget {
             doneCurrent();
         }
         bool projectMReady() const { return ready; }
+        void setFailureHandler(std::function<void()> handler) {
+            failureHandler = std::move(handler);
+        }
+        void notifyFailure() {
+            if (failureNotified)
+                return;
+            failureNotified = true;
+            auto handler = failureHandler;
+            if (handler)
+                QTimer::singleShot(0, this, [handler] { handler(); });
+        }
         void showNotice(const QString &text) {
             noticeText = text;
             noticeClock.restart();
         }
         void lockPreset() {
-            if (presetFiles.isEmpty())
+            if (presetFiles.isEmpty()) {
+                notifyFailure();
                 return;
+            }
             presetLocked = true;
             if (presetRemembered)
                 presetRemembered(presetFiles.at(presetIndex));
@@ -1993,8 +2012,10 @@ class ProjectMVisualizerWindow : public QWidget {
                     break;
                 }
             }
-            if (dataDir.isEmpty())
+            if (dataDir.isEmpty()) {
+                notifyFailure();
                 return;
+            }
             QDirIterator it(presetsDir, {"*.milk", "*.prjm"}, QDir::Files,
                             QDirIterator::Subdirectories);
             while (it.hasNext())
@@ -2015,8 +2036,10 @@ class ProjectMVisualizerWindow : public QWidget {
             lastW = std::max(1, int(std::lround(width() * dpr)));
             lastH = std::max(1, int(std::lround(height() * dpr)));
             pm = projectm_create();
-            if (!pm)
+            if (!pm) {
+                notifyFailure();
                 return;
+            }
             projectm_set_window_size(pm, size_t(lastW), size_t(lastH));
             projectm_set_mesh_size(pm, 48, 36);
             projectm_set_fps(pm, 60);
@@ -2140,15 +2163,17 @@ class ProjectMVisualizerWindow : public QWidget {
     QTimer timer;
     std::function<void()> togglePause;
     std::function<void(QString)> presetRemembered;
+    std::function<void()> unavailable;
     VisualizerCursor cursor;
 
   public:
     ProjectMVisualizerWindow(VisualizerSettings settings, QScreen *screen,
                              std::function<QByteArray()> pcm, std::function<QString()> label,
                              std::function<void()> pause,
-                             std::function<void(QString)> remember = {})
+                             std::function<void(QString)> remember = {},
+                             std::function<void()> fallback = {})
         : config(settings), togglePause(std::move(pause)),
-          presetRemembered(std::move(remember)) {
+          presetRemembered(std::move(remember)), unavailable(std::move(fallback)) {
         setWindowFlags(Qt::Window | Qt::FramelessWindowHint);
         setAttribute(Qt::WA_DeleteOnClose, true);
         setFocusPolicy(Qt::StrongFocus);
@@ -2162,6 +2187,10 @@ class ProjectMVisualizerWindow : public QWidget {
         glContainer->setAttribute(Qt::WA_TransparentForMouseEvents);
         glContainer->setCursor(Qt::BlankCursor);
         gl->keyHandler = [this](QKeyEvent *e) { keyPressEvent(e); };
+        gl->setFailureHandler([this] {
+            if (unavailable)
+                unavailable();
+        });
         qApp->installEventFilter(this);
         if (screen)
             setGeometry(screen->geometry());
@@ -2182,6 +2211,10 @@ class ProjectMVisualizerWindow : public QWidget {
         glContainer->show();
         cursor.hide();
         setFocus();
+        QTimer::singleShot(4000, this, [this] {
+            if (!projectMReady() && unavailable)
+                unavailable();
+        });
     }
     void closeEvent(QCloseEvent *e) override {
         cursor.restore();
@@ -5132,8 +5165,31 @@ class Hippo : public Window {
             return;
         }
         QScreen *screen = windowHandle() ? windowHandle()->screen() : QGuiApplication::primaryScreen();
+        auto openBuiltIn = [this, screen] {
+            visualizerWindow = new VisualizerWindow(
+                visualizerSettings, screen,
+                [this] { return audio.takeVisualizerPcm(); },
+                [this] { return visualizerLabel(); },
+                [this] { audio.pause(); },
+                [this](int effect) {
+                    visualizerSettings.effect = effect;
+                    settings.setValue("visualEffect", effect);
+                });
+            visualizerWindow->showFullScreen();
+        };
 #ifdef WITH_PROJECTM
         if (visualizerSettings.engine == 1) {
+            auto fallback = [this, openBuiltIn] {
+                if (!visualizerWindow)
+                    return;
+                visualizerSettings.engine = 0;
+                settings.setValue("visualEngine", 0);
+                settings.setValue("visualEngineVersion", 1);
+                searchStatus = "projectM could not start; using the built-in demoscene visualizer";
+                visualizerWindow->close();
+                visualizerWindow = nullptr;
+                QTimer::singleShot(0, this, openBuiltIn);
+            };
             auto *projectm = new ProjectMVisualizerWindow(
                 visualizerSettings, screen,
                 [this] { return audio.takeVisualizerPcm(); },
@@ -5142,25 +5198,14 @@ class Hippo : public Window {
                 [this](QString preset) {
                     visualizerSettings.preset = preset;
                     settings.setValue("visualProjectMPreset", preset);
-                });
+                },
+                fallback);
             visualizerWindow = projectm;
             projectm->showFullScreen();
             return;
         }
-#else
-        if (visualizerSettings.engine == 1)
-            searchStatus = "projectM support is not built in; using the built-in demoscene visualizer";
 #endif
-        visualizerWindow = new VisualizerWindow(
-            visualizerSettings, screen,
-            [this] { return audio.takeVisualizerPcm(); },
-            [this] { return visualizerLabel(); },
-            [this] { audio.pause(); },
-            [this](int effect) {
-                visualizerSettings.effect = effect;
-                settings.setValue("visualEffect", effect);
-            });
-        visualizerWindow->showFullScreen();
+        openBuiltIn();
     }
     void applyWindowshade(bool enabled) {
         windowshade = enabled;
@@ -6089,7 +6134,13 @@ class Hippo : public Window {
         modlandFormats =
             settings.value("modlandFormats", int(Modland::AllFormats)).toInt() & Modland::AllFormats;
         folderDividerColor = qBound(0, settings.value("folderDividerColor", 0).toInt(), 3);
-        visualizerSettings.engine = qBound(0, settings.value("visualEngine", 0).toInt(), 1);
+        if (!settings.contains("visualEngineVersion")) {
+            visualizerSettings.engine = 1;
+            settings.setValue("visualEngine", 1);
+            settings.setValue("visualEngineVersion", 1);
+        } else {
+            visualizerSettings.engine = qBound(0, settings.value("visualEngine", 1).toInt(), 1);
+        }
         visualizerSettings.effect = qBound(0, settings.value("visualEffect", 0).toInt(), 6);
         visualizerSettings.overlay = qBound(0, settings.value("visualOverlay", 0).toInt(), 2);
         visualizerSettings.interval = qBound(1, settings.value("visualInterval", 15).toInt(), 600);
@@ -6250,6 +6301,7 @@ class Hippo : public Window {
         settings.setValue("modlandFormats", modlandFormats);
         settings.setValue("folderDividerColor", folderDividerColor);
         settings.setValue("visualEngine", visualizerSettings.engine);
+        settings.setValue("visualEngineVersion", 1);
         settings.setValue("visualEffect", visualizerSettings.effect);
         settings.setValue("visualOverlay", visualizerSettings.overlay);
         settings.setValue("visualInterval", visualizerSettings.interval);

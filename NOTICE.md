@@ -36,6 +36,10 @@ NSF, NSFE, SPC, GBS, VGM, AY, SAP, KSS, GYM and HES playback uses [Game Music Em
 
 SID playback uses [libsidplayfp](https://github.com/libsidplayfp/libsidplayfp) with its reSIDfp emulation engine, automatically falling back to the lower-CPU reSID fast emulation on slower hardware when available, Copyright © libsidplayfp contributors, under the GNU General Public License v2.0 or later. SID playback is optional at build time and is included in the release packages.
 
+## Full-screen projectM visualiser
+
+The bundled full-screen MilkDrop visualiser uses [libprojectM](https://github.com/projectM-visualizer/projectm) 4, Copyright © projectM contributors, under the GNU Lesser General Public License v2.1 or later. Its license texts are [assets/projectM-LICENSE.txt](assets/projectM-LICENSE.txt) and [assets/projectM-COPYING.txt](assets/projectM-COPYING.txt). Release packages also include the projectM classic preset collection and MilkDrop texture pack from the projectM Visualizer project; individual presets and textures retain the terms stated in those packs.
+
 ## Archive and compression support
 
 Modland catalogue indexing uses [libarchive](https://www.libarchive.org/), Copyright © libarchive contributors, under the BSD 2-Clause license, and [zlib](https://zlib.net/), Copyright © zlib contributors, under the zlib License.
@@ -46,4 +50,4 @@ Radio search uses the public-domain [Radio Browser](https://www.radio-browser.in
 
 ## Bundled libraries
 
-Qt 6, FFmpeg, libarchive, zlib, libopenmpt, Game Music Emu and libsidplayfp are linked at build time and keep their own licenses. Release packages bundle their runtime libraries alongside HippoPlayer; the corresponding license texts are available from those projects. The embedded Furnace engine is built from the bundled submodule and its sources are part of this repository.
+Qt 6, FFmpeg, libarchive, zlib, libopenmpt, Game Music Emu, libsidplayfp and libprojectM are linked at build time and keep their own licenses. Release packages bundle their runtime libraries alongside HippoPlayer; the corresponding license texts are available from those projects. The embedded Furnace engine is built from the bundled submodule and its sources are part of this repository.

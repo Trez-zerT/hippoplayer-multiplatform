@@ -40,6 +40,9 @@ if [ -d "$APP/licenses" ]; then
     mv "$APP/licenses/"* "$DIST/licenses/" 2>/dev/null || true
     rmdir "$APP/licenses"
 fi
+if [ -d "$APP/visualizers" ]; then
+    mv "$APP/visualizers" "$DIST/resources/visualizers"
+fi
 
 "$WINDEPLOYQT" --release --no-translations --compiler-runtime \
     --dir "$APP" "$APP/HippoPlayer.exe"

@@ -4,7 +4,7 @@ A desktop recreation of K-P Koljonen’s [HippoPlayer](https://github.com/koobo/
 
 ![HippoPlayer](assets/player.png)
 
-Play MOD, XM, S3M, IT, Oktalyzer, OctaMED, C64 Sidplayer, DefleMask DMF, FamiTracker FTM, Furnace modules, MP3, Ogg Vorbis, AAC, FLAC, Opus and more. Search Modland, Radio Browser and curated country/genre playlists, Archive.org audio and local HVSC; stream directly from network shares, save smart playlists and Archive.org downloads, and watch tracker patterns or the brown-noise-weighted spectrum as music plays.
+Play MOD, XM, S3M, IT, Oktalyzer, OctaMED, C64 Sidplayer, DefleMask DMF, FamiTracker FTM, Furnace modules, MP3, Ogg Vorbis, AAC, FLAC, Opus and more. Search Modland, Radio Browser and curated country/genre playlists, Archive.org audio and local HVSC; stream directly from network shares, save smart playlists and Archive.org downloads, and watch tracker patterns, the brown-noise-weighted spectrum or the bundled projectM full-screen visualiser (with the built-in Amiga-style visualiser as fallback) as music plays.
 
 **Codec credits:** modern audio formats (MP3, AAC/M4A, FLAC, Ogg Vorbis, Opus, WAV and others) are decoded by [Qt Multimedia](https://doc.qt.io/qt-6/qtmultimedia-index.html) using its [FFmpeg](https://ffmpeg.org/) backend. Tracker modules use [libopenmpt](https://lib.openmpt.org/), console chiptunes use [Game Music Emu](https://github.com/libgme/game-music-emu), SID tunes use [libsidplayfp](https://github.com/libsidplayfp/libsidplayfp) with reSIDfp (automatically falling back to lower-CPU reSID on slow hardware), and DMF/FTM/FUR files use the embedded [Furnace](https://github.com/tildearrow/furnace) engine. See [NOTICE.md](NOTICE.md) and the [guide’s credits](GUIDE.md#credits) for license details.
 

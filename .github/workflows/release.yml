@@ -22,7 +22,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libarchive-dev zlib1g-dev libopenmpt-dev libgme-dev \
-            libwayland-client0 libwayland-egl1 libwayland-cursor0
+            libgl1-mesa-dev libx11-dev libwayland-client0 libwayland-egl1 libwayland-cursor0
       - name: Build libsidplayfp
         # Ubuntu 22.04 ships libsidplayfp 2.3, older than the 2.15 mixer API.
         # Building the 2.16.1 release here keeps the AppImage compatible with
@@ -38,6 +38,8 @@ jobs:
           make -j"$(nproc)"
           sudo make install
           sudo ldconfig
+      - name: Build projectM and presets
+        run: bash packaging/projectm/build-projectm.sh "$PWD/build/projectm-deps" "$PWD/build/projectm-data"
       - name: Install Qt
         uses: jurplel/install-qt-action@v4
         with:
@@ -48,7 +50,7 @@ jobs:
       - name: Configure and build
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR;/usr/local"
+            -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR;/usr/local;$PWD/build/projectm-deps"
           cmake --build build --parallel
       - name: Build AppImage
         env:
@@ -88,10 +90,12 @@ jobs:
           cache-key-prefix: qt-6.8.3-macos-${{ matrix.label }}
       - name: Build static dependencies
         run: bash packaging/macos/build-deps.sh
+      - name: Build projectM and presets
+        run: bash packaging/projectm/build-projectm.sh "$PWD/build/projectm-deps" "$PWD/build/projectm-data"
       - name: Configure and build
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR;$PWD/build/macos-deps"
+            -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR;$PWD/build/macos-deps;$PWD/build/projectm-deps"
           cmake --build build --parallel
       - name: Package DMG
         run: bash packaging/macos/package.sh build
@@ -127,11 +131,14 @@ jobs:
             mingw-w64-ucrt-x86_64-libopenmpt
             mingw-w64-ucrt-x86_64-libgme
             mingw-w64-ucrt-x86_64-libsidplayfp
+            mingw-w64-ucrt-x86_64-libprojectm
             mingw-w64-ucrt-x86_64-zlib
       - name: Fetch Furnace engine
         run: |
           git submodule update --init --depth 1 third_party/furnace
           git -C third_party/furnace submodule update --init --depth 1 extern/fmt extern/adpcm
+      - name: Fetch projectM presets
+        run: bash packaging/projectm/fetch-presets.sh "$PWD/build/projectm-data" "$PWD/build/projectm-work"
       - name: Configure and build
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
