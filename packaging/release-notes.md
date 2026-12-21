@@ -3,8 +3,7 @@
 - **projectM 4 is now bundled and ready to run in every build**, including its classic MilkDrop preset collection and texture pack. It is the default full-screen visualiser (key **5**); the built-in Amiga-style visualiser remains available as the fallback and as a selectable engine in **Preferences → Visual**.
 - If projectM cannot start (for example, unavailable OpenGL support or missing presets), HippoPlayer automatically switches to the built-in visualiser and remembers that choice.
 - Added the projectM runtime and preset packs to the Linux AppImage, macOS DMGs and Windows portable ZIP packaging, plus the upstream license notices.
-- Fixed black projectM output on macOS by requesting an OpenGL 4.1 Core context, rendering into Qt's actual default framebuffer, and keeping projectM's final composite pass in the host-bound framebuffer. If the OpenGL framebuffer is unavailable, projectM falls back to the built-in visualiser instead of showing a black screen.
-- Fixed projectM rendering only a corner of the screen on HiDPI and ultrawide displays by using Qt's actual OpenGL viewport size and keeping the native projectM surface matched to the full-screen window.
+- Visualiser status: on **Linux**, both the built-in visualiser and projectM are known to work. On **macOS**, only the built-in visualiser is known to work; projectM rendering on macOS is still unresolved, so select **Built-in** under **Preferences → Visual** if needed. On **Windows**, the visualisers have not yet been tested.
 
 ## What's new in 1.1.0
 
