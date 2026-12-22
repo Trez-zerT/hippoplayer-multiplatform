@@ -6,10 +6,11 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
-      alternate_arm64:
-        description: Test only Apple Silicon on macOS 26 when macOS 15 runners are unavailable
-        type: boolean
-        default: false
+      targets:
+        description: Test all platforms, retry Apple Silicon, or build an ARM64 DMG on Intel
+        type: choice
+        options: [all, arm64-macos-26, arm64-cross]
+        default: all
 
 permissions:
   contents: write
@@ -19,7 +20,7 @@ env:
 
 jobs:
   linux-appimage:
-    if: ${{ !inputs.alternate_arm64 }}
+    if: github.event_name == 'push' || inputs.targets == 'all'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -90,8 +91,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        label: ${{ fromJSON(inputs.alternate_arm64 && '["macOS-arm64"]' || '["macOS-arm64","macOS-x86_64"]') }}
-    runs-on: ${{ inputs.alternate_arm64 && 'macos-26' || matrix.label == 'macOS-arm64' && 'macos-15' || 'macos-15-intel' }}
+        label: ${{ fromJSON(startsWith(inputs.targets, 'arm64-') && '["macOS-arm64"]' || '["macOS-arm64","macOS-x86_64"]') }}
+    runs-on: ${{ inputs.targets == 'arm64-cross' && 'macos-15-intel' || inputs.targets == 'arm64-macos-26' && 'macos-26' || matrix.label == 'macOS-arm64' && 'macos-15' || 'macos-15-intel' }}
+    env:
+      MACOS_ARCH: ${{ matrix.label == 'macOS-arm64' && 'arm64' || 'x86_64' }}
     steps:
       - uses: actions/checkout@v4
       - name: Fetch Furnace engine
@@ -113,6 +116,7 @@ jobs:
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DHIPPO_PROJECTM_SMOKE="$GRAPHICS_CHECK" \
+            -DCMAKE_OSX_ARCHITECTURES="$MACOS_ARCH" \
             -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR;$PWD/build/macos-deps;$PWD/build/projectm-deps"
           cmake --build build --parallel
       - name: Package DMG
@@ -124,17 +128,17 @@ jobs:
           path: build/HippoPlayer-*-macOS-*.dmg
           if-no-files-found: error
       - name: Test bundled projectM
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && inputs.targets != 'arm64-cross'
         timeout-minutes: 3
         run: bash packaging/projectm/smoke.sh
       - uses: actions/upload-artifact@v4
-        if: always() && github.event_name == 'workflow_dispatch'
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.targets != 'arm64-cross'
         with:
           name: projectM-${{ matrix.label }}
           path: build/graphics/
 
   windows:
-    if: ${{ !inputs.alternate_arm64 }}
+    if: github.event_name == 'push' || inputs.targets == 'all'
     runs-on: windows-2022
     defaults:
       run:

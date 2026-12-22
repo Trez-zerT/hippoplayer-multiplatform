@@ -65,11 +65,14 @@ fi
 codesign --force --deep --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 
-case "$(uname -m)" in
-    arm64) ARCH_LABEL="arm64" ;;
-    x86_64) ARCH_LABEL="x86_64" ;;
-    *) ARCH_LABEL="$(uname -m)" ;;
-esac
+ARCH_LABEL="${MACOS_ARCH:-$(uname -m)}"
+lipo "$APP/Contents/MacOS/HippoPlayer" -verify_arch "$ARCH_LABEL"
+while IFS= read -r -d '' binary; do
+    if file -b "$binary" | grep -q 'Mach-O'; then
+        lipo "$binary" -verify_arch "$ARCH_LABEL"
+    fi
+done < <(find "$APP/Contents/Frameworks" "$APP/Contents/PlugIns" -type f -print0)
+echo "Verified $ARCH_LABEL executable, frameworks and plugins"
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
@@ -91,6 +94,11 @@ done
 
 # Verify the bundled executable loads its libraries and starts without
 # inheriting Qt or library paths from the build machine.
-env -u DYLD_LIBRARY_PATH -u DYLD_FRAMEWORK_PATH -u QT_PLUGIN_PATH \
-    "$APP/Contents/MacOS/HippoPlayer" --version
+if [ "$ARCH_LABEL" = "$(uname -m)" ]; then
+    env -u DYLD_LIBRARY_PATH -u DYLD_FRAMEWORK_PATH -u QT_PLUGIN_PATH \
+        "$APP/Contents/MacOS/HippoPlayer" --version
+else
+    echo "Cross-built $ARCH_LABEL on $(uname -m); runtime testing requires the target Mac."
+fi
+shasum -a 256 "$OUTPUT"
 echo "Created $OUTPUT"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the non-Qt support libraries for the current macOS architecture.
+# Build the non-Qt support libraries for the requested macOS architecture.
 # libarchive, libopenmpt and Game Music Emu are static. libsidplayfp is a local
 # shared dylib so its reSIDfp symbols do not collide with the copy embedded in
 # Furnace when linking; macdeployqt bundles it into HippoPlayer.app. Building
@@ -94,10 +94,18 @@ rm -rf "$WORK/build-gme"
 "$CMAKE" --build "$WORK/build-gme" --parallel "$JOBS"
 "$CMAKE" --install "$WORK/build-gme"
 
+# CMake uses CMAKE_OSX_ARCHITECTURES above. Autoconf needs both a target
+# compiler and distinct build/host triples to avoid running ARM probes on Intel.
+configure_args=(--prefix="$PREFIX" --libdir="$PREFIX/lib")
+if [ "$ARCH" != "$(uname -m)" ]; then
+    export CC="clang -arch $ARCH" CXX="clang++ -arch $ARCH"
+    configure_args+=(--build="$(uname -m)-apple-darwin" --host="${ARCH/arm64/aarch64}-apple-darwin")
+fi
+
 echo "Building static libopenmpt $OPENMPT_VERSION ($ARCH)..."
 (
     cd "$OPENMPT_SRC"
-    ./configure --prefix="$PREFIX" --libdir="$PREFIX/lib" \
+    ./configure "${configure_args[@]}" \
         --disable-shared --enable-static --disable-dependency-tracking \
         --disable-openmpt123 --disable-examples --disable-tests \
         --without-zlib --without-mpg123 --without-ogg --without-vorbis \
@@ -110,7 +118,7 @@ echo "Building static libopenmpt $OPENMPT_VERSION ($ARCH)..."
 echo "Building shared libsidplayfp $SIDPLAYFP_VERSION ($ARCH)..."
 (
     cd "$SIDPLAYFP_SRC"
-    ./configure --prefix="$PREFIX" --libdir="$PREFIX/lib" \
+    ./configure "${configure_args[@]}" \
         --enable-shared --disable-static --disable-dependency-tracking \
         --without-gcrypt --without-exsid --without-usbsid
     make -j"$JOBS"
