@@ -44,6 +44,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libarchive-dev zlib1g-dev libopenmpt-dev libgme-dev \
+            libgstreamer-plugins-bad1.0-0 \
             libgl1-mesa-dev libx11-dev libwayland-client0 libwayland-egl1 libwayland-cursor0
       - name: Build libsidplayfp
         # Ubuntu 22.04 ships libsidplayfp 2.3, older than the 2.15 mixer API.
