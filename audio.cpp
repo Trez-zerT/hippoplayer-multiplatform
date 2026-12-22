@@ -20,6 +20,7 @@
  * the MIT notice in assets/LICENSE.md.
  */
 #include "audio.h"
+#include "projectm_debug.h"
 #include <QFileInfo>
 #include <QMediaMetaData>
 #include <QMediaDevices>
@@ -886,9 +887,20 @@ Audio::Audio() {
     auto tap = new QAudioBufferOutput(format, this);
     player.setAudioOutput(&output);
     player.setAudioBufferOutput(tap);
-    connect(tap, &QAudioBufferOutput::audioBufferReceived, this, [this](const QAudioBuffer &buf) {
-        if (!custom && buf.isValid())
-            samples(buf.constData<short>(), buf.sampleCount());
+    connect(tap, &QAudioBufferOutput::audioBufferReceived, this,
+            [this, lastFormat = QAudioFormat()](const QAudioBuffer &buf) mutable {
+        if (custom || !buf.isValid())
+            return;
+        const auto actual = buf.format();
+        if (projectMDebug() && actual != lastFormat) {
+            lastFormat = actual;
+            projectMLog(QString("Qt media: %1 Hz, channels=%2, sampleFormat=%3")
+                        .arg(actual.sampleRate()).arg(actual.channelCount()).arg(int(actual.sampleFormat())));
+        }
+        if (actual.channelCount() != 2 || actual.sampleFormat() != QAudioFormat::Int16 ||
+            actual.sampleRate() <= 0)
+            return;
+        samples(buf.constData<short>(), buf.sampleCount());
     });
     connect(&player, &QMediaPlayer::positionChanged, this, [this](qint64 p) {
         if (custom)
@@ -1069,7 +1081,11 @@ void Audio::appendVisualizerPcm(const short *samples, int count) {
     if (!samples || count <= 0)
         return;
     std::lock_guard<std::mutex> lock(visualizerMutex);
-    const int maxBytes = 48000 * 2 * 2 * 2; // about two seconds of stereo int16
+    const int maxBytes = 8192 * 4; // recent stereo frames for scopes and projectM
+    if (count > maxBytes / 2) {
+        samples += count - maxBytes / 2;
+        count = maxBytes / 2;
+    }
     visualizerPcm.append(reinterpret_cast<const char *>(samples),
                          count * int(sizeof(short)));
     if (visualizerPcm.size() > maxBytes)
@@ -1542,14 +1558,17 @@ void Audio::seek(qint64 ms) {
         if (worker && audioThread.isRunning())
             QMetaObject::invokeMethod(worker, [this, ms, &actual] { actual = worker->seek(ms); },
                                       Qt::BlockingQueuedConnection);
-        if (actual >= 0)
+        if (actual >= 0) {
             position = actual;
+            takeVisualizerPcm();
+        }
         return;
     }
     // setPosition can synchronously emit positionChanged. Rebase first so
     // skipped time is never treated as playback progress.
     position = ms;
     player.setPosition(ms);
+    takeVisualizerPcm();
 }
 
 void Audio::pause() {

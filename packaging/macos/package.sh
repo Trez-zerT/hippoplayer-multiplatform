@@ -25,9 +25,26 @@ if [ ! -x "$MACDEPLOYQT" ]; then
 fi
 
 # Copy Qt frameworks, platform/image/multimedia plugins, Qt's bundled FFmpeg
-# dylibs and the locally built libsidplayfp dylib into the bundle. The other
+# dylibs and the locally built libsidplayfp and projectM dylibs. The other
 # third-party support libraries are static.
 "$MACDEPLOYQT" "$APP" -always-overwrite -verbose=1
+
+# macdeployqt rewrites install names. Compare Mach-O UUIDs, not file hashes,
+# to verify the deployed dylib came from the patched dependency build.
+PM_SOURCE="$(sed -n 's/^PROJECTM4:FILEPATH=//p' "$BUILD_DIR/CMakeCache.txt")"
+PM_BUNDLED="$(find "$APP/Contents/Frameworks" -type f -name 'libprojectM-4*.dylib' -print -quit)"
+if [[ "$PM_SOURCE" != "$BUILD_DIR"/projectm-deps/lib/* || -z "$PM_BUNDLED" ]]; then
+    echo "Expected bundled projectM from build/projectm-deps, got '$PM_SOURCE' / '$PM_BUNDLED'" >&2
+    exit 1
+fi
+otool -L "$APP/Contents/MacOS/HippoPlayer" | grep 'libprojectM-4'
+SOURCE_UUID="$(dwarfdump --uuid "$PM_SOURCE" | awk '{print $2}')"
+BUNDLE_UUID="$(dwarfdump --uuid "$PM_BUNDLED" | awk '{print $2}')"
+if [[ -z "$SOURCE_UUID" || "$SOURCE_UUID" != "$BUNDLE_UUID" ]]; then
+    echo "Deployed projectM does not match the patched build" >&2
+    exit 1
+fi
+echo "Verified bundled projectM: $PM_BUNDLED ($BUNDLE_UUID)"
 
 # Fail if any Mach-O file still points at a non-system path outside the bundle.
 STRAY="$(find "$APP" -type f -print0 | while IFS= read -r -d '' file; do
@@ -48,11 +65,14 @@ fi
 codesign --force --deep --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 
-case "$(uname -m)" in
-    arm64) ARCH_LABEL="arm64" ;;
-    x86_64) ARCH_LABEL="x86_64" ;;
-    *) ARCH_LABEL="$(uname -m)" ;;
-esac
+ARCH_LABEL="${MACOS_ARCH:-$(uname -m)}"
+lipo "$APP/Contents/MacOS/HippoPlayer" -verify_arch "$ARCH_LABEL"
+while IFS= read -r -d '' binary; do
+    if file -b "$binary" | grep -q 'Mach-O'; then
+        lipo "$binary" -verify_arch "$ARCH_LABEL"
+    fi
+done < <(find "$APP/Contents/Frameworks" "$APP/Contents/PlugIns" -type f -print0)
+echo "Verified $ARCH_LABEL executable, frameworks and plugins"
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
@@ -74,6 +94,11 @@ done
 
 # Verify the bundled executable loads its libraries and starts without
 # inheriting Qt or library paths from the build machine.
-env -u DYLD_LIBRARY_PATH -u DYLD_FRAMEWORK_PATH -u QT_PLUGIN_PATH \
-    "$APP/Contents/MacOS/HippoPlayer" --version
+if [ "$ARCH_LABEL" = "$(uname -m)" ]; then
+    env -u DYLD_LIBRARY_PATH -u DYLD_FRAMEWORK_PATH -u QT_PLUGIN_PATH \
+        "$APP/Contents/MacOS/HippoPlayer" --version
+else
+    echo "Cross-built $ARCH_LABEL on $(uname -m); runtime testing requires the target Mac."
+fi
+shasum -a 256 "$OUTPUT"
 echo "Created $OUTPUT"

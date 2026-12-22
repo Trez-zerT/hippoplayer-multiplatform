@@ -111,6 +111,18 @@ HippoPlayer sends **Now Playing** for tracks longer than 30 seconds with a known
 
 This works for ordinary audio files such as MP3, AAC/M4A, FLAC, Ogg and Opus. Live radio, tracker modules and chiptunes are excluded. Check the Scrobble tab for submission status. Failed submissions aren't queued for later.
 
+### Troubleshooting projectM
+
+If a preset fails to load, HippoPlayer tries up to two more. If projectM cannot start or render, the built-in visualiser opens for that session. Your engine preference is retained, so pressing **5** again after closing the visualiser retries projectM. If a previous version saved **Built-in** after a failure, select **projectM** in **Visual** first.
+
+For diagnostics, quit HippoPlayer, set `HIPPO_PROJECTM_DEBUG=1` in the environment and start it again. Play a track, press **5** and let it run for a few seconds. The `projectm.log` file includes preset paths, graphics and library details, frame statistics and audio levels. On macOS, diagnostic mode limits readback to 1280×720 at about 30 fps. Unset the variable and restart to return to normal rendering.
+
+Default log directories:
+
+- Linux: `~/.local/share/HippoPlayer/HippoPlayer/`
+- macOS: `~/Library/Application Support/HippoPlayer/HippoPlayer/`
+- Windows: `%LOCALAPPDATA%\HippoPlayer\HippoPlayer\`
+
 ### Online search
 
 **Ctrl+S** opens the source selector for **Modland**, **Radio**, **Archive.org audio** and **HVSC (local)**. The last source is remembered.

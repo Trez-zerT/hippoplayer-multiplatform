@@ -1887,31 +1887,16 @@ class VisualizerWindow : public QWidget {
 #include <QOffscreenSurface>
 #include <QOpenGLFramebufferObject>
 #include <QSurfaceFormat>
-#include <projectM-4/audio.h>
-#include <projectM-4/core.h>
-#include <projectM-4/callbacks.h>
-#include <projectM-4/parameters.h>
-#include <projectM-4/render_opengl.h>
-#ifdef Q_OS_WIN
-// Avoid pulling GL/glew.h after Qt's OpenGL headers (which typedef the same
-// extension entry points). Only the two GLEW symbols we call are needed.
-extern "C" {
-unsigned int glewInit(void);
-extern unsigned char glewExperimental;
-}
-#endif
+#include "projectm_renderer.h"
 
 class ProjectMGlVisualizerWindow : public QWidget {
     class GlWidget : public QOpenGLWindow {
       public:
         std::function<void(QKeyEvent *)> keyHandler;
       private:
-        projectm_handle pm = nullptr;
-        QString presetsDir, dataDir;
-        QStringList presetFiles;
-        int presetIndex = 0;
-        QElapsedTimer presetClock;
-        std::vector<std::string> texturePathStorage;
+        ProjectMRenderer renderer;
+        QSurfaceFormat requested;
+        QMetaObject::Connection cleanup;
         std::function<QByteArray()> takePcm;
         std::function<QString()> nowPlaying;
         std::function<void(QString)> presetRemembered;
@@ -1924,11 +1909,7 @@ class ProjectMGlVisualizerWindow : public QWidget {
         QString noticeText;
         QElapsedTimer noticeClock;
         std::function<void()> failureHandler;
-        QByteArray remainder;
-        bool presetLocked = false;
-        bool ready = false;
         bool failureNotified = false;
-        int lastW = 0, lastH = 0;
 
       public:
         explicit GlWidget(QWidget *parent, std::function<QByteArray()> pcm,
@@ -1951,16 +1932,21 @@ class ProjectMGlVisualizerWindow : public QWidget {
             fmt.setDepthBufferSize(24);
             fmt.setStencilBufferSize(8);
             fmt.setSwapBehavior(QSurfaceFormat::DoubleBuffer);
+            requested = fmt;
             setFormat(fmt);
         }
-        ~GlWidget() override {
-            makeCurrent();
-            if (pm)
-                projectm_destroy(pm);
-            pm = nullptr;
-            doneCurrent();
+        void releaseRenderer() {
+            disconnect(cleanup);
+            if (!renderer.active())
+                return;
+            if (context() && context()->isValid())
+                makeCurrent();
+            renderer.release();
+            if (context() && QOpenGLContext::currentContext() == context())
+                doneCurrent();
         }
-        bool projectMReady() const { return ready; }
+        ~GlWidget() override { releaseRenderer(); }
+        bool projectMReady() const { return renderer.ready && !failureNotified; }
         void setFailureHandler(std::function<void()> handler) {
             failureHandler = std::move(handler);
         }
@@ -1968,6 +1954,7 @@ class ProjectMGlVisualizerWindow : public QWidget {
             if (failureNotified)
                 return;
             failureNotified = true;
+            projectMLog("Window initialization or rendering failed");
             auto handler = failureHandler;
             if (handler)
                 QTimer::singleShot(0, this, [handler] { handler(); });
@@ -1977,119 +1964,19 @@ class ProjectMGlVisualizerWindow : public QWidget {
             noticeClock.restart();
         }
         void lockPreset() {
-            if (presetFiles.isEmpty()) {
-                notifyFailure();
-                return;
-            }
-            presetLocked = true;
-            if (presetRemembered)
-                presetRemembered(presetFiles.at(presetIndex));
+            renderer.lock(presetRemembered);
             showNotice("Locked: " + presetName());
         }
-        bool isPresetLocked() const { return presetLocked; }
-        QString presetName() const {
-            return presetFiles.isEmpty() ? QString() : QFileInfo(presetFiles.at(presetIndex)).completeBaseName();
-        }
-        void loadPresetIndex(int index) {
-            if (!pm || presetFiles.isEmpty())
-                return;
-            presetIndex = (index % presetFiles.size() + presetFiles.size()) % presetFiles.size();
-            projectm_load_preset_file(pm, presetFiles.at(presetIndex).toUtf8().constData(), false);
-            presetClock.restart();
-        }
-        QString nextPreset(int delta, bool remember = false) {
-            if (!pm || presetFiles.isEmpty())
-                return {};
-            if (delta == 0)
-                loadPresetIndex(QRandomGenerator::global()->bounded(presetFiles.size()));
-            else
-                loadPresetIndex(presetIndex + (delta > 0 ? 1 : -1));
-            if (remember && presetRemembered)
-                presetRemembered(presetFiles.at(presetIndex));
-            return presetName();
-        }
-        void syncViewport(int pw, int ph) {
-            if (!pm)
-                return;
-            pw = std::max(1, pw);
-            ph = std::max(1, ph);
-            if (pw != lastW || ph != lastH) {
-                lastW = pw;
-                lastH = ph;
-                projectm_set_window_size(pm, size_t(pw), size_t(ph));
-            }
-        }
+        bool isPresetLocked() const { return renderer.locked; }
+        QString presetName() const { return renderer.name(); }
+        void loadPresetIndex(int index) { renderer.select(index); }
+        void nextPreset(int delta) { renderer.next(delta); }
         void initializeGL() override {
-#ifdef Q_OS_WIN
-            glewExperimental = 1;
-            if (glewInit() != 0) {
+            cleanup = connect(context(), &QOpenGLContext::aboutToBeDestroyed,
+                              this, &GlWidget::releaseRenderer, Qt::DirectConnection);
+            if (!renderer.initialize(context(), requested, size() * devicePixelRatio(),
+                                     projectMPresetCandidates(), preferredPreset, 60))
                 notifyFailure();
-                return;
-            }
-            glGetError();
-#endif
-            presetsDir = dataDir = {};
-            for (const auto &candidate : projectMPresetCandidates()) {
-                if (QFileInfo::exists(candidate + "/presets")) {
-                    dataDir = candidate;
-                    presetsDir = candidate + "/presets";
-                    break;
-                }
-            }
-            if (dataDir.isEmpty()) {
-                notifyFailure();
-                return;
-            }
-            QDirIterator it(presetsDir, {"*.milk", "*.prjm"}, QDir::Files,
-                            QDirIterator::Subdirectories);
-            while (it.hasNext())
-                presetFiles << it.next();
-            presetFiles.sort(Qt::CaseInsensitive);
-            if (presetFiles.isEmpty())
-                return;
-            texturePathStorage.clear();
-            texturePathStorage.push_back(presetsDir.toStdString());
-            QDirIterator dirs(presetsDir, QDir::Dirs | QDir::NoDotAndDotDot,
-                              QDirIterator::Subdirectories);
-            while (dirs.hasNext())
-                texturePathStorage.push_back(dirs.next().toStdString());
-            std::vector<const char *> texturePaths;
-            for (const auto &path : texturePathStorage)
-                texturePaths.push_back(path.c_str());
-            const qreal dpr = devicePixelRatio();
-            lastW = std::max(1, int(std::lround(width() * dpr)));
-            lastH = std::max(1, int(std::lround(height() * dpr)));
-            pm = projectm_create();
-            if (!pm) {
-                notifyFailure();
-                return;
-            }
-            projectm_set_window_size(pm, size_t(lastW), size_t(lastH));
-            projectm_set_mesh_size(pm, 48, 36);
-            projectm_set_fps(pm, 60);
-            projectm_set_preset_duration(pm, 18.0);
-            projectm_set_aspect_correction(pm, true);
-            projectm_set_beat_sensitivity(pm, 1.2f);
-            projectm_set_texture_search_paths(pm, texturePaths.data(), texturePaths.size());
-            projectm_set_preset_switch_failed_event_callback(pm, [](const char *filename, const char *message, void *) {
-                std::fprintf(stderr, "projectM failed %s: %s\n", filename, message);
-            }, nullptr);
-            presetClock.start();
-            int start = -1;
-            if (!preferredPreset.isEmpty()) {
-                const QString wanted = QFileInfo(preferredPreset).fileName();
-                for (int i = 0; i < presetFiles.size(); ++i) {
-                    if (presetFiles.at(i) == preferredPreset ||
-                        QFileInfo(presetFiles.at(i)).fileName() == wanted) {
-                        start = i;
-                        break;
-                    }
-                }
-            }
-            if (start < 0)
-                start = QRandomGenerator::global()->bounded(presetFiles.size());
-            loadPresetIndex(start);
-            ready = true;
         }
         void resizeGL(int, int) override {}
         void keyPressEvent(QKeyEvent *e) override {
@@ -2099,49 +1986,19 @@ class ProjectMGlVisualizerWindow : public QWidget {
                 QOpenGLWindow::keyPressEvent(e);
         }
         void paintGL() override {
-            if (!pm)
+            if (failureNotified || !renderer.active())
                 return;
-            if (!presetLocked && presetClock.elapsed() > qint64(presetInterval) * 1000)
-                nextPreset(1, false);
-            const QByteArray chunk = takePcm();
-            if (!chunk.isEmpty()) {
-                if (!remainder.isEmpty())
-                    remainder.append(chunk);
-                else
-                    remainder = chunk;
-                const int frames = remainder.size() / 4;
-                if (frames > 0) {
-                    projectm_pcm_add_int16(
-                        pm, reinterpret_cast<const int16_t *>(remainder.constData()),
-                        size_t(frames), PROJECTM_STEREO);
-                    remainder.clear();
-                }
-            }
-            if (QOpenGLContext *ctx = QOpenGLContext::currentContext()) {
-                QOpenGLFunctions *f = ctx->functions();
-                f->glBindFramebuffer(GL_FRAMEBUFFER, ctx->defaultFramebufferObject());
-                if (f->glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-                    notifyFailure();
-                    return;
-                }
-            }
-            // Qt has already configured the viewport for this paint call in
-            // device pixels. Use that instead of guessing from the logical
-            // window size and devicePixelRatio, which can disagree on HiDPI
-            // and ultrawide displays.
-            GLint viewport[4] = {0, 0, 0, 0};
+            // Qt supplies the actual device-pixel viewport, including fractional scaling.
+            GLint viewport[4] = {};
             glGetIntegerv(GL_VIEWPORT, viewport);
-            if (viewport[2] > 0 && viewport[3] > 0)
-                syncViewport(viewport[2], viewport[3]);
-            glViewport(0, 0, lastW, lastH);
-            glDisable(GL_SCISSOR_TEST);
-            glDisable(GL_STENCIL_TEST);
-            glDisable(GL_BLEND);
-            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-            glDepthMask(GL_TRUE);
-            glClearColor(0, 0, 0, 1);
-            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-            projectm_opengl_render_frame(pm);
+            const QSize pixels(viewport[2], viewport[3]);
+            if (pixels.isEmpty())
+                return;
+            if (!renderer.render(defaultFramebufferObject(), size(), pixels, presetInterval,
+                                 presetRemembered, takePcm())) {
+                notifyFailure();
+                return;
+            }
             const QString text = nowPlaying ? nowPlaying() : QString();
             if (!text.isEmpty() && text != overlayText) {
                 overlayText = text;
@@ -2227,7 +2084,7 @@ class ProjectMGlVisualizerWindow : public QWidget {
         glContainer->setCursor(Qt::BlankCursor);
         gl->keyHandler = [this](QKeyEvent *e) { keyPressEvent(e); };
         gl->setFailureHandler([this] {
-            if (unavailable)
+            if (isVisible() && unavailable)
                 unavailable();
         });
         qApp->installEventFilter(this);
@@ -2242,6 +2099,7 @@ class ProjectMGlVisualizerWindow : public QWidget {
     }
     ~ProjectMGlVisualizerWindow() override { qApp->removeEventFilter(this); }
     bool projectMReady() const { return gl && gl->projectMReady(); }
+    QString presetName() const { return gl ? gl->presetName() : QString(); }
     QImage grabFrame() { return gl ? gl->grabFramebuffer() : QImage(); }
     QImage grabNativeFrame() {
         return gl && gl->screen() ? gl->screen()->grabWindow(gl->winId()).toImage() : QImage();
@@ -2258,11 +2116,12 @@ class ProjectMGlVisualizerWindow : public QWidget {
         cursor.hide();
         setFocus();
         QTimer::singleShot(4000, this, [this] {
-            if (!projectMReady() && unavailable)
-                unavailable();
+            if (isVisible() && !projectMReady())
+                gl->notifyFailure();
         });
     }
     void closeEvent(QCloseEvent *e) override {
+        timer.stop();
         cursor.restore();
         QWidget::closeEvent(e);
     }
@@ -2271,7 +2130,7 @@ class ProjectMGlVisualizerWindow : public QWidget {
         glContainer->setGeometry(rect());
     }
     bool handleKey(QKeyEvent *e) {
-        auto cyclePreset = [this](int delta) { gl->nextPreset(delta, true); };
+        auto cyclePreset = [this](int delta) { gl->nextPreset(delta); };
         if (e->key() == Qt::Key_Escape || e->key() == Qt::Key_5) {
             close();
         } else if (e->key() == Qt::Key_Right || e->key() == Qt::Key_PageDown ||
@@ -2311,7 +2170,7 @@ class ProjectMGlVisualizerWindow : public QWidget {
 };
 
 
-// macOS-safe projectM renderer: render into an offscreen QOpenGLContext/FBO,
+// macOS projectM renderer: render into an offscreen QOpenGLContext/FBO,
 // read the result back into a QImage, and present it in a raster QWidget.
 class ProjectMOffscreenVisualizerWindow : public QWidget {
     VisualizerSettings config;
@@ -2325,12 +2184,7 @@ class ProjectMOffscreenVisualizerWindow : public QWidget {
     QOpenGLContext *glContext = nullptr;
     QOffscreenSurface *glSurface = nullptr;
     QOpenGLFramebufferObject *fbo = nullptr;
-    projectm_handle pm = nullptr;
-    QString presetsDir, dataDir;
-    QStringList presetFiles;
-    int presetIndex = 0;
-    QElapsedTimer presetClock;
-    std::vector<std::string> texturePathStorage;
+    ProjectMRenderer renderer;
     QString preferredPreset;
     int presetInterval = 15;
     int overlayMode = 0;
@@ -2339,43 +2193,30 @@ class ProjectMOffscreenVisualizerWindow : public QWidget {
     bool overlayActive = false;
     QString noticeText;
     QElapsedTimer noticeClock;
-    QByteArray remainder;
     QImage frame;
-    bool presetLocked = false;
-    bool ready = false;
     bool failureNotified = false;
-    int lastW = 0, lastH = 0;
+
+    static bool reducedDebugMode() {
+        return projectMDebug() && !qEnvironmentVariableIntValue("HIPPO_PROJECTM_FULL_RATE");
+    }
+
+    QSize renderSize() const {
+        QSize pixels = size() * devicePixelRatio();
+        if (reducedDebugMode() && (pixels.width() > 1280 || pixels.height() > 720))
+            pixels.scale(1280, 720, Qt::KeepAspectRatio);
+        return pixels.expandedTo(QSize(1, 1));
+    }
 
     void notifyFailure() {
         if (failureNotified)
             return;
         failureNotified = true;
-        auto handler = unavailable;
-        if (handler)
-            QTimer::singleShot(0, this, [handler] { handler(); });
-    }
-    QString presetName() const {
-        return presetFiles.isEmpty()
-                   ? QString()
-                   : QFileInfo(presetFiles.at(presetIndex)).completeBaseName();
-    }
-    void loadPresetIndex(int index) {
-        if (!pm || presetFiles.isEmpty())
-            return;
-        presetIndex = (index % presetFiles.size() + presetFiles.size()) % presetFiles.size();
-        projectm_load_preset_file(pm, presetFiles.at(presetIndex).toUtf8().constData(), false);
-        presetClock.restart();
-    }
-    QString nextPreset(int delta, bool remember = false) {
-        if (!pm || presetFiles.isEmpty())
-            return {};
-        if (delta == 0)
-            loadPresetIndex(QRandomGenerator::global()->bounded(presetFiles.size()));
-        else
-            loadPresetIndex(presetIndex + (delta > 0 ? 1 : -1));
-        if (remember && presetRemembered)
-            presetRemembered(presetFiles.at(presetIndex));
-        return presetName();
+        timer.stop();
+        projectMLog("Offscreen initialization or rendering failed");
+        QTimer::singleShot(0, this, [this] {
+            if (isVisible() && unavailable)
+                unavailable();
+        });
     }
     void showNotice(const QString &text) {
         noticeText = text;
@@ -2383,46 +2224,10 @@ class ProjectMOffscreenVisualizerWindow : public QWidget {
         update();
     }
     void lockPreset() {
-        if (presetFiles.isEmpty())
-            return;
-        presetLocked = true;
-        if (presetRemembered)
-            presetRemembered(presetFiles.at(presetIndex));
-        showNotice("Locked: " + presetName());
+        renderer.lock(presetRemembered);
+        showNotice("Locked: " + renderer.name());
     }
-    bool isPresetLocked() const { return presetLocked; }
     void initialize() {
-        presetsDir = dataDir = {};
-        for (const auto &candidate : projectMPresetCandidates()) {
-            if (QFileInfo::exists(candidate + "/presets")) {
-                dataDir = candidate;
-                presetsDir = candidate + "/presets";
-                break;
-            }
-        }
-        if (dataDir.isEmpty()) {
-            notifyFailure();
-            return;
-        }
-        QDirIterator it(presetsDir, {"*.milk", "*.prjm"}, QDir::Files,
-                        QDirIterator::Subdirectories);
-        while (it.hasNext())
-            presetFiles << it.next();
-        presetFiles.sort(Qt::CaseInsensitive);
-        if (presetFiles.isEmpty()) {
-            notifyFailure();
-            return;
-        }
-        texturePathStorage.clear();
-        texturePathStorage.push_back(presetsDir.toStdString());
-        QDirIterator dirs(presetsDir, QDir::Dirs | QDir::NoDotAndDotDot,
-                          QDirIterator::Subdirectories);
-        while (dirs.hasNext())
-            texturePathStorage.push_back(dirs.next().toStdString());
-        std::vector<const char *> texturePaths;
-        for (const auto &path : texturePathStorage)
-            texturePaths.push_back(path.c_str());
-
         glContext = new QOpenGLContext(this);
         QSurfaceFormat fmt;
         fmt.setRenderableType(QSurfaceFormat::OpenGL);
@@ -2450,71 +2255,25 @@ class ProjectMOffscreenVisualizerWindow : public QWidget {
             notifyFailure();
             return;
         }
-#ifdef Q_OS_WIN
-        glewExperimental = 1;
-        if (glewInit() != 0) {
-            glContext->doneCurrent();
+        if (!renderer.initialize(glContext, fmt, renderSize(), projectMPresetCandidates(),
+                                 preferredPreset, reducedDebugMode() ? 30 : 60))
             notifyFailure();
-            return;
-        }
-        glGetError();
-#endif
-        pm = projectm_create();
-        if (!pm) {
-            glContext->doneCurrent();
-            notifyFailure();
-            return;
-        }
-        const qreal dpr = devicePixelRatio();
-        lastW = std::max(1, int(std::lround(width() * dpr)));
-        lastH = std::max(1, int(std::lround(height() * dpr)));
-        projectm_set_window_size(pm, size_t(lastW), size_t(lastH));
-        projectm_set_mesh_size(pm, 220, 125);
-        projectm_set_fps(pm, 60);
-        projectm_set_preset_duration(pm, 18.0);
-        projectm_set_aspect_correction(pm, true);
-        projectm_set_beat_sensitivity(pm, 1.2f);
-        projectm_set_texture_search_paths(pm, texturePaths.data(), texturePaths.size());
-        projectm_set_preset_switch_failed_event_callback(
-            pm,
-            [](const char *filename, const char *message, void *) {
-                std::fprintf(stderr, "projectM failed %s: %s\n", filename, message);
-            },
-            nullptr);
-        int start = -1;
-        if (!preferredPreset.isEmpty()) {
-            const QString wanted = QFileInfo(preferredPreset).fileName();
-            for (int i = 0; i < presetFiles.size(); ++i) {
-                if (presetFiles.at(i) == preferredPreset ||
-                    QFileInfo(presetFiles.at(i)).fileName() == wanted) {
-                    start = i;
-                    break;
-                }
-            }
-        }
-        if (start < 0)
-            start = QRandomGenerator::global()->bounded(presetFiles.size());
-        presetClock.start();
-        loadPresetIndex(start);
-        ready = true;
         glContext->doneCurrent();
     }
     void renderFrame() {
-        if (!pm || !glContext || !glSurface)
+        if (failureNotified || !renderer.active() || !glContext || !glSurface)
             return;
         if (!glContext->makeCurrent(glSurface)) {
             notifyFailure();
             return;
         }
-        const qreal dpr = devicePixelRatio();
-        const int rw = std::max(1, int(std::lround(width() * dpr)));
-        const int rh = std::max(1, int(std::lround(height() * dpr)));
-        if (!fbo || fbo->width() != rw || fbo->height() != rh) {
+        const QSize pixels = renderSize();
+        if (!fbo || fbo->size() != pixels) {
             delete fbo;
             QOpenGLFramebufferObjectFormat fmt;
             fmt.setAttachment(QOpenGLFramebufferObject::CombinedDepthStencil);
             fmt.setInternalTextureFormat(GL_RGBA8);
-            fbo = new QOpenGLFramebufferObject(rw, rh, fmt);
+            fbo = new QOpenGLFramebufferObject(pixels, fmt);
             if (!fbo->isValid()) {
                 delete fbo;
                 fbo = nullptr;
@@ -2522,42 +2281,21 @@ class ProjectMOffscreenVisualizerWindow : public QWidget {
                 notifyFailure();
                 return;
             }
-            lastW = rw;
-            lastH = rh;
-            projectm_set_window_size(pm, size_t(rw), size_t(rh));
         }
-        if (!presetLocked && presetClock.elapsed() > qint64(presetInterval) * 1000)
-            nextPreset(1, false);
-        const QByteArray chunk = takePcm ? takePcm() : QByteArray();
-        if (!chunk.isEmpty()) {
-            if (!remainder.isEmpty())
-                remainder.append(chunk);
-            else
-                remainder = chunk;
-            const int frames = remainder.size() / 4;
-            if (frames > 0) {
-                projectm_pcm_add_int16(pm,
-                                       reinterpret_cast<const int16_t *>(remainder.constData()),
-                                       size_t(frames), PROJECTM_STEREO);
-                remainder.clear();
-            }
-        }
-        fbo->bind();
-        glViewport(0, 0, rw, rh);
-        glDisable(GL_SCISSOR_TEST);
-        glDisable(GL_STENCIL_TEST);
-        glDisable(GL_BLEND);
-        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-        glDepthMask(GL_TRUE);
-        glClearColor(0, 0, 0, 1);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        projectm_opengl_render_frame(pm);
-        QImage raw(rw, rh, QImage::Format_RGBA8888);
-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glReadPixels(0, 0, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, raw.bits());
+        QImage raw(pixels, QImage::Format_RGBA8888);
+        const bool ok = renderer.render(fbo->handle(), size(), pixels, presetInterval,
+                                        presetRemembered, takePcm(), &raw);
         fbo->release();
         glContext->doneCurrent();
-        frame = raw.mirrored(false, true).convertToFormat(QImage::Format_RGB32);
+        if (!ok) {
+            notifyFailure();
+            return;
+        }
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
+        frame = std::move(raw).flipped(Qt::Vertical).convertToFormat(QImage::Format_RGB32);
+#else
+        frame = std::move(raw).mirrored(false, true).convertToFormat(QImage::Format_RGB32);
+#endif
 
         const QString text = nowPlaying ? nowPlaying() : QString();
         if (!text.isEmpty() && text != overlayText) {
@@ -2617,7 +2355,7 @@ class ProjectMOffscreenVisualizerWindow : public QWidget {
         }
     }
     bool handleKey(QKeyEvent *e) {
-        auto cyclePreset = [this](int delta) { nextPreset(delta, true); };
+        auto cyclePreset = [this](int delta) { renderer.next(delta); };
         if (e->key() == Qt::Key_Escape || e->key() == Qt::Key_5) {
             close();
         } else if (e->key() == Qt::Key_Right || e->key() == Qt::Key_PageDown ||
@@ -2629,10 +2367,10 @@ class ProjectMOffscreenVisualizerWindow : public QWidget {
         } else if (e->key() == Qt::Key_R) {
             cyclePreset(0);
         } else if (e->key() == Qt::Key_I) {
-            const QString name = presetName();
+            const QString name = renderer.name();
             showNotice(name.isEmpty() ? QString("Preset: (none)")
                                       : "Preset: " + name +
-                                            (presetLocked ? " (Locked)" : ""));
+                                             (renderer.locked ? " (Locked)" : ""));
         } else if (e->key() == Qt::Key_L) {
             lockPreset();
         } else if (e->key() == Qt::Key_Space && togglePause) {
@@ -2679,37 +2417,26 @@ class ProjectMOffscreenVisualizerWindow : public QWidget {
             renderFrame();
             update();
         });
-        timer.start(16);
+        if (!failureNotified)
+            timer.start(reducedDebugMode() ? 33 : 16);
     }
     ~ProjectMOffscreenVisualizerWindow() override {
+        timer.stop();
         qApp->removeEventFilter(this);
-        if (pm) {
-            if (glContext && glSurface && glContext->makeCurrent(glSurface)) {
-                projectm_destroy(pm);
-                glContext->doneCurrent();
-            } else {
-                projectm_destroy(pm);
-            }
-            pm = nullptr;
-        }
+        const bool current = glContext && glSurface && glContext->makeCurrent(glSurface);
+        renderer.release();
+        // Qt defers FBO resource deletion when its context isn't current.
         delete fbo;
-        fbo = nullptr;
+        if (current)
+            glContext->doneCurrent();
         delete glSurface;
-        glSurface = nullptr;
         delete glContext;
-        glContext = nullptr;
     }
-    bool projectMReady() const { return ready; }
+    bool projectMReady() const { return renderer.ready && !failureNotified; }
+    QString presetName() const { return renderer.name(); }
     QImage grabFrame() { return frame; }
     QImage grabNativeFrame() { return frame; }
-    void selectPresetIndex(int i) {
-        if (!glContext || !glSurface)
-            return;
-        if (glContext->makeCurrent(glSurface)) {
-            loadPresetIndex(i);
-            glContext->doneCurrent();
-        }
-    }
+    void selectPresetIndex(int i) { renderer.select(i); }
     void showEvent(QShowEvent *e) override {
         QWidget::showEvent(e);
         showFullScreen();
@@ -2717,6 +2444,7 @@ class ProjectMOffscreenVisualizerWindow : public QWidget {
         setFocus();
     }
     void closeEvent(QCloseEvent *e) override {
+        timer.stop();
         cursor.restore();
         QWidget::closeEvent(e);
     }
@@ -2726,6 +2454,9 @@ class ProjectMOffscreenVisualizerWindow : public QWidget {
 using ProjectMVisualizerWindow = ProjectMOffscreenVisualizerWindow;
 #else
 using ProjectMVisualizerWindow = ProjectMGlVisualizerWindow;
+#endif
+#ifdef HIPPO_PROJECTM_SMOKE
+#include "packaging/projectm/smoke.h"
 #endif
 #endif
 
@@ -5644,16 +5375,17 @@ class Hippo : public Window {
         };
 #ifdef WITH_PROJECTM
         if (visualizerSettings.engine == 1) {
+            audio.takeVisualizerPcm();
             auto fallback = [this, openBuiltIn] {
-                if (!visualizerWindow)
+                if (!visualizerWindow || !visualizerWindow->isVisible())
                     return;
-                visualizerSettings.engine = 0;
-                settings.setValue("visualEngine", 0);
-                settings.setValue("visualEngineVersion", 1);
                 searchStatus = "projectM could not start; using the built-in demoscene visualizer";
                 visualizerWindow->close();
                 visualizerWindow = nullptr;
-                QTimer::singleShot(0, this, openBuiltIn);
+                QTimer::singleShot(0, this, [this, openBuiltIn] {
+                    if (!visualizerWindow)
+                        openBuiltIn();
+                });
             };
             auto *projectm = new ProjectMVisualizerWindow(
                 visualizerSettings, screen,
@@ -7420,6 +7152,10 @@ int main(int argc, char **argv) {
     app.setOrganizationName("HippoPlayer");
     app.setApplicationName("HippoPlayer");
     app.setApplicationVersion(HIPPO_VERSION);
+#ifdef HIPPO_PROJECTM_SMOKE
+    if (app.arguments().value(1) == "--projectm-smoke")
+        return projectMSmoke(app);
+#endif
     QString lockDir = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
     if (lockDir.isEmpty())
         lockDir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);

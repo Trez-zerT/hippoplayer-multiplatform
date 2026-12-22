@@ -5,12 +5,22 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      targets:
+        description: Test all platforms, retry Apple Silicon, or build an ARM64 DMG on Intel
+        type: choice
+        options: [all, arm64-macos-26, arm64-cross]
+        default: all
 
 permissions:
   contents: write
 
+env:
+  GRAPHICS_CHECK: ${{ github.event_name == 'workflow_dispatch' && 'ON' || 'OFF' }}
+
 jobs:
   linux-appimage:
+    if: github.event_name == 'push' || inputs.targets == 'all'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -50,6 +60,7 @@ jobs:
       - name: Configure and build
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DHIPPO_PROJECTM_SMOKE="$GRAPHICS_CHECK" \
             -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR;/usr/local;$PWD/build/projectm-deps"
           cmake --build build --parallel
       - name: Build AppImage
@@ -64,17 +75,26 @@ jobs:
           name: HippoPlayer-linux-x86_64
           path: build/appimage/HippoPlayer-*-linux-x86_64.AppImage
           if-no-files-found: error
+      - name: Test packaged projectM under Xvfb
+        if: github.event_name == 'workflow_dispatch'
+        timeout-minutes: 5
+        run: |
+          sudo apt-get install -y xvfb xauth libgl1-mesa-dri
+          bash packaging/projectm/smoke.sh
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event_name == 'workflow_dispatch'
+        with:
+          name: projectM-linux
+          path: build/graphics/
 
   macos:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-15
-            label: macOS-arm64
-          - runner: macos-15-intel
-            label: macOS-x86_64
-    runs-on: ${{ matrix.runner }}
+        label: ${{ fromJSON(startsWith(inputs.targets, 'arm64-') && '["macOS-arm64"]' || '["macOS-arm64","macOS-x86_64"]') }}
+    runs-on: ${{ inputs.targets == 'arm64-cross' && 'macos-15-intel' || inputs.targets == 'arm64-macos-26' && 'macos-26' || matrix.label == 'macOS-arm64' && 'macos-15' || 'macos-15-intel' }}
+    env:
+      MACOS_ARCH: ${{ matrix.label == 'macOS-arm64' && 'arm64' || 'x86_64' }}
     steps:
       - uses: actions/checkout@v4
       - name: Fetch Furnace engine
@@ -95,6 +115,8 @@ jobs:
       - name: Configure and build
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DHIPPO_PROJECTM_SMOKE="$GRAPHICS_CHECK" \
+            -DCMAKE_OSX_ARCHITECTURES="$MACOS_ARCH" \
             -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR;$PWD/build/macos-deps;$PWD/build/projectm-deps"
           cmake --build build --parallel
       - name: Package DMG
@@ -105,8 +127,18 @@ jobs:
           name: HippoPlayer-${{ matrix.label }}
           path: build/HippoPlayer-*-macOS-*.dmg
           if-no-files-found: error
+      - name: Test bundled projectM
+        if: github.event_name == 'workflow_dispatch' && inputs.targets != 'arm64-cross'
+        timeout-minutes: 3
+        run: bash packaging/projectm/smoke.sh
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.targets != 'arm64-cross'
+        with:
+          name: projectM-${{ matrix.label }}
+          path: build/graphics/
 
   windows:
+    if: github.event_name == 'push' || inputs.targets == 'all'
     runs-on: windows-2022
     defaults:
       run:
@@ -143,6 +175,7 @@ jobs:
       - name: Configure and build
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DHIPPO_PROJECTM_SMOKE="$GRAPHICS_CHECK" \
             -DCMAKE_PREFIX_PATH="$MINGW_PREFIX"
           cmake --build build --parallel
       - name: Package portable ZIP
@@ -153,6 +186,15 @@ jobs:
           name: HippoPlayer-windows-x64
           path: build/HippoPlayer-*-windows-x64.zip
           if-no-files-found: error
+      - name: Test portable projectM
+        if: github.event_name == 'workflow_dispatch'
+        timeout-minutes: 5
+        run: bash packaging/projectm/smoke.sh
+      - uses: actions/upload-artifact@v4
+        if: always() && github.event_name == 'workflow_dispatch'
+        with:
+          name: projectM-windows
+          path: build/graphics/
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
