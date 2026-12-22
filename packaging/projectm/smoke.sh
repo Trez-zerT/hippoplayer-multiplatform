@@ -36,7 +36,7 @@ case "$RUNNER_OS" in
         ;;
     Windows)
         app="$build/dist/HippoPlayer/app"
-        check "$app/HippoPlayer.exe" --projectm-smoke
+        check "$app/HippoPlayer.exe" --projectm-smoke --matrix
         if grep -q '^UNTESTED:' result.txt; then
             # Hosted Windows often provides only OpenGL 1.1. Retry with
             # app-local Mesa after packaging, preserving the native result.
@@ -50,7 +50,7 @@ case "$RUNNER_OS" in
                 "-o$(cygpath -w "$app")" 'x64/opengl32.dll' 'x64/libgallium_wgl.dll' -y
             export GALLIUM_DRIVER=llvmpipe
             echo "Windows Mesa software rendering retry:" >> "$GITHUB_STEP_SUMMARY"
-            check "$app/HippoPlayer.exe" --projectm-smoke
+            check "$app/HippoPlayer.exe" --projectm-smoke --matrix
         fi
         ;;
     *) exit 1 ;;

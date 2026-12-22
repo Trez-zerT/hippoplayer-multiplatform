@@ -86,6 +86,33 @@ if digest != sys.argv[2]:
 print("Verified projectM 4.1.8 host framebuffer patch:", sys.argv[2])
 PY
 
+# On macOS our offscreen context has no drawable framebuffer 0. On first
+# use and resize, AllocateTextures calls Framebuffer::SetSize, which binds 0.
+# Save both bindings first or subsequent preset draws fail with GL error 0x506.
+if [ "$(uname -s)" = "Darwin" ]; then
+    python3 - "$SRC/src/libprojectM/MilkdropPreset/BlurTexture.cpp" <<'PY'
+import hashlib
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+original = "18db74a0233a7034a911e229b3ce6a77d554f83e9fb7e5f1bff435eeda0241d6"
+patched = "90d6ae228b4c0f4b2f164a50781409d4e508bc0ea20af2cd406134530565a438"
+digest = hashlib.sha256(path.read_bytes()).hexdigest()
+if digest != patched:
+    if digest != original:
+        sys.exit(f"Unexpected projectM 4.1.8 source: {path} ({digest})")
+    text = path.read_text(encoding="utf-8")
+    allocate = "    AllocateTextures(sourceTexture);\n"
+    bind = "    m_blurFramebuffer.Bind(0);\n"
+    text = text.replace(allocate + "\n", "", 1).replace(bind, allocate + bind, 1)
+    if hashlib.sha256(text.encode()).hexdigest() != patched:
+        sys.exit("projectM 4.1.8 blur framebuffer patch did not apply exactly")
+    path.write_text(text, encoding="utf-8")
+print("Verified projectM 4.1.8 blur framebuffer patch:", patched)
+PY
+fi
+
 BUILD="$WORK/build-projectm"
 CMAKE_ARGS=(
     -S "$SRC"

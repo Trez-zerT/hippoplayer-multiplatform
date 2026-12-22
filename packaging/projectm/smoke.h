@@ -1,6 +1,9 @@
 // Compiled into manual CI builds only. Run before single-instance handling,
 // settings or audio initialization, with the same renderer as the packaged app.
 #include <QThread>
+#include <cstdlib>
+
+static QString projectMSmokeCase(QApplication &app, const QString &preset, const QString &prefix);
 
 static int projectMSmoke(QApplication &app) {
     qputenv("HIPPO_PROJECTM_DEBUG", "1");
@@ -47,18 +50,51 @@ static int projectMSmoke(QApplication &app) {
         projectMLog("Split framebuffer readback passed");
     }
 
+    const QString agitator = "projectM/Aderrasi - Agitator.milk";
+    if (!app.arguments().contains("--matrix")) {
+        const auto message = projectMSmokeCase(app, agitator, {});
+        return result(message.startsWith("PASS:") ? 0 : 1, message);
+    }
+
+    // Exercise the runtime's actual decimal separator, not just Qt's QLocale.
+    const QStringList presets{agitator, "eyetune/Geiss - Mega Swirl 3.milk",
+                              "eyetune/Goody - Vertigo.milk"};
+    for (bool danish : {false, true}) {
+#ifdef Q_OS_WIN
+        const char *name = danish ? "da-DK" : "en-US";
+#else
+        const char *name = danish ? "da_DK.UTF-8" : "en_US.UTF-8";
+#endif
+        const ProjectMNumericLocale locale(name);
+        const auto expected = danish ? 0.0 : 0.5;
+        if (!locale || std::strtod("0.5", nullptr) != expected)
+            return result(1, QString("FAIL: numeric locale unavailable: %1").arg(name));
+        for (const auto &preset : presets) {
+            const auto prefix = QString("%1-%2-").arg(name, QFileInfo(preset).completeBaseName());
+            const auto message = projectMSmokeCase(app, preset, prefix);
+            projectMLog(prefix + message);
+            if (!message.startsWith("PASS:"))
+                return result(1, message + " " + prefix);
+            if (std::strtod("0.5", nullptr) != expected)
+                return result(1, "FAIL: numeric locale leaked after " + prefix);
+        }
+    }
+    return result(0, "PASS: three presets in English and Danish numeric locales");
+}
+
+static QString projectMSmokeCase(QApplication &app, const QString &preset, const QString &prefix) {
     VisualizerSettings settings;
     settings.overlay = 2;
     settings.interval = 300;
     for (const QString &dir : projectMPresetCandidates()) {
-        const auto path = dir + "/presets/projectM/Aderrasi - Agitator.milk";
+        const auto path = dir + "/presets/" + preset;
         if (QFileInfo::exists(path)) {
             settings.preset = path;
             break;
         }
     }
     if (settings.preset.isEmpty())
-        return result(1, "FAIL: bundled test preset missing");
+        return "FAIL: bundled test preset missing: " + preset;
     auto pcm = [phase = 0]() mutable {
         int16_t samples[1024];
         for (int i = 0; i < 1024; i += 2) {
@@ -81,29 +117,37 @@ static int projectMSmoke(QApplication &app) {
         QThread::msleep(10);
         if (!window.projectMReady() || clock.elapsed() - captured < 500)
             continue;
+        if (window.presetName() != QFileInfo(preset).completeBaseName())
+            return "FAIL: unexpected fallback to " + window.presetName();
         captured = clock.elapsed();
         auto image = window.grabFrame().scaled(320, 180).convertToFormat(QImage::Format_RGB32);
         if (image.isNull())
             continue;
         if (first.isNull()) {
             first = image;
-            first.save("first.png");
+            first.save(prefix + "first.png");
             continue;
         }
         int low = 255, high = 0, changed = 0;
+        int bands[3] = {};
         for (int y = 0; y < image.height(); ++y)
             for (int x = 0; x < image.width(); ++x) {
                 const int brightness = qGray(image.pixel(x, y));
                 low = qMin(low, brightness);
                 high = qMax(high, brightness);
-                changed += std::abs(brightness - qGray(first.pixel(x, y))) > 2;
+                if (std::abs(brightness - qGray(first.pixel(x, y))) > 2) {
+                    ++changed;
+                    ++bands[y / 60];
+                }
             }
-        image.save("last.png");
-        if (high - low > 8 && changed > 576) {
+        image.save(prefix + "last.png");
+        // A moving strip at the bottom used to pass the whole-image check.
+        if (high - low > 8 && bands[0] > 192 && bands[1] > 192 && bands[2] > 192 &&
+            (prefix.isEmpty() || captured >= 3000)) {
             window.close();
-            return result(0, QString("PASS: luma %1..%2, %3/57600 pixels changed")
-                             .arg(low).arg(high).arg(changed));
+            return QString("PASS: luma %1..%2, %3/57600 changed, bands %4/%5/%6")
+                .arg(low).arg(high).arg(changed).arg(bands[0]).arg(bands[1]).arg(bands[2]);
         }
     }
-    return result(1, failed ? "FAIL: projectM initialization/rendering" : "FAIL: no changing image");
+    return failed ? "FAIL: projectM initialization/rendering" : "FAIL: insufficient full-frame motion";
 }

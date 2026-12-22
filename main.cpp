@@ -2098,6 +2098,7 @@ class ProjectMGlVisualizerWindow : public QWidget {
     }
     ~ProjectMGlVisualizerWindow() override { qApp->removeEventFilter(this); }
     bool projectMReady() const { return gl && gl->projectMReady(); }
+    QString presetName() const { return gl ? gl->presetName() : QString(); }
     QImage grabFrame() { return gl ? gl->grabFramebuffer() : QImage(); }
     QImage grabNativeFrame() {
         return gl && gl->screen() ? gl->screen()->grabWindow(gl->winId()).toImage() : QImage();
@@ -2194,9 +2195,13 @@ class ProjectMOffscreenVisualizerWindow : public QWidget {
     QImage frame;
     bool failureNotified = false;
 
+    static bool reducedDebugMode() {
+        return projectMDebug() && !qEnvironmentVariableIntValue("HIPPO_PROJECTM_FULL_RATE");
+    }
+
     QSize renderSize() const {
         QSize pixels = size() * devicePixelRatio();
-        if (projectMDebug() && (pixels.width() > 1280 || pixels.height() > 720))
+        if (reducedDebugMode() && (pixels.width() > 1280 || pixels.height() > 720))
             pixels.scale(1280, 720, Qt::KeepAspectRatio);
         return pixels.expandedTo(QSize(1, 1));
     }
@@ -2250,7 +2255,7 @@ class ProjectMOffscreenVisualizerWindow : public QWidget {
             return;
         }
         if (!renderer.initialize(glContext, fmt, renderSize(), projectMPresetCandidates(),
-                                 preferredPreset, projectMDebug() ? 30 : 60))
+                                 preferredPreset, reducedDebugMode() ? 30 : 60))
             notifyFailure();
         glContext->doneCurrent();
     }
@@ -2412,7 +2417,7 @@ class ProjectMOffscreenVisualizerWindow : public QWidget {
             update();
         });
         if (!failureNotified)
-            timer.start(projectMDebug() ? 33 : 16);
+            timer.start(reducedDebugMode() ? 33 : 16);
     }
     ~ProjectMOffscreenVisualizerWindow() override {
         timer.stop();
@@ -2427,6 +2432,7 @@ class ProjectMOffscreenVisualizerWindow : public QWidget {
         delete glContext;
     }
     bool projectMReady() const { return renderer.ready && !failureNotified; }
+    QString presetName() const { return renderer.name(); }
     QImage grabFrame() { return frame; }
     QImage grabNativeFrame() { return frame; }
     void selectPresetIndex(int i) { renderer.select(i); }

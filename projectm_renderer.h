@@ -1,6 +1,7 @@
 #pragma once
 
 #include "projectm_debug.h"
+#include "projectm_locale.h"
 #include <QDirIterator>
 #include <QElapsedTimer>
 #include <QOpenGLExtraFunctions>
@@ -39,6 +40,16 @@ class ProjectMRenderer {
     double pcmPower = 0;
     QImage previousSample;
 
+    void loadPreset(const QString &path) {
+        const ProjectMNumericLocale locale;
+        if (!locale) {
+            projectMLog("Cannot select C numeric locale for preset loading");
+            loadFailed = true;
+            return;
+        }
+        projectm_load_preset_file(pm, path.toUtf8().constData(), false);
+    }
+
     bool loadPending(const std::function<void(QString)> &remember) {
         if (pending < 0)
             return current >= 0;
@@ -51,7 +62,7 @@ class ProjectMRenderer {
             const int index = (requested + attempt) % files.size();
             loadFailed = false;
             projectMLog("loading " + files.at(index));
-            projectm_load_preset_file(pm, files.at(index).toUtf8().constData(), false);
+            loadPreset(files.at(index));
             if (!loadFailed) {
                 current = index;
                 if (save && remember)
