@@ -102,7 +102,7 @@
 #endif
 
 #ifndef HIPPO_VERSION
-#define HIPPO_VERSION "1.1.2"
+#define HIPPO_VERSION "1.2.0"
 #endif
 
 const QColor grey("#aaaaaa"), blue("#6688bb"), black("#000000"), white("#ffffff");
@@ -1195,6 +1195,7 @@ class VisualizerWindow : public QWidget {
     double bass = 0, mid = 0, high = 0, level = 0;
     double bassSmooth = 0, midSmooth = 0, highSmooth = 0;
     double phase = 0, beatFlash = 0;
+    double softEnergy = 0, pulse = 0;
     double colorCycleTime = 0, colorCycleEnvelope = 0, colorCyclePhase = 0;
     double plasmaScroll = 0, checkerScroll = 0, starFloorScroll = 0, rotoColorShift = 0;
     double animSpeed = 1.0, copperSpeed = 1.3, colorCycleStrength = 1.0;
@@ -1394,6 +1395,15 @@ class VisualizerWindow : public QWidget {
             (cycleTarget - colorCycleEnvelope) * qMin(1.0, frameDt * 1.8);
         colorCyclePhase += frameDt * 1.5 * animSpeed;
         updateSpectrumBands();
+        const double bassAmp = qBound(0.0, bassSmooth * 5.0, 1.0);
+        const double energyTarget = qBound(0.0, spectrumEnergy * 1.55, 1.0);
+        softEnergy +=
+            (energyTarget - softEnergy) * (1.0 - std::exp(-frameDt / 0.30));
+        const double pulseTarget = qBound(0.0, std::max(beatFlash, bassAmp * 0.55), 1.0);
+        const double attack = 1.0 - std::exp(-frameDt / 0.055);
+        const double release = 1.0 - std::exp(-frameDt / 0.42);
+        pulse += (pulseTarget - pulse) * (pulseTarget > pulse ? attack : release);
+        pulse = qBound(0.0, pulse, 1.0);
     }
 
     void renderCopperBars(std::array<QRgb, 64> &palette) {
@@ -1500,25 +1510,50 @@ class VisualizerWindow : public QWidget {
     }
     void renderPlasma(std::array<QRgb, 64> &palette) {
         buildRamp(palette, 0, 32, visualThemes().at(paletteTheme).plasma);
-        const double t = phase;
-        const double energy = qBound(0.0, (spectrumEnergy - 0.08) / 0.55, 1.0);
-        plasmaScroll += frameDt * (3.0 + energy * 28.0) * animSpeed;
+        // Lava-lamp blobs drift slowly; music mostly pulses their colour and
+        // brightness rather than making the motion frantic.
+        const double lift = 0.10 * pulse;
+        if (lift > 0.005) {
+            for (int i = 0; i < 32; ++i) {
+                const QRgb c = palette[i];
+                palette[i] = amigaColour((qRed(c) + (255 - qRed(c)) * lift) / 255.0,
+                                         (qGreen(c) + (255 - qGreen(c)) * lift) / 255.0,
+                                         (qBlue(c) + (255 - qBlue(c)) * lift) / 255.0);
+            }
+        }
+        const double t = phase * 0.27;
+        const double bassAmp = qBound(0.0, bassSmooth * 5.0, 1.0);
+        plasmaScroll += frameDt * (0.85 + softEnergy * 0.07) * animSpeed;
         const double scroll = plasmaScroll;
-        const double contrast = 2.6 + energy * 3.2;
-        const double radial = 11.0 + energy * 12.0;
-        const double wobble = energy * 1.6;
         const double cx = VW * 0.5, cy = VH * 0.5;
+        const double invH = 1.0 / double(VH);
+        struct Blob {
+            double x = 0, y = 0, invR2 = 1;
+        };
+        Blob blobs[4];
+        const double speeds[4] = {0.62, 0.85, 0.48, 0.72};
+        for (int i = 0; i < 4; ++i) {
+            blobs[i].x = std::sin(t * speeds[i] + i * 1.9) * 0.62;
+            blobs[i].y = std::cos(t * speeds[(i + 1) % 4] + i * 1.37) * 0.42;
+            const double radius =
+                (0.24 + 0.035 * std::sin(t * (0.5 + 0.13 * i) + i)) *
+                (1.0 + bassAmp * 0.04);
+            blobs[i].invR2 = 1.0 / (2.0 * radius * radius);
+        }
+        const double colourShift = scroll + pulse * 2.0;
         for (int y = 0; y < VH; ++y) {
             uchar *line = frame.scanLine(y);
-            const double sy = std::sin(y * 0.06 - t * 1.0 + wobble * std::sin(t * 0.7));
+            const double ny = (y - cy) * invH;
             for (int x = 0; x < VW; ++x) {
-                const double nx = (x - cx) / double(VH), ny = (y - cy) / double(VH);
-                double v = std::sin(x * 0.045 + t * 1.2 + wobble * std::sin(t * 0.6)) + sy +
-                           std::sin((x + y) * 0.032 + t * 0.9) +
-                           std::sin(std::hypot(nx, ny) * radial - t * 1.4 +
-                                    energy * std::sin(t * 1.1));
-                v *= 1.0 + energy * 0.45;
-                int index = int(std::floor(v * contrast + scroll + beatFlash * 3.0));
+                const double nx = (x - cx) * invH;
+                double v = 0;
+                for (const auto &b : blobs) {
+                    const double dx = nx - b.x, dy = ny - b.y;
+                    v += std::exp(-(dx * dx + dy * dy) * b.invR2);
+                }
+                v += 0.14 * std::sin(nx * 4.0 + t * 0.9) * std::cos(ny * 4.4 - t * 0.7);
+                const double bands = v * (6.8 + softEnergy * 0.2);
+                int index = int(std::floor(bands + colourShift));
                 index = ((index % 32) + 32) % 32;
                 line[x] = uchar(index);
             }
@@ -1616,12 +1651,52 @@ class VisualizerWindow : public QWidget {
         const int horizon = qBound(int(VH * 0.52), int(VH * (0.60 + 0.012 * std::sin(t * 0.4))),
                                    int(VH * 0.68));
         clearFrame(0);
+        const double sunR = VH * (0.155 + 0.012 * std::sin(t * 0.35) + pulse * 0.012);
+        const int sunX = int(VW * 0.68);
+        const int sunY = int(horizon - sunR * 0.18);
+        const int radius = qMax(4, int(std::lround(sunR)));
+        const double glow = qBound(0.0, pulse * 0.70 + softEnergy * 0.20, 1.0);
         for (int y = 0; y < horizon; ++y) {
+            uchar *line = frame.scanLine(y);
             const double f = double(y) / qMax(1, horizon - 1);
-            const int index = qBound(0, int(std::pow(f, 2.1) * 15.0), 15);
-            std::fill_n(frame.scanLine(y), VW, uchar(index));
+            const double baseSky = std::pow(f, 2.1) * 15.0 + glow * std::pow(f, 4.0) * 7.0;
+            for (int x = 0; x < VW; ++x) {
+                double halo = 0;
+                if (glow > 0.01) {
+                    const double dist = std::hypot(double(x - sunX), double(y - sunY));
+                    if (dist > sunR * 0.72 && dist < sunR * 1.9) {
+                        const double k =
+                            qBound(0.0, 1.0 - (dist - sunR * 0.72) / (sunR * 1.18), 1.0);
+                        halo = k * k * (0.3 + pulse * 0.7) * 6.0;
+                    }
+                }
+                line[x] = uchar(qBound(0, int(baseSky + halo), 15));
+            }
         }
-        const double speed = frameDt * (0.45 + bassAmp * 0.25) * animSpeed;
+        // Striped horizon sun. Its brightness and halo pulse with the music.
+        const int sunTop = sunY - radius;
+        const int stripeHeight = qMax(3, radius / 4);
+        for (int y = qMax(0, sunTop); y < horizon && y <= sunY + radius; ++y) {
+            const int dy = y - sunY;
+            const int offset = y - sunTop;
+            const double rowF = double(offset) / qMax(1, radius * 2);
+            const double cut = rowF > 0.38 ? (rowF - 0.38) * 0.75 : 0.0;
+            const double frac = double(offset % stripeHeight) / stripeHeight;
+            if (cut > 0.0 && frac < cut)
+                continue;
+            const double vertical =
+                qBound(0.0, 1.0 - double(dy + radius) / (2.0 * radius), 1.0);
+            const double shine =
+                qBound(0.0, 0.25 + vertical * 0.5 + pulse * 0.45 + softEnergy * 0.2, 1.0);
+            const int level = qBound(1, int(std::lround(1.0 + shine * 6.0)), 7);
+            const int halfWidth =
+                int(std::sqrt(std::max(0.0, double(radius * radius - dy * dy))));
+            const int x0 = qMax(0, sunX - halfWidth);
+            const int x1 = qMin(VW - 1, sunX + halfWidth);
+            if (x0 <= x1)
+                std::fill_n(frame.scanLine(y) + x0, x1 - x0 + 1, uchar(24 + level));
+        }
+        const double speed = frameDt * (0.45 + bassAmp * 0.12 + pulse * 1.35) * animSpeed;
         const double focal = VH * 0.85;
         const double cx = VW * 0.5, cy = VH * 0.38;
         std::uniform_real_distribution<double> xy(-1.7, 1.7);
@@ -1643,7 +1718,9 @@ class VisualizerWindow : public QWidget {
             if (x1 < -VW || x1 > VW * 2 || y1 < -VH || y1 > VH * 2)
                 continue;
             const double bright = qBound(0.0, 1.0 - s.z / 4.3, 1.0);
-            const int level = qBound(1, int(std::lround(1.0 + bright * 6.0)), 7);
+            const double shine = qBound(0.0, bright * (0.78 + softEnergy * 0.35) +
+                                                 pulse * (0.08 + bright * 0.35), 1.0);
+            const int level = qBound(1, int(std::lround(1.0 + shine * 6.0)), 7);
             const int index = (s.gold ? 24 : 16) + level;
             if (y1 < horizon) {
                 drawLine(x0, y0, x1, y1, index);
@@ -1653,6 +1730,17 @@ class VisualizerWindow : public QWidget {
                         line[x1 + 1] = uchar(index);
                     if (y1 + 1 < horizon)
                         frame.scanLine(y1 + 1)[x1] = uchar(index);
+                    if (pulse > 0.45) {
+                        const int flare = (s.gold ? 24 : 16) + qMax(1, level - 2);
+                        if (x1 >= 2)
+                            line[x1 - 2] = uchar(flare);
+                        if (x1 + 2 < VW)
+                            line[x1 + 2] = uchar(flare);
+                        if (y1 >= 2)
+                            frame.scanLine(y1 - 2)[x1] = uchar(flare);
+                        if (y1 + 2 < horizon)
+                            frame.scanLine(y1 + 2)[x1] = uchar(flare);
+                    }
                 }
             }
         }
@@ -1663,7 +1751,10 @@ class VisualizerWindow : public QWidget {
             const double dy = double(y - horizon) / qMax(1, VH - 1 - horizon);
             const double z = 2.0 / (0.08 + dy * 1.8);
             const double wz = z * 1.0 + starFloorScroll;
-            const int shade = qBound(2, int(2.0 + dy * 12.0), 14);
+            const double wave = 0.5 + 0.5 * std::sin(dy * 18.0 - t * 2.6);
+            const int shade =
+                qBound(2, int(2.0 + dy * 11.0 + softEnergy * 1.5 +
+                              pulse * (2.0 + 4.0 * wave * wave)), 14);
             for (int x = 0; x < VW; ++x) {
                 const double wx = (x - floorCx) / double(VH) * z * 2.0;
                 const double fz = std::abs(wz - std::round(wz));

@@ -1,3 +1,11 @@
+## What's new in 1.2.0
+
+- **Scrobbling:** added optional ListenBrainz and ListenBrainz-compatible scrobbling to **Preferences → Scrobble**. Enter a personal token for `https://api.listenbrainz.org` or your own compatible API base URL, test the connection, and enable scrobbling. HippoPlayer checks the token automatically at startup and sends **Now Playing** plus a listen after 50% of a track or four minutes of playback. Pauses and seeks don't count as playback, repeated tracks are submitted once, and tracks must be longer than 30 seconds with artist and title metadata. Radio streams, tracker modules and chiptunes are excluded. Failed submissions aren't queued. Tokens are session-only unless **Remember: Yes** is enabled, in which case they are stored unencrypted in local settings.
+- **Preferences layout:** the tabs are now arranged in two rows: **General**, **SID**, **Modland** on the first row and **List**, **Visualizer**, **Scrobble** on the second, restoring the full **Visualizer** label.
+- **Built-in visualizers:** the plasma effect now drifts slowly like a lava lamp with a gentler music-driven colour and brightness pulse. The starfield gained a striped horizon sun, bass-driven warp surges and star glints, and pulsing horizon and floor-grid lights; the floor's travel speed is unchanged. Built-in audio reactions use smoothed envelopes to stay controlled.
+- **projectM fixes:** preset loading now parses decimal numbers consistently regardless of the system locale, fixing blank or corrupted presets under comma-decimal locales. macOS blur-texture presets now preserve the active framebuffer, fixing failures on the offscreen renderer. Full-screen projectM animation was verified on Apple Silicon (M1 Pro); Linux remains verified, and the Windows projectM fix from 1.1.2 still awaits native GPU verification.
+- **Linux ARM64 (Raspberry Pi 4/5):** added a self-contained `linux-aarch64` AppImage for 64-bit ARM systems. It requires glibc 2.38 or newer, such as 64-bit Raspberry Pi OS Trixie or newer, Debian 13+, or Ubuntu 24.04+. All release packages include projectM and its bundled presets.
+
 ## What's new in 1.1.2
 
 - **Experimental Windows/macOS bugfix release.**

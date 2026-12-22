@@ -6,7 +6,17 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-$ROOT/build}"
 CMAKE="${CMAKE:-cmake}"
 VERSION="${HIPPO_VERSION:-$(sed -nE 's/^project\(HippoPlayer VERSION ([0-9.]+).*/\1/p' "$ROOT/CMakeLists.txt")}"
-ARCH="${APPIMAGE_ARCH:-x86_64}"
+RAW_ARCH="${APPIMAGE_ARCH:-$(uname -m)}"
+case "$RAW_ARCH" in
+    x86_64|amd64) ARCH=x86_64 ;;
+    aarch64|arm64) ARCH=aarch64 ;;
+    armhf|armv7l) ARCH=armhf ;;
+    *)
+        echo "Unsupported AppImage architecture: $RAW_ARCH" >&2
+        exit 1
+        ;;
+esac
+DEPLOY_ARCH="$ARCH"
 DIST="$BUILD_DIR/appimage"
 APPDIR="$DIST/HippoPlayer.AppDir"
 TOOLS="${LINUXDEPLOY_TOOLS:-$BUILD_DIR/tools}"
@@ -28,11 +38,11 @@ fetch() {
 }
 
 mkdir -p "$TOOLS" "$DIST"
-fetch "https://github.com/linuxdeploy/linuxdeploy/releases/download/$LINUXDEPLOY_TAG/linuxdeploy-x86_64.AppImage" \
-      "$TOOLS/linuxdeploy-x86_64.AppImage"
-fetch "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/$QT_PLUGIN_TAG/linuxdeploy-plugin-qt-x86_64.AppImage" \
-      "$TOOLS/linuxdeploy-plugin-qt-x86_64.AppImage"
-ln -sf linuxdeploy-plugin-qt-x86_64.AppImage "$TOOLS/linuxdeploy-plugin-qt"
+fetch "https://github.com/linuxdeploy/linuxdeploy/releases/download/$LINUXDEPLOY_TAG/linuxdeploy-${DEPLOY_ARCH}.AppImage" \
+      "$TOOLS/linuxdeploy-${DEPLOY_ARCH}.AppImage"
+fetch "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/$QT_PLUGIN_TAG/linuxdeploy-plugin-qt-${DEPLOY_ARCH}.AppImage" \
+      "$TOOLS/linuxdeploy-plugin-qt-${DEPLOY_ARCH}.AppImage"
+ln -sf "linuxdeploy-plugin-qt-${DEPLOY_ARCH}.AppImage" "$TOOLS/linuxdeploy-plugin-qt"
 
 rm -rf "$APPDIR"
 "$CMAKE" --install "$BUILD_DIR" --prefix "$APPDIR/usr"
@@ -55,7 +65,7 @@ fi
 # both instead of depending on FUSE being available on build machines.
 export APPIMAGE_EXTRACT_AND_RUN=1
 export PATH="$TOOLS:$PATH"
-export ARCH="$ARCH"
+export ARCH="$DEPLOY_ARCH"
 export VERSION="$VERSION"
 # The bundled strip from older linuxdeploy releases cannot handle newer ELF
 # relocation sections (e.g. .relr.dyn), so leave libraries unstripped.
@@ -70,7 +80,7 @@ rm -f "$DIST"/*.AppImage
     if [ -d "$PROJECTM_LIB_DIR" ]; then
         export LD_LIBRARY_PATH="$PROJECTM_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     fi
-    "$TOOLS/linuxdeploy-x86_64.AppImage" \
+    "$TOOLS/linuxdeploy-${DEPLOY_ARCH}.AppImage" \
         --appdir "$APPDIR" \
         --executable "$APPDIR/usr/bin/hippo" \
         --desktop-file "$APPDIR/usr/share/applications/hippoplayer.desktop" \

@@ -21,7 +21,19 @@ env:
 jobs:
   linux-appimage:
     if: github.event_name == 'push' || inputs.targets == 'all'
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+            qt_host: linux
+            qt_arch: linux_gcc_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            qt_host: linux_arm64
+            qt_arch: linux_gcc_arm64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - name: Fetch Furnace engine
@@ -36,7 +48,7 @@ jobs:
       - name: Build libsidplayfp
         # Ubuntu 22.04 ships libsidplayfp 2.3, older than the 2.15 mixer API.
         # Building the 2.16.1 release here keeps the AppImage compatible with
-        # Ubuntu 22.04's glibc while including SID playback.
+        # the runner's glibc while including SID playback.
         run: |
           curl -fL --retry 3 --silent --show-error \
             https://github.com/libsidplayfp/libsidplayfp/releases/download/v2.16.1/libsidplayfp-2.16.1.tar.gz \
@@ -54,9 +66,11 @@ jobs:
         uses: jurplel/install-qt-action@v4
         with:
           version: "6.8.3"
+          host: ${{ matrix.qt_host }}
+          arch: ${{ matrix.qt_arch }}
           modules: "qtmultimedia"
           cache: true
-          cache-key-prefix: qt-6.8.3-linux-x86_64
+          cache-key-prefix: qt-6.8.3-linux-${{ matrix.arch }}
       - name: Configure and build
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -65,6 +79,7 @@ jobs:
           cmake --build build --parallel
       - name: Build AppImage
         env:
+          APPIMAGE_ARCH: ${{ matrix.arch }}
           REQUIRE_WAYLAND_PLUGIN: "1"
         run: |
           export QMAKE="$(command -v qmake6 || command -v qmake)"
@@ -72,8 +87,8 @@ jobs:
       - name: Upload AppImage
         uses: actions/upload-artifact@v4
         with:
-          name: HippoPlayer-linux-x86_64
-          path: build/appimage/HippoPlayer-*-linux-x86_64.AppImage
+          name: HippoPlayer-linux-${{ matrix.arch }}
+          path: build/appimage/HippoPlayer-*-linux-${{ matrix.arch }}.AppImage
           if-no-files-found: error
       - name: Test packaged projectM under Xvfb
         if: github.event_name == 'workflow_dispatch'
@@ -84,7 +99,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always() && github.event_name == 'workflow_dispatch'
         with:
-          name: projectM-linux
+          name: projectM-linux-${{ matrix.arch }}
           path: build/graphics/
 
   macos:
