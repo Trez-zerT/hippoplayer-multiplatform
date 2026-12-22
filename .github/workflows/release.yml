@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      alternate_arm64:
+        description: Test only Apple Silicon on macOS 26 when macOS 15 runners are unavailable
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -14,6 +19,7 @@ env:
 
 jobs:
   linux-appimage:
+    if: ${{ !inputs.alternate_arm64 }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -84,12 +90,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-15
-            label: macOS-arm64
-          - runner: macos-15-intel
-            label: macOS-x86_64
-    runs-on: ${{ matrix.runner }}
+        label: ${{ fromJSON(inputs.alternate_arm64 && '["macOS-arm64"]' || '["macOS-arm64","macOS-x86_64"]') }}
+    runs-on: ${{ inputs.alternate_arm64 && 'macos-26' || matrix.label == 'macOS-arm64' && 'macos-15' || 'macos-15-intel' }}
     steps:
       - uses: actions/checkout@v4
       - name: Fetch Furnace engine
@@ -132,6 +134,7 @@ jobs:
           path: build/graphics/
 
   windows:
+    if: ${{ !inputs.alternate_arm64 }}
     runs-on: windows-2022
     defaults:
       run:
