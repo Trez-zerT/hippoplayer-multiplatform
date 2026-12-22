@@ -85,7 +85,7 @@ find_library(MPT openmpt REQUIRED)
 find_path(GME_INCLUDE gme/gme.h REQUIRED)
 find_library(GME gme REQUIRED)
 
-set(HIPPO_SOURCES main.cpp audio.cpp metadata.cpp modland.cpp furnace_backend.cpp streaminfo.cpp)
+set(HIPPO_SOURCES main.cpp audio.cpp metadata.cpp modland.cpp furnace_backend.cpp streaminfo.cpp scrobbler.cpp)
 add_executable(hippo WIN32 MACOSX_BUNDLE ${HIPPO_SOURCES})
 target_include_directories(hippo PRIVATE ${MPT_INCLUDE} ${GME_INCLUDE}
     ${FURNACE_DIR}/src ${FURNACE_DIR}/src/engine ${FURNACE_DIR}/src/audio)

@@ -98,6 +98,7 @@ class Audio : public QObject {
   public:
     std::unique_ptr<openmpt::module> mod;
     std::function<void()> finished;
+    std::function<void(quint64, qint64)> mediaProgress;
     QString file, description, title, artist, album, error, streamSubtitle, displayName;
     SidSettings sidSettings;
     QString sidHeader, sidUsing, sidEngine;

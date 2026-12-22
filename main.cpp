@@ -21,6 +21,7 @@
  */
 #include "audio.h"
 #include "metadata.h"
+#include "scrobbler.h"
 #include "modland.h"
 #ifdef Q_OS_MACOS
 #include "macos_window.h"
@@ -2855,6 +2856,7 @@ class Hippo : public Window {
     Audio audio;
     Modland catalogue, download;
     QSettings settings;
+    Scrobbler scrobbler;
     QTimer timer;
     Window info{"Module Information"}, prefs{"HippoPlayer Preferences"};
     std::array<Window, 4> scopes{Window("HippoScope"), Window("Spectrum"), Window("PatternScope"),
@@ -6256,50 +6258,55 @@ class Hippo : public Window {
                              : "Drop files here or use Add");
         }
     }
+    static constexpr int prefsPageY = titleHeight + 34;
     void resizeAll(qreal z) {
         if (!allowResize)
             toggleListBox();
         dimensions(264, titleHeight + 126, z);
         info.dimensions(264, 100, z);
-        prefs.dimensions(264, 177, z);
+        prefs.dimensions(264, prefsPageY + 141, z);
         for (int i = 0; i < 4; i++)
             scopes[i].dimensions(i == 2 ? 360 : 264, 96, z);
     }
     void preferences(QPainter &p, int, int) {
-        const QString tabs[] = {"General", "SID", "Modland", "List", "Visual"};
-        const int tabX[] = {9, 67, 93, 151, 185}, tabW[] = {58, 26, 58, 34, 50};
-        for (int i = 0; i < 5; ++i)
-            prefs.gadget(p, {tabX[i], titleHeight + 2, tabW[i], 13}, tabs[i], "Preferences page",
+        const QString tabs[] = {"General", "SID", "Modland", "List", "Visualizer", "Scrobble"};
+        const int tabX[] = {9, 87, 177}, tabW[] = {78, 90, 78};
+        for (int i = 0; i < 6; ++i) {
+            const int col = i % 3;
+            prefs.gadget(p, {tabX[col], titleHeight + 2 + (i / 3) * 15, tabW[col], 13},
+                         tabs[i], tabs[i] + " preferences",
                          [this, i](bool) { prefsTab = i; }, prefsTab == i);
+        }
 
+        constexpr int y0 = prefsPageY;
         if (prefsTab == 0) {
-            text(p, 9, titleHeight + 23, "Scale");
+            text(p, 9, y0 + 4, "Scale");
             for (int i = 0; i < int(scales.size()); ++i) {
                 const auto factor = scales[i];
                 prefs.gadget(
-                    p, {57 + 40 * i, titleHeight + 20, 38, 13}, QString::number(factor) + "x",
+                    p, {57 + 40 * i, y0 + 1, 38, 13}, QString::number(factor) + "x",
                     "Pixel scale", [this, factor](bool) { resizeAll(factor); }, factor == scale);
             }
-            prefs.gadget(p, {9, 52, 120, 13}, audio.amiga ? "Paula: On" : "Paula: Off",
+            prefs.gadget(p, {9, y0 + 16, 120, 13}, audio.amiga ? "Paula: On" : "Paula: Off",
                          "Amiga resampling", [this](bool) { audio.filter(!audio.amiga); });
-            prefs.gadget(p, {132, 52, 123, 13}, restore ? "Keep list: Yes" : "Keep list: No",
+            prefs.gadget(p, {132, y0 + 16, 123, 13}, restore ? "Keep list: Yes" : "Keep list: No",
                          "Restore playlist on startup", [this](bool) { restore = !restore; });
             for (int i = 0; i < 4; i++)
                 prefs.gadget(
-                    p, {9 + (i % 2) * 123, 68 + (i / 2) * 16, 120, 14}, scopes[i].caption,
+                    p, {9 + (i % 2) * 123, y0 + 32 + (i / 2) * 16, 120, 14}, scopes[i].caption,
                     "Toggle scope", [this, i](bool) { toggle(scopes[i]); }, scopes[i].isVisible());
-            prefs.gadget(p, {9, 103, 120, 14}, "Open URL", "HTTP(S) radio stream",
+            prefs.gadget(p, {9, y0 + 67, 120, 14}, "Open URL", "HTTP(S) radio stream",
                          [this](bool) { url(); });
-            prefs.gadget(p, {132, 103, 123, 14}, "Browse", "Open directory",
+            prefs.gadget(p, {132, y0 + 67, 123, 14}, "Browse", "Open directory",
                          [this](bool) { setView(2); });
-            prefs.gadget(p, {9, 120, 120, 14}, "Play: " + modes[mode], "Playback mode",
+            prefs.gadget(p, {9, y0 + 84, 120, 14}, "Play: " + modes[mode], "Playback mode",
                          [this](bool) { mode = (mode + 1) % 4; });
-            prefs.gadget(p, {9, 137, 246, 14},
+            prefs.gadget(p, {9, y0 + 101, 246, 14},
                          windowshade ? "Windowshade: On" : "Windowshade: Off",
                          "Double-click a title bar to fold or unfold the window",
                          [this](bool) { applyWindowshade(!windowshade); });
         } else if (prefsTab == 1) {
-            const int rowY = titleHeight + 22;
+            const int rowY = y0 + 3;
             static const QStringList sidModels{"Auto", "6581", "8580"};
             static const QStringList c64Models{"Auto", "PAL", "NTSC", "Old NTSC", "Drean", "PAL-M"};
             const QStringList engines = Audio::sidFastSupported()
@@ -6348,10 +6355,10 @@ class Hippo : public Window {
             text(p, 9, statusY + 9, usingLine.left(30));
             text(p, 9, statusY + 18, engineLine.left(30));
         } else if (prefsTab == 2) {
-            text(p, 9, titleHeight + 23, "Format filters");
+            text(p, 9, y0 + 4, "Format filters");
             auto formatToggle = [&](int x, int y, int w, const QString &label, int bit,
                                     const QString &hint) {
-                prefs.gadget(p, {x, y, w, 14}, label, hint,
+                prefs.gadget(p, {x, y0 + y, w, 14}, label, hint,
                              [this, bit](bool) {
                                  modlandFormats ^= bit;
                                  if (view == 3 && !lastModlandQuery.isEmpty())
@@ -6359,13 +6366,13 @@ class Hippo : public Window {
                              },
                              (modlandFormats & bit) != 0);
             };
-            formatToggle(9, 52, 120, "Trackers", Modland::Trackers,
+            formatToggle(9, 16, 120, "Trackers", Modland::Trackers,
                          "Include tracker modules in Modland searches");
-            formatToggle(132, 52, 123, "SID", Modland::Sid,
+            formatToggle(132, 16, 123, "SID", Modland::Sid,
                          "Include SID and RealSID tunes in Modland searches");
-            formatToggle(9, 68, 120, "Chiptunes", Modland::Chiptunes,
+            formatToggle(9, 32, 120, "Chiptunes", Modland::Chiptunes,
                          "Include console chiptune formats in Modland searches");
-            formatToggle(132, 68, 123, "DMF/FTM/FUR", Modland::Furnace,
+            formatToggle(132, 32, 123, "DMF/FTM/FUR", Modland::Furnace,
                          "Include DefleMask, FamiTracker and Furnace modules in Modland searches");
 
             QStringList enabled;
@@ -6396,27 +6403,27 @@ class Hippo : public Window {
                     summaryLines << line;
             }
             for (int i = 0; i < summaryLines.size() && i < 3; ++i)
-                text(p, 9, 91 + i * 9, summaryLines[i]);
+                text(p, 9, y0 + 55 + i * 9, summaryLines[i]);
 
-            prefs.gadget(p, {9, 125, 120, 14}, "Search online", "Modland, radio or Archive.org",
+            prefs.gadget(p, {9, y0 + 89, 120, 14}, "Search online", "Modland, radio or Archive.org",
                          [this](bool) { search(); });
-            prefs.gadget(p, {132, 125, 123, 14}, "Save selection",
+            prefs.gadget(p, {132, y0 + 89, 123, 14}, "Save selection",
                          "Save the selected Modland result to a file",
                          [this](bool) { saveModule(); });
         } else if (prefsTab == 3) {
             const QString labels[] = {"Default", "Blue", "Black", "White"};
-            text(p, 9, 40, "Folder divider colour");
+            text(p, 9, y0 + 4, "Folder divider colour");
             for (int i = 0; i < 4; ++i)
-                prefs.gadget(p, {9 + 60 * i, 53, 58, 14}, labels[i],
+                prefs.gadget(p, {9 + 60 * i, y0 + 17, 58, 14}, labels[i],
                              "Colour for dividers created by folder scans",
                              [this, i](bool) { folderDividerColor = i; },
                              folderDividerColor == i);
             QColor background, foreground;
             dividerPalette(folderDividerColor, background, foreground);
-            bevel(p, {9, 76, 246, 18}, false, background);
+            bevel(p, {9, y0 + 40, 246, 18}, false, background);
             const QString sample = "-- Example --";
-            text(p, 9 + (246 - sample.size() * 8) / 2, 81, sample, foreground);
-            text(p, 9, 105, "Applies to newly scanned folder dividers.");
+            text(p, 9 + (246 - sample.size() * 8) / 2, y0 + 45, sample, foreground);
+            text(p, 9, y0 + 69, "Applies to new folder dividers.");
         } else if (prefsTab == 4) {
             const QStringList engines{"Built-in", "projectM"};
             const QStringList effects = visualizerEffectNames();
@@ -6429,14 +6436,14 @@ class Hippo : public Window {
                 prefs.gadget(p, {132, y, 123, 14}, value, hint,
                              [click](bool right) { click(right); });
             };
-            row(36, "Visualizer", engines.value(visualizerSettings.engine),
+            row(y0, "Visualizer", engines.value(visualizerSettings.engine),
                 [this](bool) { visualizerSettings.engine = (visualizerSettings.engine + 1) % 2; });
-            row(52, "Built-in effect", effects.value(visualizerSettings.effect),
+            row(y0 + 16, "Built-in effect", effects.value(visualizerSettings.effect),
                 [this](bool) { visualizerSettings.effect = (visualizerSettings.effect + 1) % 7; });
             const QString presetName = visualizerSettings.preset.isEmpty()
                                            ? QString("Random")
                                            : QFileInfo(visualizerSettings.preset).completeBaseName();
-            row(68, "projectM preset", presetName.left(15),
+            row(y0 + 32, "projectM preset", presetName.left(15),
                 [this](bool right) {
                     if (right) {
                         visualizerSettings.preset.clear();
@@ -6455,7 +6462,7 @@ class Hippo : public Window {
                         visualizerSettings.preset = picked;
                 },
                 "Choose default projectM preset (right-click: Random)");
-            row(84, "Change every", QString("%1 s").arg(visualizerSettings.interval),
+            row(y0 + 48, "Change every", QString("%1 s").arg(visualizerSettings.interval),
                 [this, intervals](bool) {
                     int next = intervals.first();
                     for (int v : intervals)
@@ -6465,17 +6472,56 @@ class Hippo : public Window {
                         }
                     visualizerSettings.interval = next;
                 });
-            row(100, "Overlay", overlays.value(visualizerSettings.overlay),
+            row(y0 + 64, "Overlay", overlays.value(visualizerSettings.overlay),
                 [this](bool) { visualizerSettings.overlay = (visualizerSettings.overlay + 1) % 3; });
-            text(p, 9, 120, "Arrows change effect; I: name");
-            text(p, 9, 132, "C: palette; L: lock in Auto");
+            text(p, 9, y0 + 84, "Arrows change effect; I: name");
+            text(p, 9, y0 + 96, "C: palette; L: lock in Auto");
+        } else if (prefsTab == 5) {
+            const auto url = scrobbler.serverUrl();
+            prefs.gadget(p, {9, y0, 246, 14},
+                         scrobbler.isEnabled() ? "Scrobbling: On" : "Scrobbling: Off",
+                         "Send Now Playing and qualifying listens", [this](bool) {
+                             scrobbler.setEnabled(!scrobbler.isEnabled());
+                         }, scrobbler.isEnabled());
+            prefs.gadget(p, {9, y0 + 17, 246, 14}, "URL: " + url.left(25), url,
+                         [this](bool) {
+                             bool ok;
+                             const auto value = QInputDialog::getText(
+                                 &prefs, "ListenBrainz server",
+                                 "API base URL (without /1). Changing it clears the token.\n"
+                                 "Use HTTPS unless testing on a trusted local network.",
+                                 QLineEdit::Normal, scrobbler.serverUrl(), &ok);
+                             if (ok && !scrobbler.setServer(value))
+                                 QMessageBox::warning(&prefs, "Invalid server", "Enter an HTTP or HTTPS base URL.");
+                         });
+            prefs.gadget(p, {9, y0 + 34, 120, 14}, scrobbler.hasToken() ? "Replace token" : "Set token",
+                         "Enter your personal token", [this](bool) {
+                             bool ok;
+                             const auto value = QInputDialog::getText(
+                                 &prefs, "Scrobbling token",
+                                 "Personal token for " + scrobbler.serverUrl() + "\nLeave blank to clear.",
+                                 QLineEdit::Password, {}, &ok);
+                             if (ok && !scrobbler.setToken(value))
+                                 QMessageBox::warning(&prefs, "Invalid token", "Use a token without spaces.");
+                         });
+            prefs.gadget(p, {132, y0 + 34, 123, 14},
+                         scrobbler.remembersToken() ? "Remember: Yes" : "Remember: No",
+                         "Store token in local settings (unencrypted)", [this](bool) {
+                             scrobbler.setRemember(!scrobbler.remembersToken());
+                         }, scrobbler.remembersToken());
+            prefs.gadget(p, {9, y0 + 51, 246, 14}, "Test connection",
+                         "Validate token without submitting a listen",
+                         [this](bool) { scrobbler.testConnection(); });
+            text(p, 9, y0 + 71, scrobbler.connectionStatus().left(30));
+            text(p, 9, y0 + 85, scrobbler.submissionStatus().left(30));
+            text(p, 9, y0 + 103, scrobbler.remembersToken() ? "Token saved unencrypted" : "Token for this session only");
         }
 
-        prefs.gadget(p, {9, 155, 120, 14}, "Save", "Save settings", [this](bool) {
+        prefs.gadget(p, {9, y0 + 119, 120, 14}, "Save", "Save settings", [this](bool) {
             save();
             hideWindow(prefs);
         });
-        prefs.gadget(p, {132, 155, 123, 14}, "Close", "Close preferences",
+        prefs.gadget(p, {132, y0 + 119, 123, 14}, "Close", "Close preferences",
                      [this](bool) { hideWindow(prefs); });
     }
     void url() {
@@ -6587,6 +6633,13 @@ class Hippo : public Window {
         keys->open = [this](QString path) { add({path}, false, true); };
 #endif
         audio.finished = [this] { advance = true; };
+        scrobbler.load(settings);
+        audio.mediaProgress = [this](quint64 serial, qint64 delta) {
+            if (!scrobbler.isEnabled() || !scrobbler.hasToken())
+                return;
+            syncAudioMetadata();
+            scrobbler.progress(serial, delta, audio.duration, mergedMetadata(audio.file));
+        };
         audio.setVolume(settings.value("volume", 80).toInt());
         audio.filter(settings.value("amiga", true).toBool());
         audio.sidSettings.model = qBound(0, settings.value("sidModel", 0).toInt(), 2);
@@ -6742,6 +6795,7 @@ class Hippo : public Window {
         return Window::eventFilter(watched, event);
     }
     void save() {
+        scrobbler.save(settings);
         saveWindowState();
         info.saveWindowState();
         prefs.saveWindowState();

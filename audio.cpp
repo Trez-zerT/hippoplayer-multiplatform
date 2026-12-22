@@ -891,8 +891,13 @@ Audio::Audio() {
             samples(buf.constData<short>(), buf.sampleCount());
     });
     connect(&player, &QMediaPlayer::positionChanged, this, [this](qint64 p) {
-        if (!custom)
-            position = p;
+        if (custom)
+            return;
+        const qint64 delta = p - position;
+        position = p;
+        if (mediaProgress && delta > 0 && !paused && !streaming && !file.isEmpty() &&
+            player.playbackState() == QMediaPlayer::PlayingState)
+            mediaProgress(playbackSerial, delta);
     });
     connect(&player, &QMediaPlayer::durationChanged, this, [this](qint64 d) {
         if (!custom)
@@ -1541,8 +1546,10 @@ void Audio::seek(qint64 ms) {
             position = actual;
         return;
     }
-    player.setPosition(ms);
+    // setPosition can synchronously emit positionChanged. Rebase first so
+    // skipped time is never treated as playback progress.
     position = ms;
+    player.setPosition(ms);
 }
 
 void Audio::pause() {
