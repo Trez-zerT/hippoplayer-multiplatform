@@ -52,11 +52,20 @@ cp -a "$EVAL_SRC/." "$SRC/vendor/projectm-eval/"
 
 # Keep projectM's final composite pass in the framebuffer bound by the host
 # (Qt's defaultFramebufferObject may differ from 0 on macOS/layer-backed views).
-python3 - "$SRC/src/libprojectM/ProjectM.cpp" <<'PY'
+PROJECTM_CPP="$SRC/src/libprojectM/ProjectM.cpp"
+# These hashes cover the pristine 4.1.8 file and the exact two edits below.
+# Reusing an already patched tree is safe; a partial or stale patch must fail.
+PATCHED_SHA=3509567ec1f9d2d2fe53834dbb6840b612e9d300b44cf59b81081963accc2548
+python3 - "$PROJECTM_CPP" "$PATCHED_SHA" <<'PY'
+import hashlib
 import sys
-path = sys.argv[1]
-text = open(path, encoding="utf-8").read()
-if "drawFramebuffer" not in text:
+from pathlib import Path
+path = Path(sys.argv[1])
+digest = hashlib.sha256(path.read_bytes()).hexdigest()
+if digest != sys.argv[2]:
+    if digest != "e5682980450d72d7f94e3a21bcebd51df12f0d1bb545ec6678b216d075aeec55":
+        sys.exit(f"Unexpected projectM 4.1.8 source: {path} ({digest})")
+    text = path.read_text(encoding="utf-8")
     text = text.replace(
         "void ProjectM::RenderFrame()\n{\n",
         "void ProjectM::RenderFrame()\n{\n"
@@ -71,7 +80,10 @@ if "drawFramebuffer" not in text:
         "    glViewport(0, 0, renderContext.viewportSizeX, renderContext.viewportSizeY);",
         1,
     )
-    open(path, "w", encoding="utf-8").write(text)
+    if hashlib.sha256(text.encode()).hexdigest() != sys.argv[2]:
+        sys.exit("projectM 4.1.8 framebuffer patch did not apply exactly")
+    path.write_text(text, encoding="utf-8")
+print("Verified projectM 4.1.8 host framebuffer patch:", sys.argv[2])
 PY
 
 BUILD="$WORK/build-projectm"

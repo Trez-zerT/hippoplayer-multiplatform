@@ -25,9 +25,26 @@ if [ ! -x "$MACDEPLOYQT" ]; then
 fi
 
 # Copy Qt frameworks, platform/image/multimedia plugins, Qt's bundled FFmpeg
-# dylibs and the locally built libsidplayfp dylib into the bundle. The other
+# dylibs and the locally built libsidplayfp and projectM dylibs. The other
 # third-party support libraries are static.
 "$MACDEPLOYQT" "$APP" -always-overwrite -verbose=1
+
+# macdeployqt rewrites install names. Compare Mach-O UUIDs, not file hashes,
+# to verify the deployed dylib came from the patched dependency build.
+PM_SOURCE="$(sed -n 's/^PROJECTM4:FILEPATH=//p' "$BUILD_DIR/CMakeCache.txt")"
+PM_BUNDLED="$(find "$APP/Contents/Frameworks" -type f -name 'libprojectM-4*.dylib' -print -quit)"
+if [[ "$PM_SOURCE" != "$BUILD_DIR"/projectm-deps/lib/* || -z "$PM_BUNDLED" ]]; then
+    echo "Expected bundled projectM from build/projectm-deps, got '$PM_SOURCE' / '$PM_BUNDLED'" >&2
+    exit 1
+fi
+otool -L "$APP/Contents/MacOS/HippoPlayer" | grep 'libprojectM-4'
+SOURCE_UUID="$(dwarfdump --uuid "$PM_SOURCE" | awk '{print $2}')"
+BUNDLE_UUID="$(dwarfdump --uuid "$PM_BUNDLED" | awk '{print $2}')"
+if [[ -z "$SOURCE_UUID" || "$SOURCE_UUID" != "$BUNDLE_UUID" ]]; then
+    echo "Deployed projectM does not match the patched build" >&2
+    exit 1
+fi
+echo "Verified bundled projectM: $PM_BUNDLED ($BUNDLE_UUID)"
 
 # Fail if any Mach-O file still points at a non-system path outside the bundle.
 STRAY="$(find "$APP" -type f -print0 | while IFS= read -r -d '' file; do

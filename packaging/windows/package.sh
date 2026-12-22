@@ -91,6 +91,19 @@ copy_dependencies() {
 }
 copy_dependencies
 
+pacman -Q mingw-w64-ucrt-x86_64-{libprojectm,glew}
+for file in "$APP/libprojectM-4-4.dll" "$APP/glew32.dll" \
+            "$DIST/plugins/platforms/qwindows.dll" "$DIST/resources/visualizers/projectm/presets"; do
+    if [ ! -e "$file" ]; then
+        echo "Missing portable dependency: $file" >&2
+        exit 1
+    fi
+done
+for binary in "$APP/HippoPlayer.exe" "$APP/libprojectM-4-4.dll"; do
+    echo "Checking GLEW import: $binary"
+    objdump -p "$binary" | grep -iE 'DLL Name: glew32\.dll'
+done
+
 # Check that the packaged executable can load every DLL (no MSYS2 shell needed
 # at runtime). GUI-subsystem binaries may not print to the terminal, so the
 # process exit status is the meaningful check. A timeout also prevents a
