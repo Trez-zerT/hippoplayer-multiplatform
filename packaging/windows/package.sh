@@ -132,6 +132,7 @@ Your music, playlists and settings are not stored inside this folder.
 EOF
 
 timeout 20 "$APP/HippoPlayer.exe" --version
+timeout 20 "$DIST/HippoPlayer.exe" --version
 
 rm -f "$OUTPUT"
 (cd "$DIST_ROOT" && zip -qr9 "$OUTPUT" HippoPlayer)

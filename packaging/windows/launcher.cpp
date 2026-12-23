@@ -3,13 +3,16 @@
 #include <string>
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
-    wchar_t module[MAX_PATH];
-    GetModuleFileNameW(nullptr, module, MAX_PATH);
-    std::wstring dir(module);
-    const auto slash = dir.find_last_of(L"\\/");
-    if (slash != std::wstring::npos)
-        dir.resize(slash + 1);
-    const std::wstring exe = dir + L"app\\HippoPlayer.exe";
+    std::wstring module(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, module.data(), DWORD(module.size()));
+    if (!length || length >= DWORD(module.size()))
+        return 1;
+    module.resize(length);
+    const auto slash = module.find_last_of(L"\\/");
+    if (slash == std::wstring::npos)
+        return 1;
+    const std::wstring appDir = module.substr(0, slash + 1) + L"app";
+    const std::wstring exe = appDir + L"\\HippoPlayer.exe";
 
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -29,9 +32,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
+    // Start in app/ exactly as when the inner executable is opened directly,
+    // so relative runtime paths and plugin discovery match manual launching.
     if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr,
-                        nullptr, &si, &pi))
+                        appDir.c_str(), &si, &pi)) {
+        const std::wstring message = L"Could not start HippoPlayer:\n" + exe;
+        MessageBoxW(nullptr, message.c_str(), L"HippoPlayer", MB_ICONERROR);
         return 1;
+    }
     if (version) {
         WaitForSingleObject(pi.hProcess, INFINITE);
         DWORD code = 1;
