@@ -32,6 +32,10 @@ class Modland : public QObject {
 
   public:
     static inline const QString base = "https://modland.com/pub/modules/";
+    static bool stereoPair(const QString &url) {
+        return QUrl(url).path().startsWith("/pub/modules/Stereo Sidplayer/") &&
+               url.endsWith(".mus", Qt::CaseInsensitive);
+    }
     enum FormatFlag {
         Trackers = 1,
         Sid = 2,

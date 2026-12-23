@@ -38,7 +38,9 @@
 #include <libopenmpt/libopenmpt.hpp>
 #include <gme/gme.h>
 
-bool isModule(const QFileInfo &file);
+bool isModule(const QFileInfo &file, bool probeContent = true);
+bool isC64SidplayerMus(const QString &path);
+bool isAlternateMus(const QString &path);
 bool isFamiTrackerFile(const QString &path);
 
 struct ModuleStatus {
@@ -90,7 +92,7 @@ class Audio : public QObject {
     void fail(QString why);
     void playMediaFile(const QString &path);
     void stopWorker();
-    bool startTracker(const QAudioFormat &fmt, FurnaceBackend *furnace, void *sid,
+    bool startTracker(const QAudioFormat &fmt, StereoRenderer *renderer, void *sid,
                       Music_Emu *game, openmpt::module *module);
     void workerFinished(quint64 serial);
     void workerError(quint64 serial, const QString &why);

@@ -38,6 +38,10 @@
 #include <limits>
 #include <memory>
 #include <zlib.h>
+#include "mus_backend.h"
+#ifdef WITH_LIBKSS
+#include "msx_backend.h"
+#endif
 #ifdef WITH_SID
 #include <sidplayfp/sidplayfp.h>
 #include <sidplayfp/SidTune.h>
@@ -137,7 +141,7 @@ static bool isOktalyzerFile(const QString &path) {
     return file.open(QFile::ReadOnly) && file.read(8) == QByteArrayLiteral("OKTASONG");
 }
 
-bool isModule(const QFileInfo &file) {
+bool isModule(const QFileInfo &file, bool probeContent) {
     static const auto extensions = openmpt::get_supported_extensions();
     // libopenmpt loads these by content, but its extension list only advertises
     // one extension per format ("med" for OctaMED and "okt" for Oktalyzer).
@@ -151,7 +155,7 @@ bool isModule(const QFileInfo &file) {
         return true;
     // Oktalyzer's OKTASONG signature identifies the format regardless of the
     // filename extension, including files with no extension or a misleading one.
-    if (file.exists() && file.isFile() && isOktalyzerFile(file.absoluteFilePath()))
+    if (probeContent && file.isFile() && isOktalyzerFile(file.absoluteFilePath()))
         return true;
     // Amiga files may use mod.title instead of title.mod. Don't mistake
     // cover art or an ordinary audio file named e.g. "it.mp3" for a module.
@@ -192,12 +196,13 @@ static bool isDefleMaskFile(const QString &path) {
            std::memcmp(output, magic, sizeof output) == 0;
 }
 
-static bool inflateDefle(const QByteArray &input, bool raw, QByteArray &output) {
+static bool inflateModule(const QByteArray &input, int windowBits, QByteArray &output) {
+    const bool raw = windowBits < 0; // Damaged DefleMask: skip the two-byte zlib header.
     constexpr qsizetype maxSize = 32 * 1024 * 1024;
     if (raw && input.size() < 6)
         return false;
     z_stream stream{};
-    if (inflateInit2(&stream, raw ? -MAX_WBITS : MAX_WBITS) != Z_OK)
+    if (inflateInit2(&stream, windowBits) != Z_OK)
         return false;
     stream.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(input.constData() + (raw ? 2 : 0)));
     stream.avail_in = input.size() - (raw ? 2 : 0);
@@ -385,18 +390,42 @@ static QByteArray recoverDefleMask(const QString &path) {
     if (input.startsWith(".DelekDefleMask."))
         return {};
     QByteArray decoded;
-    if (inflateDefle(input, false, decoded) && decoded.startsWith(".DelekDefleMask."))
+    if (inflateModule(input, MAX_WBITS, decoded) && decoded.startsWith(".DelekDefleMask."))
         return {};
-    if (!inflateDefle(input, true, decoded) || !decoded.startsWith(".DelekDefleMask."))
+    if (!inflateModule(input, -MAX_WBITS, decoded) || !decoded.startsWith(".DelekDefleMask."))
         return {};
     const auto repaired = repairDefleSamples(decoded);
     return repaired.isEmpty() ? decoded : repaired;
 }
 
+static QByteArray musCandidate(const QString &path) {
+    QFile file(path);
+    if (!file.open(QFile::ReadOnly) || file.size() > 131072)
+        return {};
+    return file.read(131072);
+}
+
+bool isAlternateMus(const QString &path) {
+#if defined(WITH_ADLMIDI) || defined(HIPPO_FST_DRIVER)
+    const auto data = musCandidate(path);
+#ifdef WITH_ADLMIDI
+    if (DmxRenderer::matches(data))
+        return true;
+#endif
+#ifdef HIPPO_FST_DRIVER
+    if (facImage(data))
+        return true;
+#endif
+#else
+    Q_UNUSED(path);
+#endif
+    return false;
+}
+
 // C64 Sidplayer and Stereo Sidplayer modules share the .mus extension with
 // unrelated formats. Recognize the three HLT-terminated voice streams that
 // libsidplayfp's MUS loader expects.
-static bool isC64SidplayerMus(const QString &path) {
+bool isC64SidplayerMus(const QString &path) {
     QFile file(path);
     if (!file.open(QFile::ReadOnly) || file.size() < 8 || file.size() > 16 * 1024 * 1024)
         return false;
@@ -455,7 +484,7 @@ class PlaybackWorker : public QObject {
     QAudioSink *sink = nullptr;
     QIODevice *device = nullptr;
     QTimer *pump = nullptr;
-    std::unique_ptr<FurnaceBackend> furnace;
+    std::unique_ptr<StereoRenderer> renderer;
 #ifdef WITH_SID
     std::unique_ptr<Sid> sid;
 #endif
@@ -484,7 +513,7 @@ class PlaybackWorker : public QObject {
     QElapsedTimer feedTimer;
 
     void clearEngines() {
-        furnace.reset();
+        renderer.reset();
 #ifdef WITH_SID
         sid.reset();
 #endif
@@ -565,7 +594,7 @@ class PlaybackWorker : public QObject {
     void feed(bool prefill = false) {
         if (!sink || !pump || paused || serial == 0)
             return;
-        if (draining) {
+        if (draining && pendingPos == pendingLen) {
             if (sink->state() == QAudio::IdleState)
                 reportFinished();
             return;
@@ -605,6 +634,8 @@ class PlaybackWorker : public QObject {
             if (pendingPos < pendingLen)
                 return;
             clearPending();
+            if (draining)
+                return; // Finish only after the sink consumes the last partial block.
         }
 
         short block[kBlockFrames * 2];
@@ -622,10 +653,10 @@ class PlaybackWorker : public QObject {
             if (debugAudio)
                 renderTimer.start();
             int produced = frames;
-            if (furnace) {
-                produced = furnace->process(block, frames);
-                owner->sharedPosition.store(qRound64(furnace->position() * 1000));
-                draining = !produced || !furnace->playing();
+            if (renderer) {
+                produced = renderer->process(block, frames);
+                owner->sharedPosition.store(qRound64(renderer->position() * 1000));
+                draining = !produced || !renderer->playing();
             }
 #ifdef WITH_SID
             else if (sid) {
@@ -746,12 +777,12 @@ class PlaybackWorker : public QObject {
         feedTimer.invalidate();
         serial = 0;
     }
-    bool start(const QAudioFormat &fmt, quint64 s, FurnaceBackend *f, void *sidPtr,
+    bool start(const QAudioFormat &fmt, quint64 s, StereoRenderer *f, void *sidPtr,
                Music_Emu *g, openmpt::module *m, int initialVolume) {
         stop();
         format = fmt;
         serial = s;
-        furnace.reset(f);
+        renderer.reset(f);
 #ifdef WITH_SID
         sid.reset(static_cast<Sid *>(sidPtr));
 #else
@@ -815,8 +846,8 @@ class PlaybackWorker : public QObject {
         if (!pump)
             return -1;
         qint64 result = -1;
-        if (furnace) {
-            const double actual = furnace->seek(ms / 1000.);
+        if (renderer) {
+            const double actual = renderer->seek(ms / 1000.);
             if (actual < 0)
                 return -1;
             result = qRound64(actual * 1000);
@@ -959,7 +990,7 @@ Audio::Audio() {
         std::lock_guard<std::mutex> lock(pcmMutex);
         pcm = workerPcm;
     });
-    visualRefresh.start(16);
+    visualRefresh.setInterval(16);
 
     streamInfo.updated = [this](const StreamMetadata &m) {
         if (!streaming)
@@ -1022,7 +1053,7 @@ void Audio::stopWorker() {
     QMetaObject::invokeMethod(worker, [w = worker] { w->stop(); }, Qt::BlockingQueuedConnection);
 }
 
-bool Audio::startTracker(const QAudioFormat &fmt, FurnaceBackend *furnace, void *sid,
+bool Audio::startTracker(const QAudioFormat &fmt, StereoRenderer *renderer, void *sid,
                          Music_Emu *game, openmpt::module *module) {
     custom = true;
     paused = false;
@@ -1040,15 +1071,15 @@ bool Audio::startTracker(const QAudioFormat &fmt, FurnaceBackend *furnace, void 
     const bool invoked =
         worker && QMetaObject::invokeMethod(
                       worker,
-                      [this, serial, fmt, furnace, sid, game, module, initialVolume, &started, &why] {
-                          started = worker->start(fmt, serial, furnace, sid, game, module, initialVolume);
+                      [this, serial, fmt, renderer, sid, game, module, initialVolume, &started, &why] {
+                          started = worker->start(fmt, serial, renderer, sid, game, module, initialVolume);
                           if (!started)
                               why = worker->lastError();
                       },
                       Qt::BlockingQueuedConnection);
     if (!invoked) {
         why = "Playback thread unavailable";
-        delete furnace;
+        delete renderer;
 #ifdef WITH_SID
         delete static_cast<Sid *>(sid);
 #else
@@ -1061,6 +1092,7 @@ bool Audio::startTracker(const QAudioFormat &fmt, FurnaceBackend *furnace, void 
         fail(why);
         return false;
     }
+    visualRefresh.start();
     return true;
 }
 
@@ -1109,6 +1141,7 @@ void Audio::samples(const short *p, int n) {
 }
 
 void Audio::stop() {
+    visualRefresh.stop();
     ++playbackSerial;
     stopWorker();
     clearModuleSnapshot();
@@ -1148,6 +1181,7 @@ void Audio::stop() {
 }
 
 void Audio::fail(QString why) {
+    visualRefresh.stop();
     error = why.isEmpty() ? "Cannot play this file" : why;
     ++playbackSerial;
     stopWorker();
@@ -1199,7 +1233,61 @@ void Audio::play(QString path, int sub) {
     const bool oktalyzer = !remote && isOktalyzerFile(path);
     bool chip = !oktalyzer &&
                 QString("ay gbs gym hes kss nsf nsfe sap spc vgm vgz").split(' ').contains(ext);
-    bool tracker = oktalyzer || isModule(fi);
+    bool tracker = oktalyzer || isModule(fi, false);
+#if defined(WITH_ADLMIDI) || defined(HIPPO_FST_DRIVER)
+    if (!remote && !oktalyzer && ext == "mus") {
+        const auto data = musCandidate(path);
+#ifdef WITH_ADLMIDI
+        if (DmxRenderer::matches(data)) {
+            auto synth = std::make_unique<DmxRenderer>();
+            if (!synth->open(data))
+                return fail("Invalid DMX score");
+            duration = qRound64(synth->duration() * 1000);
+            description = "Doom / DMX MUS\nlibADLMIDI";
+            startTracker(format, synth.release(), nullptr, nullptr, nullptr);
+            return;
+        }
+#endif
+#ifdef HIPPO_FST_DRIVER
+        if (facImage(data)) {
+            auto engine = std::make_unique<MsxBackend>();
+            if (!engine->open(facKss(data), "kss", 0))
+                return fail("FAC SoundTracker requires FST2.BIN");
+            title = QString::fromLatin1(data.mid(7 + 0x3fa6, 40)).trimmed();
+            artist = QString::fromLatin1(data.mid(7 + 0x3fcf, 40)).trimmed();
+            description = "FAC SoundTracker 2\nMSX / libkss";
+            duration = MsxBackend::limitSeconds * 1000;
+            startTracker(format, engine.release(), nullptr, nullptr, nullptr);
+            return;
+        }
+#endif
+    }
+#endif
+#ifdef WITH_LIBKSS
+    if (!remote && !oktalyzer && (ext == "mgs" || ext == "mbm" || ext == "bgm" || ext == "kss")) {
+        QFile input(path);
+        if (!input.open(QFile::ReadOnly))
+            return fail(input.errorString());
+        // GME can open MSX FM files but may only produce silence. Keep
+        // Sega and PSG-only KSS on their existing playback path.
+        const auto header = input.peek(16);
+        const int flags = header.size() == 16 ? uchar(header[15]) : 0;
+        if (ext != "kss" || (!(flags & 2) && (flags & 9) &&
+                             (header.startsWith("KSSX") || header.startsWith("KSCC")))) {
+            auto engine = std::make_unique<MsxBackend>();
+            if (!engine->open(input.read(ext == "kss" ? 4194305 : 65537), ext, sub))
+                return fail("Unsupported MSX module");
+            format.setSampleRate(48000);
+            title = engine->title;
+            description = "MSX " + ext.toUpper() + "\nlibkss";
+            duration = MsxBackend::limitSeconds * 1000;
+            songs = engine->songs;
+            song = engine->song;
+            startTracker(format, engine.release(), nullptr, nullptr, nullptr);
+            return;
+        }
+    }
+#endif
     const bool defle = ext == "dmf" && !remote && isDefleMaskFile(path);
     const bool fami = ext == "ftm" && !remote && isFamiTrackerFile(path);
     const bool furn = ext == "fur" && !remote && !oktalyzer;
@@ -1505,6 +1593,22 @@ void Audio::play(QString path, int sub) {
                 duration = info->play_length;
             gme_free_info(info);
         }
+#ifdef WITH_LIBKSS
+        if (ext == "vgm" || ext == "vgz") {
+            QByteArray vgm;
+            if (data.startsWith("Vgm "))
+                vgm = data;
+            else if (data.startsWith("\x1f\x8b"))
+                inflateModule(data, MAX_WBITS + 16, vgm);
+            auto ay = std::make_unique<AyVgmBackend>();
+            if (ay->open(vgm)) {
+                duration = ay->durationMs();
+                description += "\nAY-3-8910 / emu2149";
+                startTracker(format, ay.release(), nullptr, nullptr, nullptr);
+                return;
+            }
+        }
+#endif
         gme_set_fade(raw, std::max(0, int(duration) - 8000));
         startTracker(format, nullptr, nullptr, game.release(), nullptr);
         return;
@@ -1576,6 +1680,10 @@ void Audio::pause() {
         return;
     paused = !paused;
     if (custom) {
+        if (paused)
+            visualRefresh.stop();
+        else
+            visualRefresh.start();
         if (worker && audioThread.isRunning()) {
             const bool p = paused;
             QMetaObject::invokeMethod(worker, [this, p] { worker->setPaused(p); },

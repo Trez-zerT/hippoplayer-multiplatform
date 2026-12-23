@@ -16,6 +16,18 @@ Transport bitmaps, layout and the original Hippo artwork are adapted from K-P Ko
 
 The A1200 Topaz bitmap font is © AmigaInc.; the raw conversion is © dMG/t!s^dS! from the TrueSchool amigafonts collection. It is under GPL-2.0 with the font exception. See [assets/Topaz-README.txt](assets/Topaz-README.txt), [assets/Font-exception-2.0.txt](assets/Font-exception-2.0.txt) and [assets/GPL-2.0.txt](assets/GPL-2.0.txt).
 
+## Experimental local playback options
+
+Optional MSX playback uses [libkss](https://github.com/digital-sound-antiques/libkss)
+and its chip emulators by Mitsutaka Okazaki and contributors. The
+[driver binaries](https://github.com/digital-sound-antiques/kss-drivers) have
+separate terms. FAC SoundTracker playback uses an external FAC music routine
+© 1990–1991 FAC. Format references: [mus2kss](https://github.com/niekvlessert/mus2kss)
+and [FST-Web](https://github.com/hrubix/FST-Web).
+Optional DMX playback uses [libADLMIDI](https://github.com/Wohlstand/libADLMIDI)
+by Wohlstand and contributors (GPL-3.0-or-later; individual components retain
+their own licenses). See BUILDING.md for these local build options.
+
 ## Furnace
 
 DefleMask DMF and FamiTracker FTM playback uses the embedded Furnace engine, Copyright © tildearrow and contributors, under GPL-2.0-or-later. Its license files are [third_party/furnace/LICENSE](third_party/furnace/LICENSE), [LICENSE.GPLv2](third_party/furnace/LICENSE.GPLv2) and [LICENSE.GPLv3](third_party/furnace/LICENSE.GPLv3). Furnace includes the fmt library (MIT), {fmt} contributors, FFTW (GPL-2.0-or-later), klattsch and other emulation cores; their license texts are in the respective directories under `third_party/furnace/extern/`.

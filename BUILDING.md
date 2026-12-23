@@ -4,6 +4,28 @@ This document covers building HippoPlayer from source, installing a local build,
 
 ## Source build
 
+For experimental local MSX playback, clone
+[`digital-sound-antiques/libkss`](https://github.com/digital-sound-antiques/libkss)
+recursively (tested at `f773522a5c88d4310690ef0ff3cd3ef1e91cf6c2`) and add
+`-DHIPPO_LIBKSS_SOURCE=/absolute/path/to/libkss` to the CMake configure command.
+Clear the option with `-DHIPPO_LIBKSS_SOURCE=` to return to the standard build.
+The embedded playback drivers have separate terms from libkss; see its
+`modules/drivers/README.md`. This option is disabled for release packages.
+
+Two independent local playback options add other `.mus` families:
+
+- With libkss enabled, set `-DHIPPO_FST_DRIVER=/absolute/path/to/FST2.BIN`
+  for FAC SoundTracker 2. The supported replay driver is FAC's v1.0, as in
+  [mus2kss](https://github.com/niekvlessert/mus2kss/tree/c296cff3c904322bed00d85dd9a3dc8a35a0f460).
+  CMake checks the driver revision. Leave the file at that path for playback;
+  it is not copied into the executable or installed.
+- For Doom/DMX, point `-DHIPPO_ADLMIDI_SOURCE=/absolute/path/to/libADLMIDI`
+  at [libADLMIDI](https://github.com/Wohlstand/libADLMIDI/tree/f742a3af174e6e3758d1519d227ae792ae5c6689).
+  The local build uses the DOSBox emulator only: `-DUSE_NUKED_EMULATOR=OFF
+  -DUSE_OPAL_EMULATOR=OFF -DUSE_JAVA_EMULATOR=OFF -DUSE_ESFMU_EMULATOR=OFF
+  -DUSE_MAME_EMULATOR=OFF -DUSE_YMFM_EMULATOR=OFF -DWITH_XMI_SUPPORT=OFF
+  -DBUILD_NO_GREY_BANKS=ON`.
+
 ### Requirements
 
 - CMake 3.21 or newer and a C++20 compiler
@@ -51,7 +73,7 @@ Before configuring HippoPlayer, build the bundled projectM 4 library and downloa
 
 ## Release workflow
 
-The GitHub release workflow `.github/workflows/release.yml` runs on Ubuntu 22.04 (x86_64), Ubuntu 24.04 ARM64, macOS 15 (arm64 and Intel) and Windows Server 2022 (MSYS2 UCRT64). Pushing a tag such as `v1.2.0` builds all five platform packages (two Linux AppImages, two macOS DMGs and the Windows portable ZIP) on native runners and publishes them as a GitHub Release:
+The GitHub release workflow `.github/workflows/release.yml` runs on Ubuntu 22.04 (x86_64), Ubuntu 24.04 ARM64, macOS 15 (arm64 and Intel) and Windows Server 2022 (MSYS2 UCRT64). Pushing a tag such as `v1.3.0` builds all five platform packages (two Linux AppImages, two macOS DMGs and the Windows portable ZIP) on native runners and publishes them as a GitHub Release:
 
 - `HippoPlayer-<version>-linux-x86_64.AppImage`
 - `HippoPlayer-<version>-linux-aarch64.AppImage`
@@ -63,8 +85,8 @@ Manual `workflow_dispatch` runs upload the packages as workflow artifacts withou
 
 Release notes are stored per version in `packaging/release-notes.md` (newest first). Before tagging a release, bump the version in `CMakeLists.txt`, `main.cpp`, `streaminfo.cpp` and the tag example in `BUILDING.md`, add a `## What's new in <version>` section containing only that release's changes, and push the tag:
 ```sh
-git tag -a v1.2.0 -m 'HippoPlayer 1.2.0'
-git push origin v1.2.0
+git tag -a v1.3.0 -m 'HippoPlayer 1.3.0'
+git push origin v1.3.0
 ```
 
 The workflow extracts the matching release-notes section and fails if it is missing.

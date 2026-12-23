@@ -23,6 +23,7 @@
 #include "audio.h"
 #include <QStandardPaths>
 #include <QSaveFile>
+#include <QSet>
 #include <QDir>
 #include <QFutureWatcher>
 #include <QtConcurrentRun>
@@ -105,6 +106,7 @@ static QStringList matches(QString path, QString query, int formats) {
     static const QStringList chiptuneExts =
         QString("ay gbs gym hes kss nsf nsfe sap spc vgm vgz").split(' ');
     QStringList result;
+    QSet<QByteArrayView> stereoFiles;
     auto terms = query.split(' ', Qt::SkipEmptyParts);
     qsizetype offset = 0;
     while (offset < data.size() && result.size() < 2000) {
@@ -116,16 +118,47 @@ static QStringList matches(QString path, QString query, int formats) {
         auto tab = line.indexOf('\t');
         if (tab < 0)
             continue;
-        QString name = QString::fromUtf8(line.sliced(tab + 1)).trimmed();
+        const auto relative = line.sliced(tab + 1).trimmed();
+        QString name = QString::fromUtf8(relative);
         if (!std::all_of(terms.begin(), terms.end(),
                          [&](const QString &t) { return name.contains(t, Qt::CaseInsensitive); }))
             continue;
-        const QString ext = QFileInfo(name).suffix().toLower();
+        if ((formats & Modland::Sid) && relative.startsWith("Stereo Sidplayer/") &&
+            relative.endsWith(".mus")) {
+            if (stereoFiles.isEmpty()) {
+                // Index only the companion names, without copying the catalogue.
+                qsizetype pos = 0;
+                while ((pos = data.indexOf("\tStereo Sidplayer/", pos)) >= 0) {
+                    ++pos;
+                    const auto end = data.indexOf('\n', pos);
+                    auto path = QByteArrayView(data).sliced(pos, (end < 0 ? data.size() : end) - pos).trimmed();
+                    if (path.endsWith(".str"))
+                        stereoFiles.insert(path.chopped(4));
+                }
+            }
+            if (!stereoFiles.contains(relative.chopped(4)))
+                continue;
+        }
+        const QFileInfo info(name);
+        const QString ext = info.suffix().toLower();
         bool accepted = false;
-        if ((formats & Modland::Trackers) && isModule(QFileInfo(name)))
+        if ((formats & Modland::Trackers) && isModule(info, false))
             accepted = true;
-        if (!accepted && (formats & Modland::Sid) && (ext == "sid" || ext == "rsid"))
+        if (!accepted && (formats & Modland::Sid) &&
+            (ext == "sid" || ext == "rsid" ||
+             (ext == "mus" && (name.startsWith("Sidplayer/") ||
+                               name.startsWith("Stereo Sidplayer/")))))
             accepted = true;
+#ifdef WITH_LIBKSS
+#ifdef HIPPO_FST_DRIVER
+        if ((formats & Modland::Chiptunes) && ext == "mus" && name.startsWith("FAC SoundTracker/"))
+            accepted = true;
+#endif
+        if (formats & Modland::Chiptunes)
+            accepted |= (ext == "mgs" && name.startsWith("MGSDRV/")) ||
+                        (ext == "mbm" && name.startsWith("MoonBlaster/")) ||
+                        (ext == "bgm" && name.startsWith("MuSICA/"));
+#endif
         if (!accepted && (formats & Modland::Chiptunes) && chiptuneExts.contains(ext))
             accepted = true;
         if (!accepted && (formats & Modland::Furnace) &&
@@ -173,8 +206,21 @@ void Modland::fetch(QString url, std::function<void(QString)> done) {
     // An incomplete or non-module file must not poison the download cache.
     if (ext == "ftm" && QFileInfo(path).size() > 0 && !isFamiTrackerFile(path))
         QFile::remove(path);
+    auto ready = [this, url, done](QString local) {
+        // libsidplayfp discovers the second voice file by basename, so use
+        // the MUS cache key for both files rather than hashing the STR URL.
+        if (stereoPair(url)) {
+            const auto companion = local.chopped(3) + "str";
+            if (QFileInfo(companion).size() <= 0) {
+                request(url.chopped(3) + "str", companion,
+                        [local, done](QString) { done(local); });
+                return;
+            }
+        }
+        done(local);
+    };
     if (QFileInfo(path).size() > 0)
-        done(path);
+        ready(path);
     else
-        request(url, path, done);
+        request(url, path, ready);
 }

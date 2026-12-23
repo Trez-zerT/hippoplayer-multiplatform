@@ -21,6 +21,8 @@
  */
 #include "audio.h"
 #include "metadata.h"
+#include "list_format.h"
+#include <QPushButton>
 #include "scrobbler.h"
 #include "modland.h"
 #ifdef Q_OS_MACOS
@@ -69,6 +71,7 @@
 #include <QMimeData>
 #include <QPainter>
 #include <QRandomGenerator>
+#include "snowscape.h"
 #include <QSaveFile>
 #include <QSettings>
 #include <QScreen>
@@ -102,7 +105,7 @@
 #endif
 
 #ifndef HIPPO_VERSION
-#define HIPPO_VERSION "1.2.0"
+#define HIPPO_VERSION "1.3.0"
 #endif
 
 const QColor grey("#aaaaaa"), blue("#6688bb"), black("#000000"), white("#ffffff");
@@ -134,20 +137,38 @@ QString nameOf(const QString &file) {
 void text(QPainter &p, int x, int y, QString s, QColor ink = black) {
     // The A1200 raw font stores topaz.font/8 in an 8x16 cell, with each
     // scanline repeated. Recover the eight logical rows before display scaling.
-    static const QByteArray topaz = [] {
+    static const auto topaz = [] {
+        std::array<QList<QPoint>, 256> glyphs;
         QFile file(assetPath("Topaz_a1200_v1.0.raw"));
-        return file.open(QFile::ReadOnly) && file.size() == 256 * 16 ? file.readAll() : QByteArray{};
+        if (file.open(QFile::ReadOnly)) {
+            const auto bytes = file.read(256 * 16);
+            if (bytes.size() == 256 * 16) {
+                for (int c = 0; c < 256; ++c)
+                    for (int j = 0; j < 8; ++j)
+                        for (int i = 0; i < 8; ++i)
+                            if (bytes[16 * c + 2 * j] & (0x80 >> i))
+                                glyphs[c].append(QPoint(i, j));
+            }
+        }
+        return glyphs;
     }();
     p.setPen(ink);
+    std::array<QPoint, 512> points;
+    int count = 0;
+    auto flush = [&] {
+        if (count)
+            p.drawPoints(points.data(), count);
+        count = 0;
+    };
     for (QChar ch : s) {
         const auto code = ch.unicode();
-        if (!topaz.isEmpty() && ((code >= 32 && code < 127) || (code > 160 && code < 256))) {
-            const auto *glyph = topaz.constData() + 16 * code;
-            for (int j = 0; j < 8; j++)
-                for (int i = 0; i < 8; i++)
-                    if (glyph[2 * j] & (0x80 >> i))
-                        p.drawPoint(x + i, y + j);
+        if (!topaz['A'].isEmpty() && ((code >= 32 && code < 127) || (code > 160 && code < 256))) {
+            if (count + topaz[code].size() > qsizetype(points.size()))
+                flush();
+            for (const QPoint &dot : topaz[code])
+                points[count++] = dot + QPoint(x, y);
         } else {
+            flush();
             QFont f("monospace");
             f.setPixelSize(8);
             p.setFont(f);
@@ -155,6 +176,7 @@ void text(QPainter &p, int x, int y, QString s, QColor ink = black) {
         }
         x += 8;
     }
+    flush();
 }
 template <size_t H>
 void blit(QPainter &p, int x, int y, int width, const unsigned char (&planes)[2][H]) {
@@ -932,9 +954,16 @@ class Window : public QWidget {
 
 static std::vector<double> spectrumBandLevels(const std::array<short, 4096> &pcm, int bars);
 
+static int effectCount(QDate date = QDate::currentDate()) {
+    return date.month() == 12 ? 7 : 6;
+}
+
 static QStringList visualizerEffectNames() {
-    return {"Auto", "Copper bars", "Vertical bars", "Plasma",
-            "Checker floor", "Rotozoomer", "Starfield"};
+    QStringList names{"Auto", "Copper bars", "Vertical bars", "Plasma",
+                      "Checker floor", "Rotozoomer", "Starfield"};
+    if (effectCount() == 7)
+        names << "Snowscape";
+    return names;
 }
 
 
@@ -1146,6 +1175,59 @@ struct VisualizerCursor {
     ~VisualizerCursor() { restore(); }
 };
 
+class TrackOverlay {
+    QString text;
+    QElapsedTimer clock;
+    bool manual = false;
+
+  public:
+    void toggle(int mode) {
+        if (mode == 1 || text.isEmpty())
+            return;
+        if (clock.isValid() && clock.elapsed() < (manual ? 5000 : 6400)) {
+            clock.invalidate();
+            manual = false;
+        } else {
+            manual = true;
+            clock.start();
+        }
+    }
+    void refresh(const QString &label, int mode) {
+        if (label == text)
+            return;
+        text = label;
+        manual = manual && !text.isEmpty() && clock.isValid() && clock.elapsed() < 5000;
+        if (!text.isEmpty() && (mode == 0 || manual))
+            clock.start();
+        else
+            clock.invalidate();
+    }
+    bool visible(int mode) const {
+        return !text.isEmpty() && (mode == 1 ||
+            (clock.isValid() && clock.elapsed() < (manual ? 5000 : 6400)));
+    }
+    void draw(QPainter &p, int mode, int width, int height) const {
+        if (!visible(mode))
+            return;
+        p.save();
+        if (mode != 1)
+            p.setOpacity(qBound(0., ((manual ? 5000 : 6400) - clock.elapsed()) / 900., 1.));
+        QFont font("monospace");
+        font.setPixelSize(qMax(16, height / 26));
+        font.setBold(true);
+        p.setFont(font);
+        const QFontMetrics fm(font);
+        const int margin = qMax(16, height / 30);
+        const QString shown = fm.elidedText(text, Qt::ElideRight, width - margin * 4);
+        const QRect box(margin, height - fm.height() - margin * 3,
+                        fm.horizontalAdvance(shown) + margin * 2, fm.height() + margin);
+        p.fillRect(box, QColor(0, 0, 0, 180));
+        p.setPen(Qt::white);
+        p.drawText(box.adjusted(margin, 0, -margin, 0), Qt::AlignVCenter | Qt::AlignLeft, shown);
+        p.restore();
+    }
+};
+
 struct VisualizerSettings {
     int engine = 1;
     int effect = 0;
@@ -1191,7 +1273,11 @@ class VisualizerWindow : public QWidget {
     std::function<void(int)> effectChanged;
     QTimer timer;
     QImage frame;
-    QByteArray remainder;
+    double lowFilter = 0, midFilter = 0;
+    double openingTime = 0;
+    int availableEffects = effectCount();
+    WinterMotion winter;
+    QElapsedTimer calendarCheck;
     double bass = 0, mid = 0, high = 0, level = 0;
     double bassSmooth = 0, midSmooth = 0, highSmooth = 0;
     double phase = 0, beatFlash = 0;
@@ -1199,16 +1285,18 @@ class VisualizerWindow : public QWidget {
     double colorCycleTime = 0, colorCycleEnvelope = 0, colorCyclePhase = 0;
     double plasmaScroll = 0, checkerScroll = 0, starFloorScroll = 0, rotoColorShift = 0;
     double animSpeed = 1.0, copperSpeed = 1.3, colorCycleStrength = 1.0;
-    double copperThickness = 1.0;
+    struct CopperOrbit {
+        double phase, speed, offset, width;
+    };
+    std::array<CopperOrbit, 4> orbits{};
+    double innerRotation = 0;
     int spectrumBarWidth = 4;
     int paletteTheme = 0;
     double frameDt = 1.0 / 60.0;
     QElapsedTimer frameClock;
     int currentEffect = 0;
     double effectTime = 0;
-    QString overlayText;
-    QElapsedTimer overlayClock;
-    bool overlayActive = false;
+    TrackOverlay trackOverlay;
     QString noticeText;
     QElapsedTimer noticeClock;
     std::array<Star, 280> stars{};
@@ -1297,7 +1385,7 @@ class VisualizerWindow : public QWidget {
             s.z = z(rng);
             s.gold = tone(rng) != 0;
         }
-        std::uniform_real_distribution<double> sx(0.0, double(VW - 1)), sv(0.0, 0.98),
+        std::uniform_real_distribution<double> sx(0.0, 1.0), sv(0.0, 0.98),
             phase(0.0, 6.2831853), speed(0.6, 1.9), base(0.55, 1.15);
         for (auto &s : skyStars) {
             s.x = sx(rng);
@@ -1335,12 +1423,8 @@ class VisualizerWindow : public QWidget {
                       : 1.0 / 60.0;
         const QByteArray chunk = takePcm ? takePcm() : QByteArray();
         if (!chunk.isEmpty()) {
-            if (!remainder.isEmpty())
-                remainder.append(chunk);
-            else
-                remainder = chunk;
-            const auto *samples = reinterpret_cast<const short *>(remainder.constData());
-            const int n = remainder.size() / int(sizeof(short));
+            const auto *samples = reinterpret_cast<const short *>(chunk.constData());
+            const int n = chunk.size() / int(sizeof(short));
             const int keep = qMin(n & ~1, 4096);
             if (keep > 0) {
                 std::move(vizPcm.begin() + keep, vizPcm.end(), vizPcm.begin());
@@ -1348,24 +1432,32 @@ class VisualizerWindow : public QWidget {
             }
             double sumB = 0, sumM = 0, sumH = 0, sumL = 0;
             int blocks = 0;
-            double lp = bass, hp = 0;
             for (int i = 0; i + 1 < n; i += 2) {
                 const double x = (samples[i] + samples[i + 1]) / 65536.0;
-                lp += (x - lp) * 0.025;
-                const double highPass = x - lp;
-                hp += (highPass - hp) * 0.2;
-                sumB += lp * lp;
-                sumM += (x - lp - highPass) * (x - lp - highPass);
-                sumH += hp * hp;
+                lowFilter += (x - lowFilter) * 0.025;
+                const double residual = x - lowFilter;
+                midFilter += (residual - midFilter) * 0.2;
+                sumB += lowFilter * lowFilter;
+                sumM += midFilter * midFilter;
+                sumH += (residual - midFilter) * (residual - midFilter);
                 sumL += x * x;
                 blocks++;
             }
-            remainder.clear();
             if (blocks > 0) {
                 bass = std::sqrt(sumB / blocks);
                 mid = std::sqrt(sumM / blocks);
                 high = std::sqrt(sumH / blocks);
                 level = std::sqrt(sumL / blocks);
+                if (openingTime < .35 && level > .001) {
+                    const double dt = qMin(.35 - openingTime, blocks / 48000.);
+                    openingTime += dt;
+                    phase += dt * qMin(2., bass + 3 * mid + 5 * high);
+                    for (int i = 0; i < 4; ++i) {
+                        const double band = i < 2 ? bass : mid;
+                        orbits[i].offset += dt * qMin(.5, band);
+                        orbits[i].width += dt * qMin(.7, band * 2);
+                    }
+                }
             }
         } else {
             const int zeros = qMax(2, (int(frameDt * 48000.0) * 2) & ~1);
@@ -1422,54 +1514,58 @@ class VisualizerWindow : public QWidget {
             bandAmp[b] = qBound(0.0, peak, 1.0);
         }
         const int ramps[5] = {0, 1, 2, 3, 1};
-        const double gap = qMax(2.0, VH * 0.018);
-        const double laneHalf = VH / 10.0;
-        const double room = qMax(2.0, laneHalf - gap);
-        double centerY[5]{};
-        double half[5]{};
-        double warp[5]{};
-        double scale[5]{};
-        double amp[5]{};
-        for (int i = 0; i < 5; ++i) {
+        struct Bar {
+            double centre, depth, radius;
+            int ramp;
+            double light;
+        };
+        constexpr int innerCount = 2;
+        std::array<Bar, 4 + innerCount> barsByDepth;
+        // A shared cylinder in the Y/Z plane. Even at opposite extremes
+        // of the angular sway the minimum chord is .32 VH (> two radii).
+        const double rotation = .72 * t + .31 * std::sin(.43 * t) + .18 * std::sin(.79 * t);
+        for (int i = 0; i < 4; ++i) {
+            const auto &orbit = orbits[i];
+            const double a = rotation + orbit.phase + .16 * std::sin(t * orbit.speed + orbit.offset);
+            const double z = .5 + .5 * std::cos(a);
             const double e = bandAmp[i];
-            const double laneCenter = VH * (i + 0.5) / 5.0;
-            const double desiredScale =
-                0.88 + 0.28 * (0.5 + 0.5 * std::sin(t * (0.32 + i * 0.05) + i * 1.9));
-            const double rawCenter =
-                std::sin(t * (0.65 + i * 0.19) + i * 1.7) * room * 0.25 +
-                (e - 0.45) * room * 0.30;
-            const double rawHalf =
-                room * (0.35 + 0.30 * e + 0.04 * std::sin(t * 0.9 + i)) * copperThickness;
-            const double rawWarp = room * (0.10 + 0.25 * e);
-            const double total = std::abs(rawCenter) + rawHalf + rawWarp;
-            // Keep each bar inside its own horizontal lane. If audio would make
-            // it touch a neighbour, push it back along Z (shrink it) instead.
-            scale[i] = qMin(desiredScale, room / qMax(1.0, total));
-            centerY[i] = laneCenter + rawCenter * scale[i];
-            half[i] = rawHalf * scale[i];
-            warp[i] = rawWarp * scale[i];
-            amp[i] = (0.28 + 0.78 * e + beatFlash * 0.12) * qBound(0.65, scale[i], 1.1);
+            const double width = .77 + .23 * std::sin(t * (.69 + .13 * i) + orbit.offset);
+            const double radius = VH * qMin(.115, .014 + (.036 + .041 * z) * width * orbit.width + .024 * e);
+            const double centre = VH * (.5 + .36 * std::sin(a));
+            barsByDepth[i] = {centre, z, radius,
+                              ramps[i], .46 + .38 * z + .22 * e + .08 * beatFlash};
         }
-        for (int y = 0; y < VH; ++y) {
-            uchar *line = frame.scanLine(y);
-            for (int x = 0; x < VW; ++x) {
-                double best = 0;
-                int bestRamp = 0;
-                for (int i = 0; i < 5; ++i) {
-                    const double wy =
-                        y + std::sin(x * 0.018 + t * 1.3 + i * 1.4) * warp[i];
-                    const double d = std::abs(wy - centerY[i]);
-                    double k = qMax(0.0, 1.0 - d / qMax(1.0, half[i]));
-                    k = std::pow(k, 1.35) * amp[i];
-                    if (k > best) {
-                        best = k;
-                        bestRamp = ramps[i];
-                    }
+        // Integrate speed so a beat changes velocity without jumping position.
+        // The inner rim (.15 + .057) stays inside the outer bore (.36 - .115).
+        innerRotation -= frameDt * animSpeed * (.85 + 1.65 * softEnergy + 1.4 * pulse);
+        for (int i = 0; i < innerCount; ++i) {
+            const double a = innerRotation + i * (2 * std::numbers::pi / innerCount);
+            const double depth = .15 * std::cos(a);
+            const double z = .5 + depth / .30;
+            const double e = bandAmp[2 * i];
+            const double radius = VH * (.016 + .021 * z + .020 * e);
+            // Sort both pipes in the same depth coordinates.
+            barsByDepth[4 + i] = {VH * (.5 + .15 * std::sin(a)), .5 + depth / .72, radius,
+                                  (i + 2) % 4, .44 + .34 * z + .20 * e + .08 * beatFlash};
+        }
+        std::sort(barsByDepth.begin(), barsByDepth.end(),
+                  [](const Bar &a, const Bar &b) { return a.depth < b.depth; });
+        clearFrame(0);
+        // Paint opaque spans back to front. Brightness never decides occlusion.
+        for (int x = 0; x < VW; ++x) {
+            const double bend = VH * (.012 + .01 * pulse) * std::sin(x * .018 + t);
+            for (const auto &bar : barsByDepth) {
+                const double inv = 1. / bar.radius;
+                const double centre = bar.centre + bend;
+                const int top = qMax(0, int(std::ceil(centre - bar.radius)));
+                const int bottom = qMin(VH - 1, int(centre + bar.radius));
+                for (int y = top; y <= bottom; ++y) {
+                    const double v = (y - centre) * inv;
+                    const double glow = 1 - std::abs(v);
+                    const double glint = qMax(0., 1 - std::abs(v + .32) * 9);
+                    const double level = (.84 * glow + .47 * glint) * bar.light;
+                    frame.scanLine(y)[x] = uchar(bar.ramp * 16 + qBound(1, int(level * 15 + .5), 15));
                 }
-                int index = 0;
-                if (best > 0.03)
-                    index = bestRamp * 16 + qBound(1, int(std::lround(best * 15.0)), 15);
-                line[x] = uchar(index);
             }
         }
     }
@@ -1541,17 +1637,31 @@ class VisualizerWindow : public QWidget {
             blobs[i].invR2 = 1.0 / (2.0 * radius * radius);
         }
         const double colourShift = scroll + pulse * 2.0;
+        // Gaussian blobs are separable. Evaluate exponentials per column
+        // and row instead of four times per pixel.
+        std::array<std::array<double, 5>, 320> columns;
+        Q_ASSERT(VW <= int(columns.size()));
+        for (int x = 0; x < VW; ++x) {
+            const double nx = (x - cx) * invH;
+            for (int i = 0; i < 4; ++i) {
+                const double dx = nx - blobs[i].x;
+                columns[x][i] = std::exp(-dx * dx * blobs[i].invR2);
+            }
+            columns[x][4] = .14 * std::sin(nx * 4.0 + t * .9);
+        }
         for (int y = 0; y < VH; ++y) {
             uchar *line = frame.scanLine(y);
             const double ny = (y - cy) * invH;
+            double row[5];
+            for (int i = 0; i < 4; ++i) {
+                const double dy = ny - blobs[i].y;
+                row[i] = std::exp(-dy * dy * blobs[i].invR2);
+            }
+            row[4] = std::cos(ny * 4.4 - t * .7);
             for (int x = 0; x < VW; ++x) {
-                const double nx = (x - cx) * invH;
                 double v = 0;
-                for (const auto &b : blobs) {
-                    const double dx = nx - b.x, dy = ny - b.y;
-                    v += std::exp(-(dx * dx + dy * dy) * b.invR2);
-                }
-                v += 0.14 * std::sin(nx * 4.0 + t * 0.9) * std::cos(ny * 4.4 - t * 0.7);
+                for (int i = 0; i < 5; ++i)
+                    v += columns[x][i] * row[i];
                 const double bands = v * (6.8 + softEnergy * 0.2);
                 int index = int(std::floor(bands + colourShift));
                 index = ((index % 32) + 32) % 32;
@@ -1596,7 +1706,8 @@ class VisualizerWindow : public QWidget {
         const double highAmp = qBound(0.0, highSmooth * 8.0, 1.0);
         const double midAmp = qBound(0.0, midSmooth * 6.0, 1.0);
         for (const auto &s : skyStars) {
-            const int sx = qBound(0, int(s.x + 0.5), VW - 1);
+            const double drift = s.x + t * (0.008 + 0.009 * s.speed);
+            const int sx = int((drift - std::floor(drift)) * VW);
             const int sy = qBound(0, int(s.v * qMax(1, horizon - 2)), horizon - 1);
             const double rate = 1.0 + s.speed * (0.7 + highAmp * 2.8) + midAmp * 0.4;
             const double twinkle = 0.5 + 0.5 * std::sin(t * rate + s.phase);
@@ -1604,13 +1715,9 @@ class VisualizerWindow : public QWidget {
             const double shine = qBound(0.0, s.base * (0.25 + 0.75 * twinkle) * energy, 1.0);
             const int level = qBound(1, int(std::lround(1.0 + shine * 6.0)), 7);
             const int index = 32 + level;
-            frame.scanLine(sy)[sx] = uchar(index);
-            if (level >= 6 && sy + 1 < horizon) {
-                if (sx + 1 < VW) {
-                    frame.scanLine(sy)[sx + 1] = uchar(index);
-                    frame.scanLine(sy + 1)[sx + 1] = uchar(index);
-                }
-                frame.scanLine(sy + 1)[sx] = uchar(index);
+            if (level >= 5 && sx > 0 && sx + 1 < VW && sy > 0 && sy + 1 < horizon) {
+                frame.scanLine(sy)[sx - 1] = frame.scanLine(sy)[sx + 1] = uchar(index - 3);
+                frame.scanLine(sy - 1)[sx] = frame.scanLine(sy + 1)[sx] = uchar(index - 3);
             }
         }
     }
@@ -1624,20 +1731,31 @@ class VisualizerWindow : public QWidget {
             palette[i] = base[(i + shift) % 32];
         const double t = phase;
         const double bassAmp = qBound(0.0, bassSmooth * 5.0, 1.0);
-        const double angle = t * 0.55 + bassAmp * 0.35 * std::sin(t * 0.6);
-        const double zoom = 3.4 + 0.8 * std::sin(t * 0.33) + bassAmp * 1.0;
-        const double ca = std::cos(angle), sa = std::sin(angle);
-        const double cx = VW * 0.5, cy = VH * 0.5;
+        // A periodic relief map, sampled with one affine step per pixel.
+        static const auto tile = [] {
+            std::array<uchar, 128 * 128> pixels{};
+            for (int y = 0; y < 128; ++y) {
+                for (int x = 0; x < 128; ++x) {
+                    const double u = x * 6.283185307 / 128, v = y * 6.283185307 / 128;
+                    const double relief = 9 * std::cos(u) * std::cos(v) +
+                                          4 * std::sin(2 * u + std::sin(3 * v)) +
+                                          2 * std::cos(4 * v - 2 * u);
+                    pixels[y * 128 + x] = uchar(16 + relief);
+                }
+            }
+            return pixels;
+        }();
+        const double angle = 2.7 * std::sin(t * .37) + 1.1 * std::sin(t * .71);
+        const double step = 128.0 / VH * std::exp(0.55 + 1.05 * std::sin(.58 * t)
+                                                 + .25 * std::sin(.23 * t) - .18 * bassAmp);
+        const double du = step * std::cos(angle), dv = step * std::sin(angle);
+        const double cx = 128 + 70 * std::sin(.49 * t), cy = 128 + 90 * std::cos(.31 * t);
         for (int y = 0; y < VH; ++y) {
             uchar *line = frame.scanLine(y);
-            for (int x = 0; x < VW; ++x) {
-                const double nx = (x - cx) / double(VH), ny = (y - cy) / double(VH);
-                const double u = (nx * ca - ny * sa) * zoom + t * 0.9;
-                const double v = (nx * sa + ny * ca) * zoom + t * 0.45;
-                int hue = int(std::floor((u * 0.75 - v * 0.95) * 12.0));
-                hue = ((hue % 32) + 32) % 32;
-                line[x] = uchar(hue);
-            }
+            double u = cx - VW * .5 * du - (y - VH * .5) * dv;
+            double v = cy - VW * .5 * dv + (y - VH * .5) * du;
+            for (int x = 0; x < VW; ++x, u += du, v += dv)
+                line[x] = tile[(int(std::floor(v)) & 127) * 128 + (int(std::floor(u)) & 127)];
         }
     }
     void renderStarfield(std::array<QRgb, 64> &palette) {
@@ -1767,19 +1885,35 @@ class VisualizerWindow : public QWidget {
     void renderFrame() {
         if (frame.isNull())
             return;
+        if (!calendarCheck.isValid() || calendarCheck.elapsed() >= 1000) {
+            availableEffects = effectCount();
+            calendarCheck.start();
+            if (currentEffect >= availableEffects) {
+                currentEffect = 0;
+                config.effect = 0;
+                effectTime = 0;
+            }
+        }
         int fx = currentEffect;
-        if (config.effect == 0) {
+        if (config.effect == 0 || config.effect > availableEffects) {
             effectTime += frameDt;
             if (effectTime >= qMax(1, config.interval)) {
                 effectTime = 0;
-                currentEffect = (currentEffect + 1) % 6;
+                currentEffect = (currentEffect + 1) % availableEffects;
                 fx = currentEffect;
             }
         } else {
-            fx = qBound(0, config.effect - 1, 5);
+            fx = config.effect - 1;
             currentEffect = fx;
         }
         std::array<QRgb, 64> palette{};
+        updateFrameSize(width(), height());
+        if (fx == 6) {
+            winter.advance(frameDt, pulse, midSmooth, softEnergy,
+                           qBound(0.0, highSmooth * 8.0, 1.0));
+            drawSnowscape(frame, phase, pulse, highSmooth, winter);
+            return;
+        }
         if (fx == 0)
             renderCopperBars(palette);
         else if (fx == 1)
@@ -1795,13 +1929,18 @@ class VisualizerWindow : public QWidget {
         applyPalette(palette);
     }
     void updateFrameSize(int w, int h) {
-        const int newW = 320;
-        const int newH = qBound(80, int(std::lround(newW * double(qMax(1, h)) / qMax(1, w))), 500);
-        if (!frame.isNull() && newW == VW && newH == VH)
+        const int newW = currentEffect == 3 || currentEffect == 6 ? 640 : 320;
+        const auto format = currentEffect == 6 ? QImage::Format_RGB32 : QImage::Format_Indexed8;
+        const int newH = qBound(newW / 4, int(std::lround(newW * double(qMax(1, h)) / qMax(1, w))),
+                                newW * 500 / 320);
+        if (!frame.isNull() && newW == VW && newH == VH && frame.format() == format)
             return;
         VW = newW;
         VH = newH;
-        frame = QImage(VW, VH, QImage::Format_Indexed8);
+        frame = QImage(VW, VH, format);
+        frame.fill(0);
+        if (format == QImage::Format_RGB32)
+            return;
         std::array<QRgb, 64> black{};
         applyPalette(black);
     }
@@ -1812,9 +1951,12 @@ class VisualizerWindow : public QWidget {
     void paintEvent(QPaintEvent *) override {
         QPainter p(this);
         p.setRenderHint(QPainter::SmoothPixmapTransform, false);
-        p.fillRect(rect(), Qt::black);
-        if (!frame.isNull())
-            p.drawImage(rect(), frame);
+        if (frame.isNull())
+            p.fillRect(rect(), Qt::black);
+        else
+            // Expand the small palette once, rather than looking up a colour
+            // for every destination pixel on high-resolution displays.
+            p.drawImage(rect(), frame.convertToFormat(QImage::Format_RGB32));
         if (!noticeText.isEmpty() && noticeClock.isValid() && noticeClock.elapsed() < 2400) {
             const qint64 elapsed = noticeClock.elapsed();
             double alpha = 1.0;
@@ -1837,30 +1979,7 @@ class VisualizerWindow : public QWidget {
                            Qt::AlignVCenter | Qt::AlignLeft, shown);
             }
         }
-        if (config.overlay != 2 && overlayActive && !overlayText.isEmpty()) {
-            double alpha = 1.0;
-            if (config.overlay == 0) {
-                const qint64 elapsed = overlayClock.elapsed();
-                if (elapsed > 5500)
-                    alpha = qMax(0.0, 1.0 - (elapsed - 5500) / 900.0);
-            }
-            if (alpha > 0.01) {
-                QFont font("monospace");
-                font.setPixelSize(qMax(16, height() / 26));
-                font.setBold(true);
-                p.setFont(font);
-                const QFontMetrics fm(font);
-                const int margin = qMax(16, height() / 30);
-                const QString shown = fm.elidedText(overlayText, Qt::ElideRight, width() - margin * 4);
-                const QRect textRect = fm.boundingRect(shown);
-                const QRect box(margin, height() - textRect.height() - margin * 3,
-                                textRect.width() + margin * 2, textRect.height() + margin);
-                p.fillRect(box, QColor(0, 0, 0, int(170 * alpha)));
-                p.setPen(QColor(255, 255, 255, int(240 * alpha)));
-                p.drawText(box.adjusted(margin, 0, -margin, 0),
-                           Qt::AlignVCenter | Qt::AlignLeft, shown);
-            }
-        }
+        trackOverlay.draw(p, config.overlay, width(), height());
     }
     void keyPressEvent(QKeyEvent *e) override {
         if (e->key() == Qt::Key_Escape || e->key() == Qt::Key_5) {
@@ -1872,7 +1991,7 @@ class VisualizerWindow : public QWidget {
         const bool prev = e->key() == Qt::Key_Left || e->key() == Qt::Key_PageUp ||
                           e->key() == Qt::Key_BracketLeft || e->key() == Qt::Key_P;
         if (next || prev) {
-            currentEffect = (currentEffect + 6 + (next ? 1 : -1)) % 6;
+            currentEffect = (currentEffect + availableEffects + (next ? 1 : -1)) % availableEffects;
             config.effect = currentEffect + 1;
             effectTime = 0;
             if (effectChanged)
@@ -1880,10 +1999,15 @@ class VisualizerWindow : public QWidget {
             update();
             return;
         }
+        if (e->key() == Qt::Key_T || e->key() == Qt::Key_A) {
+            if (!e->isAutoRepeat())
+                trackOverlay.toggle(config.overlay);
+            return;
+        }
         if (e->key() == Qt::Key_I) {
             noticeText = "Effect: " + visualizerEffectNames().value(currentEffect + 1) +
                          (config.effect == 0 ? " (Auto)" : "") + " - " +
-                         visualThemes().at(paletteTheme).name;
+                         (currentEffect == 6 ? QString("Winter") : QString(visualThemes().at(paletteTheme).name));
             noticeClock.restart();
             update();
             return;
@@ -1901,8 +2025,12 @@ class VisualizerWindow : public QWidget {
             return;
         }
         if (e->key() == Qt::Key_C) {
-            paletteTheme = (paletteTheme + 1) % int(visualThemes().size());
-            noticeText = "Palette: " + QString(visualThemes().at(paletteTheme).name);
+            if (currentEffect == 6)
+                noticeText = "Palette: Winter";
+            else {
+                paletteTheme = (paletteTheme + 1) % int(visualThemes().size());
+                noticeText = "Palette: " + QString(visualThemes().at(paletteTheme).name);
+            }
             noticeClock.restart();
             update();
             return;
@@ -1926,12 +2054,21 @@ class VisualizerWindow : public QWidget {
         setFocusPolicy(Qt::StrongFocus);
         setWindowTitle("HippoPlayer Visualizer");
         setCursor(Qt::BlankCursor);
-        currentEffect = config.effect > 0 ? qBound(0, config.effect - 1, 5) : 0;
+        if (config.effect > availableEffects)
+            config.effect = 0;
+        currentEffect = qMax(0, config.effect - 1);
         auto unitRandom = [] { return QRandomGenerator::global()->generateDouble(); };
         animSpeed = 0.84 + 0.16 * unitRandom();
         copperSpeed = 1.25 + 0.16 * unitRandom();
         colorCycleStrength = 0.70 + 0.45 * unitRandom();
-        copperThickness = 0.85 + 0.30 * unitRandom();
+        rng.seed(QRandomGenerator::global()->generate());
+        phase = unitRandom() * 60;
+        innerRotation = unitRandom() * 2 * std::numbers::pi;
+        checkerScroll = unitRandom() * 2;
+        starFloorScroll = unitRandom() * 2;
+        for (int i = 0; i < 4; ++i)
+            orbits[i] = {i * 1.5707963267948966, .49 + .13 * i + unitRandom() * .08,
+                         unitRandom() * 6.28, .65 + unitRandom() * .6};
         spectrumBarWidth = unitRandom() < 0.5 ? 3 : 4;
         paletteTheme = QRandomGenerator::global()->bounded(int(visualThemes().size()));
         initStars();
@@ -1943,16 +2080,7 @@ class VisualizerWindow : public QWidget {
         connect(&timer, &QTimer::timeout, this, [this] {
             updateAudio();
             const QString text = nowPlaying ? nowPlaying() : QString();
-            if (!text.isEmpty() && text != overlayText) {
-                overlayText = text;
-                overlayClock.restart();
-                overlayActive = true;
-            }
-            if (config.overlay == 0 && overlayActive && overlayClock.elapsed() > 6400) {
-                overlayActive = false;
-            } else if (config.overlay == 1 && !overlayText.isEmpty()) {
-                overlayActive = true;
-            }
+            trackOverlay.refresh(text, config.overlay);
             renderFrame();
             update();
         });
@@ -1971,7 +2099,6 @@ class VisualizerWindow : public QWidget {
 };
 
 #ifdef WITH_PROJECTM
-#include <QOpenGLWidget>
 #include <QOpenGLWindow>
 #include <QOpenGLFunctions>
 #include <QOpenGLContext>
@@ -1994,15 +2121,14 @@ class ProjectMGlVisualizerWindow : public QWidget {
         QString preferredPreset;
         int presetInterval = 15;
         int overlayMode = 0;
-        QString overlayText;
-        QElapsedTimer overlayClock;
-        bool overlayActive = false;
+        TrackOverlay trackOverlay;
         QString noticeText;
         QElapsedTimer noticeClock;
         std::function<void()> failureHandler;
         bool failureNotified = false;
 
       public:
+        void toggleTrack() { trackOverlay.toggle(overlayMode); }
         explicit GlWidget(QWidget *parent, std::function<QByteArray()> pcm,
                           QString preferred, int interval, int overlay,
                           std::function<QString()> label,
@@ -2091,32 +2217,10 @@ class ProjectMGlVisualizerWindow : public QWidget {
                 return;
             }
             const QString text = nowPlaying ? nowPlaying() : QString();
-            if (!text.isEmpty() && text != overlayText) {
-                overlayText = text;
-                overlayClock.restart();
-                overlayActive = true;
-            }
-            const bool showOverlay =
-                overlayMode != 2 && overlayActive &&
-                (overlayMode == 1 || overlayClock.elapsed() < 6000);
-            if (overlayMode == 0 && overlayClock.elapsed() > 6200)
-                overlayActive = false;
-            if (showOverlay) {
+            trackOverlay.refresh(text, overlayMode);
+            if (trackOverlay.visible(overlayMode)) {
                 QPainter painter(this);
-                QFont font("monospace");
-                font.setPixelSize(qMax(16, height() / 26));
-                font.setBold(true);
-                painter.setFont(font);
-                const QFontMetrics fm(font);
-                const int margin = qMax(16, height() / 30);
-                const QString shown = fm.elidedText(overlayText, Qt::ElideRight, width() - margin * 4);
-                const QRect textRect = fm.boundingRect(shown);
-                const QRect box(margin, height() - textRect.height() - margin * 3,
-                                textRect.width() + margin * 2, textRect.height() + margin);
-                painter.fillRect(box, QColor(0, 0, 0, 180));
-                painter.setPen(Qt::white);
-                painter.drawText(box.adjusted(margin, 0, -margin, 0),
-                                 Qt::AlignVCenter | Qt::AlignLeft, shown);
+                trackOverlay.draw(painter, overlayMode, width(), height());
             }
             if (!noticeText.isEmpty() && noticeClock.isValid() && noticeClock.elapsed() < 2400) {
                 const qint64 elapsed = noticeClock.elapsed();
@@ -2232,6 +2336,9 @@ class ProjectMGlVisualizerWindow : public QWidget {
             cyclePreset(-1);
         } else if (e->key() == Qt::Key_R) {
             cyclePreset(0);
+        } else if (e->key() == Qt::Key_T || e->key() == Qt::Key_A) {
+            if (!e->isAutoRepeat())
+                gl->toggleTrack();
         } else if (e->key() == Qt::Key_I) {
             const QString name = gl->presetName();
             gl->showNotice(name.isEmpty() ? QString("Preset: (none)")
@@ -2279,9 +2386,7 @@ class ProjectMOffscreenVisualizerWindow : public QWidget {
     QString preferredPreset;
     int presetInterval = 15;
     int overlayMode = 0;
-    QString overlayText;
-    QElapsedTimer overlayClock;
-    bool overlayActive = false;
+    TrackOverlay trackOverlay;
     QString noticeText;
     QElapsedTimer noticeClock;
     QImage frame;
@@ -2389,38 +2494,14 @@ class ProjectMOffscreenVisualizerWindow : public QWidget {
 #endif
 
         const QString text = nowPlaying ? nowPlaying() : QString();
-        if (!text.isEmpty() && text != overlayText) {
-            overlayText = text;
-            overlayClock.restart();
-            overlayActive = true;
-        }
-        if (overlayMode == 0 && overlayClock.elapsed() > 6200)
-            overlayActive = false;
+        trackOverlay.refresh(text, overlayMode);
     }
     void paintEvent(QPaintEvent *) override {
         QPainter painter(this);
         painter.fillRect(rect(), Qt::black);
         if (!frame.isNull())
             painter.drawImage(rect(), frame);
-        const bool showOverlay =
-            overlayMode != 2 && overlayActive &&
-            (overlayMode == 1 || overlayClock.elapsed() < 6000);
-        if (showOverlay) {
-            QFont font("monospace");
-            font.setPixelSize(qMax(16, height() / 26));
-            font.setBold(true);
-            painter.setFont(font);
-            const QFontMetrics fm(font);
-            const int margin = qMax(16, height() / 30);
-            const QString shown = fm.elidedText(overlayText, Qt::ElideRight, width() - margin * 4);
-            const QRect textRect = fm.boundingRect(shown);
-            const QRect box(margin, height() - textRect.height() - margin * 3,
-                            textRect.width() + margin * 2, textRect.height() + margin);
-            painter.fillRect(box, QColor(0, 0, 0, 180));
-            painter.setPen(Qt::white);
-            painter.drawText(box.adjusted(margin, 0, -margin, 0),
-                             Qt::AlignVCenter | Qt::AlignLeft, shown);
-        }
+        trackOverlay.draw(painter, overlayMode, width(), height());
         if (!noticeText.isEmpty() && noticeClock.isValid() && noticeClock.elapsed() < 2400) {
             const qint64 elapsed = noticeClock.elapsed();
             double alpha = 1.0;
@@ -2457,6 +2538,9 @@ class ProjectMOffscreenVisualizerWindow : public QWidget {
             cyclePreset(-1);
         } else if (e->key() == Qt::Key_R) {
             cyclePreset(0);
+        } else if (e->key() == Qt::Key_T || e->key() == Qt::Key_A) {
+            if (!e->isAutoRepeat())
+                trackOverlay.toggle(overlayMode);
         } else if (e->key() == Qt::Key_I) {
             const QString name = renderer.name();
             showNotice(name.isEmpty() ? QString("Preset: (none)")
@@ -2599,6 +2683,12 @@ std::vector<double> spectrumBandLevels(const std::array<short, 4096> &pcm, int b
     constexpr double dBFloor = -72.;
     bars = qMax(1, bars);
     const double windowSum = n / 2.;
+    static const auto window = [] {
+        std::array<double, n> weights{};
+        for (int i = 0; i < n; ++i)
+            weights[i] = .5 - .5 * std::cos(2 * std::numbers::pi * i / n);
+        return weights;
+    }();
     std::array<std::complex<double>, n> a;
     double mean = 0;
     for (int i = 0; i < n; i++)
@@ -2606,7 +2696,7 @@ std::vector<double> spectrumBandLevels(const std::array<short, 4096> &pcm, int b
     mean /= n;
     for (int i = 0, j = 0; i < n; i++) {
         const double sample = (pcm[2 * i] + pcm[2 * i + 1]) / 65536. - mean;
-        a[j] = sample * (.5 - .5 * cos(2 * std::numbers::pi * i / n));
+        a[j] = sample * window[i];
         int bit = n / 2;
         while (bit && (j & bit)) {
             j ^= bit;
@@ -2697,6 +2787,7 @@ class Hippo : public Window {
     QHash<QString, ArchiveItem> archiveItemByKey;
     QList<SearchSnapshot> searchHistory;
     QHash<QString, QString> streamResolveCache;
+    QPointer<QNetworkReply> streamWrapperReply;
     QString searchStatus;
     bool radioIndexBusy = false;
     bool radioIndexLoaded = false;
@@ -2723,6 +2814,7 @@ class Hippo : public Window {
     bool archiveSaveBusy = false;
     int modlandFormats = Modland::AllFormats;
     int folderDividerColor = 0;
+    ListFormat listFormat;
     VisualizerSettings visualizerSettings;
     QPointer<QWidget> visualizerWindow;
     int prefsTab = 0;
@@ -2796,30 +2888,53 @@ class Hippo : public Window {
                 label += " (" + detail.join(" - ") + ")";
             return label;
         }
-        TrackMeta m;
-        auto fill = [&](const TrackMeta &source) {
-            if (m.title.isEmpty())
-                m.title = source.title;
-            if (m.artist.isEmpty())
-                m.artist = source.artist;
-            if (m.album.isEmpty())
-                m.album = source.album;
-        };
-        if (const auto it = playlistMetadata.constFind(file);
-            it != playlistMetadata.constEnd())
-            fill(*it);
-        if (const auto it = archiveMetadata.constFind(file);
-            it != archiveMetadata.constEnd())
-            fill(*it);
-        if (const auto it = metadataCache.constFind(file);
-            it != metadataCache.constEnd())
-            fill(*it);
-        if (m.isEmpty())
-            return nameOf(file);
-        QString label = m.title.isEmpty() ? nameOf(file) : m.title;
-        if (!m.artist.isEmpty())
-            label += " [" + m.artist + "]";
-        return label;
+        return listFormat.label(mergedMetadata(file), file, nameOf(file));
+    }
+
+    static QString formatSample(const ListFormat &format) {
+        return format.label({"Starlight", "Echo", "Orbit"}, "/Music/Orbit/01.mod", "01.mod");
+    }
+    void editListFormat() {
+        QDialog dialog(this);
+        dialog.setWindowTitle("Playlist row format");
+        auto *layout = new QVBoxLayout(&dialog);
+        auto *combo = new QComboBox(&dialog);
+        combo->setEditable(true);
+        combo->addItems({ListFormat::standard(), "{title}", "{artist} - {title}",
+                         "{title} [{artist}] ({album})", "{artist} - {title} ({album})", "{filename}"});
+        auto *edit = combo->lineEdit();
+        edit->setMaxLength(256);
+        edit->setText(listFormat.pattern());
+        layout->addWidget(combo);
+        auto *fields = new QHBoxLayout;
+        for (const auto &field : ListFormat::fields()) {
+            auto *button = new QPushButton(field, &dialog);
+            button->setAutoDefault(false);
+            fields->addWidget(button);
+            connect(button, &QPushButton::clicked, &dialog, [edit, field] {
+                edit->insert(field);
+                edit->setFocus();
+            });
+        }
+        layout->addLayout(fields);
+        auto *preview = new QLabel(formatSample(listFormat), &dialog);
+        preview->setTextFormat(Qt::PlainText);
+        preview->setWordWrap(true);
+        layout->addWidget(preview);
+        connect(edit, &QLineEdit::textChanged, &dialog, [preview](const QString &value) {
+            preview->setText(formatSample(ListFormat(value)));
+        });
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel |
+                                             QDialogButtonBox::RestoreDefaults, &dialog);
+        layout->addWidget(buttons);
+        connect(buttons->button(QDialogButtonBox::RestoreDefaults), &QPushButton::clicked,
+                &dialog, [edit] { edit->setText(ListFormat::standard()); });
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        if (dialog.exec() == QDialog::Accepted) {
+            listFormat = ListFormat(edit->text());
+            update();
+        }
     }
 
     QString playingMetadataLine() const {
@@ -2883,7 +2998,8 @@ class Hippo : public Window {
         TrackMeta current{audio.title.trimmed(), audio.artist.trimmed(), audio.album.trimmed()};
         if (current.isEmpty())
             return;
-        auto &cached = metadataCache[audio.file];
+        const auto key = playing.startsWith(Modland::base) ? playing : audio.file;
+        auto &cached = metadataCache[key];
         bool changed = false;
         if (cached.title.isEmpty() && !current.title.isEmpty()) {
             cached.title = current.title;
@@ -2902,7 +3018,7 @@ class Hippo : public Window {
     }
 
     void requestVisibleMetadata() {
-        if (metadataJobRunning)
+        if (metadataJobRunning || view == 2)
             return;
         const auto &current = list();
         QStringList batch;
@@ -2912,8 +3028,8 @@ class Hippo : public Window {
             if (file.startsWith("http") || file.startsWith(Modland::base) || divider(file) ||
                 metadataCache.contains(file) || metadataPending.contains(file))
                 continue;
-            const QFileInfo info(file);
-            if (!info.isFile() || !info.isReadable())
+            if (file.startsWith("radio-") || file.startsWith("archive-") ||
+                file.startsWith("hvsc-"))
                 continue;
             metadataPending.insert(file);
             batch << file;
@@ -2954,8 +3070,12 @@ class Hippo : public Window {
                 update();
         });
         watcher->setFuture(QtConcurrent::run([batch, results] {
-            for (const auto &path : batch)
-                results->append({path, readTrackMetadata(path)});
+            for (const auto &path : batch) {
+                const QFileInfo info(path);
+                const auto meta = info.isFile() && info.isReadable() ? readTrackMetadata(path)
+                                                                     : TrackMeta{};
+                results->append({path, meta});
+            }
         }));
     }
     void toggleListBox() {
@@ -3798,10 +3918,16 @@ class Hippo : public Window {
         ensureCursorVisible();
         update();
     }
+    void cancelAlbumSort() {
+        ++albumSortGeneration;
+        if (scanStatus == "Reading album metadata...")
+            scanStatus.clear();
+    }
     void sortList(SortMode mode = SortMode::Filename) {
         if (view == 2 || list().isEmpty())
             return;
-        const int serial = ++albumSortGeneration;
+        cancelAlbumSort();
+        const int serial = albumSortGeneration;
         if (mode != SortMode::Album) {
             applySort(mode);
             return;
@@ -3812,8 +3938,7 @@ class Hippo : public Window {
                 entry.startsWith("radio-") || entry.startsWith("archive-") ||
                 entry.startsWith("hvsc-"))
                 continue;
-            if (mergedMetadata(entry).album.isEmpty() && !metadataCache.contains(entry) &&
-                QFileInfo(entry).isFile())
+            if (!metadataCache.contains(entry) && mergedMetadata(entry).album.isEmpty())
                 needed << entry;
         }
         if (needed.isEmpty()) {
@@ -3841,8 +3966,14 @@ class Hippo : public Window {
                 });
         watcher->setFuture(QtConcurrent::run([needed] {
             QList<QPair<QString, TrackMeta>> results;
-            for (const auto &entry : needed)
-                results.append({entry, readTrackMetadata(entry)});
+            QSet<QString> seen;
+            for (const auto &entry : needed) {
+                if (seen.contains(entry))
+                    continue;
+                seen.insert(entry);
+                if (QFileInfo(entry).isFile())
+                    results.append({entry, readTrackMetadata(entry)});
+            }
             return results;
         }));
     }
@@ -3922,6 +4053,8 @@ class Hippo : public Window {
         update();
     }
     void setView(int n) {
+        if (view != n)
+            cancelAlbumSort();
         view = n;
         markedRows.clear();
         cancelListInteraction();
@@ -4761,12 +4894,25 @@ class Hippo : public Window {
         auto dest = QFileDialog::getSaveFileName(this, "Download", directory + "/" + nameOf(url));
         if (dest.isEmpty())
             return;
-        download.fetch(url, [this, dest](QString path) {
+        download.fetch(url, [this, dest, url](QString path) {
+            if (Modland::stereoPair(url)) {
+                const auto companion = QFileInfo(dest).absoluteDir().filePath(
+                    QFileInfo(dest).completeBaseName() + ".str");
+                if (!dest.endsWith(".mus", Qt::CaseInsensitive) ||
+                    !QFile::copy(path.chopped(3) + "str", companion)) {
+                    QMessageBox::warning(this, "Download",
+                                         "Choose a .mus filename with an unused .str companion name.");
+                    return;
+                }
+            }
             QFile f(path);
             QSaveFile out(dest);
             if (!f.open(QFile::ReadOnly) || !out.open(QFile::WriteOnly) ||
-                out.write(f.readAll()) != f.size() || !out.commit())
+                out.write(f.readAll()) != f.size() || !out.commit()) {
+                if (Modland::stereoPair(url))
+                    QFile::remove(dest.chopped(3) + "str");
                 QMessageBox::warning(this, "Download", "Could not save file");
+            }
         });
     }
     static bool supported(const QFileInfo &f) {
@@ -4781,6 +4927,16 @@ class Hippo : public Window {
         auto ext = f.suffix().toLower();
         if (ext == "ftm")
             return isFamiTrackerFile(f.absoluteFilePath());
+        if (ext == "mus")
+            return isAlternateMus(f.absoluteFilePath())
+#ifdef WITH_SID
+                   || isC64SidplayerMus(f.absoluteFilePath())
+#endif
+                ;
+#ifdef WITH_LIBKSS
+        if (ext == "mgs" || ext == "mbm" || ext == "bgm")
+            return true;
+#endif
         return exts.contains(ext) || isModule(f);
     }
     static bool byName(const QString &a, const QString &b) {
@@ -5225,6 +5381,10 @@ class Hippo : public Window {
             QMessageBox::warning(this, "Save failed", f.errorString());
     }
     void stop() {
+        if (auto *pending = streamWrapperReply.data()) {
+            streamWrapperReply.clear();
+            pending->abort();
+        }
         download.cancel();
         audio.stop();
         advance = false;
@@ -5248,8 +5408,12 @@ class Hippo : public Window {
         request.setHeader(QNetworkRequest::UserAgentHeader, "HippoPlayer/" HIPPO_VERSION);
         request.setTransferTimeout(15000);
         QNetworkReply *reply = searchNetwork.get(request);
+        streamWrapperReply = reply;
         connect(reply, &QNetworkReply::finished, this, [this, reply, url, sub] {
             reply->deleteLater();
+            if (streamWrapperReply != reply)
+                return;
+            streamWrapperReply.clear();
             QString resolved;
             if (reply->error() == QNetworkReply::NoError) {
                 const QString text = QString::fromUtf8(reply->readAll());
@@ -5270,6 +5434,8 @@ class Hippo : public Window {
     }
     void startTrack(int index) {
         auto &tracks = items(source);
+        if (index < 0)
+            return;
         while (index < tracks.size() && divider(tracks[index]))
             ++index;
         if (index >= tracks.size())
@@ -5433,6 +5599,8 @@ class Hippo : public Window {
         const QString key = playing.isEmpty() ? audio.file : playing;
         const TrackMeta meta = mergedMetadata(key);
         QString title = meta.title.isEmpty() ? audio.title.trimmed() : meta.title.trimmed();
+        if (title.isEmpty())
+            title = nameOf(key);
         QString artist = meta.artist.isEmpty() ? audio.artist.trimmed() : meta.artist.trimmed();
         QString album = meta.album.isEmpty() ? audio.album.trimmed() : meta.album.trimmed();
         QStringList parts;
@@ -6030,7 +6198,7 @@ class Hippo : public Window {
         for (int i = 0; i < rows() && i + top < list().size(); i++) {
             int j = top + i, y = y0 + 2 + i * 9;
             auto &file = list()[j];
-            QString label = displayLabel(file);
+            QString label = view == 2 ? nameOf(file) : displayLabel(file);
             QColor dividerBg = grey, dividerFg = black;
             const int dColor = dividerColor(file);
             if (divider(file)) {
@@ -6247,6 +6415,9 @@ class Hippo : public Window {
             const QString sample = "-- Example --";
             text(p, 9 + (246 - sample.size() * 8) / 2, y0 + 45, sample, foreground);
             text(p, 9, y0 + 69, "Applies to new folder dividers.");
+            prefs.gadget(p, {9, y0 + 83, 246, 14}, ("Format: " + listFormat.pattern()).left(29),
+                         "Edit playlist row format", [this](bool) { editListFormat(); });
+            text(p, 9, y0 + 102, formatSample(listFormat).left(30));
         } else if (prefsTab == 4) {
             const QStringList engines{"Built-in", "projectM"};
             const QStringList effects = visualizerEffectNames();
@@ -6261,8 +6432,12 @@ class Hippo : public Window {
             };
             row(y0, "Visualizer", engines.value(visualizerSettings.engine),
                 [this](bool) { visualizerSettings.engine = (visualizerSettings.engine + 1) % 2; });
-            row(y0 + 16, "Built-in effect", effects.value(visualizerSettings.effect),
-                [this](bool) { visualizerSettings.effect = (visualizerSettings.effect + 1) % 7; });
+            row(y0 + 16, "Built-in effect", effects.value(visualizerSettings.effect, "Auto"),
+                [this](bool) {
+                    const int count = effectCount();
+                    const int effect = visualizerSettings.effect;
+                    visualizerSettings.effect = effect > count ? 1 : (effect + 1) % (count + 1);
+                });
             const QString presetName = visualizerSettings.preset.isEmpty()
                                            ? QString("Random")
                                            : QFileInfo(visualizerSettings.preset).completeBaseName();
@@ -6297,7 +6472,7 @@ class Hippo : public Window {
                 });
             row(y0 + 64, "Overlay", overlays.value(visualizerSettings.overlay),
                 [this](bool) { visualizerSettings.overlay = (visualizerSettings.overlay + 1) % 3; });
-            text(p, 9, y0 + 84, "Arrows change effect; I: name");
+            text(p, 9, y0 + 84, "Arrows: next/prev I:name T:song");
             text(p, 9, y0 + 96, "C: palette; L: lock in Auto");
         } else if (prefsTab == 5) {
             const auto url = scrobbler.serverUrl();
@@ -6473,6 +6648,7 @@ class Hippo : public Window {
         modlandFormats =
             settings.value("modlandFormats", int(Modland::AllFormats)).toInt() & Modland::AllFormats;
         folderDividerColor = qBound(0, settings.value("folderDividerColor", 0).toInt(), 3);
+        listFormat = ListFormat(settings.value("listFormat").toString());
         if (!settings.contains("visualEngineVersion")) {
             visualizerSettings.engine = 1;
             settings.setValue("visualEngine", 1);
@@ -6480,7 +6656,7 @@ class Hippo : public Window {
         } else {
             visualizerSettings.engine = qBound(0, settings.value("visualEngine", 1).toInt(), 1);
         }
-        visualizerSettings.effect = qBound(0, settings.value("visualEffect", 0).toInt(), 6);
+        visualizerSettings.effect = qBound(0, settings.value("visualEffect", 0).toInt(), 7);
         visualizerSettings.overlay = qBound(0, settings.value("visualOverlay", 0).toInt(), 2);
         visualizerSettings.interval = qBound(1, settings.value("visualInterval", 15).toInt(), 600);
         visualizerSettings.preset = settings.value("visualProjectMPreset").toString();
@@ -6640,6 +6816,7 @@ class Hippo : public Window {
         settings.setValue("sidFilter", audio.sidSettings.filter);
         settings.setValue("modlandFormats", modlandFormats);
         settings.setValue("folderDividerColor", folderDividerColor);
+        settings.setValue("listFormat", listFormat.pattern());
         settings.setValue("visualEngine", visualizerSettings.engine);
         settings.setValue("visualEngineVersion", 1);
         settings.setValue("visualEffect", visualizerSettings.effect);

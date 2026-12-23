@@ -4,7 +4,17 @@ A desktop recreation of K-P Koljonen’s [HippoPlayer](https://github.com/koobo/
 
 ![HippoPlayer](assets/player.png)
 
-Play MOD, XM, S3M, IT, Oktalyzer, OctaMED, C64 Sidplayer, DefleMask DMF, FamiTracker FTM, Furnace modules, MP3, Ogg Vorbis, AAC, FLAC, Opus and more. Search Modland, Radio Browser and curated country/genre playlists, Archive.org audio and local HVSC; stream directly from network shares, save smart playlists and Archive.org downloads, optionally scrobble to ListenBrainz or a compatible server, and watch tracker patterns, the brown-noise-weighted spectrum or the bundled projectM full-screen visualiser (with the built-in Amiga-style visualiser as fallback) as music plays.
+Play MOD, XM, S3M, IT, Oktalyzer, OctaMED, C64 Sidplayer, DefleMask DMF, FamiTracker FTM, Furnace modules, MP3, Ogg Vorbis, AAC, FLAC, Opus and more.
+
+## Features
+
+- **Streaming radio:** search Radio Browser or browse curated top, genre and country playlists, see live station and track metadata, and save stations as M3U playlists. Stream directly from URLs, M3U/PLS wrappers and mounted network shares.
+- **Archive.org audio:** search Archive.org items, expand them into metadata-aware track lists, play them directly or save individual tracks with album folders and clean filenames.
+- **Modland and HVSC:** search and download tracker modules, SID tunes, chiptunes and Furnace modules, including complete Stereo Sidplayer pairs, or browse a local High Voltage SID Collection with STIL and Songlengths.
+- **Scrobbling:** optionally send Now Playing updates and listens to ListenBrainz or a compatible API server from **Preferences → Scrobble**.
+- **Retro visualizers:** the built-in Amiga-style full-screen engine renders Copper Bars, Vertical Bars, Plasma, Checker Floor, Rotozoomer and Starfield, plus the seasonal Snowscape in December. Effects react to bass, midrange and treble, with five curated palette themes.
+- **projectM visualizers:** bundled projectM 4 with the classic MilkDrop preset and texture packs, selectable/random preset cycling and automatic fallback to the built-in visualizer. Press **T** or **A** to show the playing track, **I** for the effect/preset name and **L** to lock it.
+- **Playlist tools:** multi-selection, drag reordering, folder dividers, favourites, smart sorting and configurable row formatting with `{title}`, `{artist}`, `{album}`, `{filename}`, `{ext}` and `{folder}` fields.
 
 **Codec credits:** modern audio formats (MP3, AAC/M4A, FLAC, Ogg Vorbis, Opus, WAV and others) are decoded by [Qt Multimedia](https://doc.qt.io/qt-6/qtmultimedia-index.html) using its [FFmpeg](https://ffmpeg.org/) backend. Tracker modules use [libopenmpt](https://lib.openmpt.org/), console chiptunes use [Game Music Emu](https://github.com/libgme/game-music-emu), SID tunes use [libsidplayfp](https://github.com/libsidplayfp/libsidplayfp) with reSIDfp (automatically falling back to lower-CPU reSID on slow hardware), and DMF/FTM/FUR files use the embedded [Furnace](https://github.com/tildearrow/furnace) engine. See [NOTICE.md](NOTICE.md) and the [guide’s credits](GUIDE.md#credits) for license details.
 

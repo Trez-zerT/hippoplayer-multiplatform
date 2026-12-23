@@ -24,25 +24,34 @@
 #include <QString>
 #include <memory>
 
+class StereoRenderer {
+  public:
+    virtual ~StereoRenderer() = default;
+    virtual int process(short *interleaved, int frames) = 0;
+    virtual bool playing() const = 0;
+    virtual double seek(double seconds) = 0;
+    virtual double position() const = 0;
+};
+
 // Thin, private wrapper around Furnace's headless DivEngine. Used for
 // DefleMask DMF and FamiTracker FTM so they stream in real time instead of
 // being rendered to temporary WAV files.
-class FurnaceBackend {
+class FurnaceBackend : public StereoRenderer {
     struct Impl;
     std::unique_ptr<Impl> d;
 
   public:
     FurnaceBackend();
-    ~FurnaceBackend();
+    ~FurnaceBackend() override;
     bool open(const QByteArray &data, const QString &nameHint, int sampleRate = 48000);
     int rate() const;
     int channels() const;
     double duration() const;
     QString title, author, system, error;
     // Interleaved stereo signed 16-bit. Returns 0 once the song has ended.
-    int process(short *interleaved, int frames);
-    bool playing() const;
+    int process(short *interleaved, int frames) override;
+    bool playing() const override;
     // Returns the actual new position in seconds, or a negative value.
-    double seek(double seconds);
-    double position() const;
+    double seek(double seconds) override;
+    double position() const override;
 };
