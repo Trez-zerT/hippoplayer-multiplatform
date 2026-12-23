@@ -239,20 +239,10 @@ jobs:
             mingw-w64-ucrt-x86_64-libprojectm
             mingw-w64-ucrt-x86_64-glew
             mingw-w64-ucrt-x86_64-zlib
-            ccache
       - name: Fetch Furnace engine
         run: |
           git submodule update --init --depth 1 third_party/furnace
           git -C third_party/furnace submodule update --init --depth 1 extern/fmt extern/adpcm
-      - name: Restore compiler cache
-        uses: actions/cache@v4
-        with:
-          path: ${{ github.workspace }}/.ccache
-          key: ccache-${{ runner.os }}-windows-x64-v1-${{ github.sha }}
-          restore-keys: |
-            ccache-${{ runner.os }}-windows-x64-v1-
-      - name: Normalize compiler cache path
-        run: echo "CCACHE_DIR=$(cygpath -u "$GITHUB_WORKSPACE")/.ccache" >> "$GITHUB_ENV"
       - name: Restore projectM preset cache
         id: presets-cache
         uses: actions/cache@v4
@@ -265,11 +255,9 @@ jobs:
       - name: Configure and build
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DHIPPO_PROJECTM_SMOKE="$GRAPHICS_CHECK" \
             -DCMAKE_PREFIX_PATH="$MINGW_PREFIX"
           cmake --build build --parallel
-          ccache --show-stats || true
       - name: Package portable ZIP
         run: bash packaging/windows/package.sh build
       - name: Upload Windows portable ZIP

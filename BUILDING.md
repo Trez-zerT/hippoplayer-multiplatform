@@ -83,7 +83,7 @@ The GitHub release workflow `.github/workflows/release.yml` runs on Ubuntu 22.04
 
 Manual `workflow_dispatch` runs upload the packages as workflow artifacts without creating a release. Use `targets=arm64-macos-26` to build the Apple Silicon DMG on a native macOS 26 runner when one is available.
 
-The workflow caches the compiled macOS support libraries, projectM builds and preset packs, and reuses compiler output through `ccache` for Furnace and HippoPlayer across all platforms. Cache keys include the architecture, toolchain version and dependency build scripts, so changed dependencies rebuild automatically. A manual `workflow_dispatch` run on `main` warms these caches for later release tags.
+The workflow caches the compiled macOS support libraries, projectM builds and preset packs, and reuses compiler output through `ccache` for Furnace and HippoPlayer on Linux and macOS. Cache keys include the architecture, toolchain version and dependency build scripts, so changed dependencies rebuild automatically. A manual `workflow_dispatch` run on `main` warms these caches for later release tags.
 
 Release notes are stored per version in `packaging/release-notes.md` (newest first). Before tagging a release, bump the version in `CMakeLists.txt`, `main.cpp`, `streaminfo.cpp` and the tag example in `BUILDING.md`, add a `## What's new in <version>` section containing only that release's changes, and push the tag:
 ```sh
