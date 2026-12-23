@@ -17,6 +17,9 @@ permissions:
 
 env:
   GRAPHICS_CHECK: ${{ github.event_name == 'workflow_dispatch' && 'ON' || 'OFF' }}
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 2G
+  CCACHE_COMPRESS: "true"
 
 jobs:
   linux-appimage:
@@ -40,10 +43,17 @@ jobs:
         run: |
           git submodule update --init --depth 1 third_party/furnace
           git -C third_party/furnace submodule update --init --depth 1 extern/fmt extern/adpcm
+      - name: Restore compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ runner.os }}-${{ matrix.arch }}-v1-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ matrix.arch }}-v1-
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libarchive-dev zlib1g-dev libopenmpt-dev libgme-dev \
+          sudo apt-get install -y ccache libarchive-dev zlib1g-dev libopenmpt-dev libgme-dev \
             libgl1-mesa-dev libx11-dev libwayland-client0 libwayland-egl1 libwayland-cursor0
       - name: Build libsidplayfp
         # Ubuntu 22.04 ships libsidplayfp 2.3, older than the 2.15 mixer API.
@@ -60,7 +70,16 @@ jobs:
           make -j"$(nproc)"
           sudo make install
           sudo ldconfig
+      - name: Restore projectM build cache
+        id: projectm-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/projectm-deps
+            build/projectm-data
+          key: projectm-linux-${{ matrix.arch }}-${{ hashFiles('packaging/projectm/build-projectm.sh', 'packaging/projectm/fetch-presets.sh') }}
       - name: Build projectM and presets
+        if: steps.projectm-cache.outputs.cache-hit != 'true'
         run: bash packaging/projectm/build-projectm.sh "$PWD/build/projectm-deps" "$PWD/build/projectm-data"
       - name: Install Qt
         uses: jurplel/install-qt-action@v4
@@ -74,9 +93,11 @@ jobs:
       - name: Configure and build
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DHIPPO_PROJECTM_SMOKE="$GRAPHICS_CHECK" \
             -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR;/usr/local;$PWD/build/projectm-deps"
           cmake --build build --parallel
+          ccache --show-stats || true
       - name: Remove unused GStreamer multimedia plugin
         # Ubuntu 24.04 no longer ships all GStreamer libraries expected by
         # the ARM64 Qt multimedia plugin. HippoPlayer uses the FFmpeg backend.
@@ -111,7 +132,10 @@ jobs:
       fail-fast: false
       matrix:
         label: ${{ fromJSON(startsWith(inputs.targets, 'arm64-') && '["macOS-arm64"]' || '["macOS-arm64","macOS-x86_64"]') }}
-    runs-on: ${{ inputs.targets == 'arm64-cross' && 'macos-15-intel' || inputs.targets == 'arm64-macos-26' && 'macos-26' || matrix.label == 'macOS-arm64' && 'macos-15' || 'macos-15-intel' }}
+    # Build Apple Silicon on the Intel runner as well: native arm64 runners are
+    # frequently cancelled before they start. arm64-macos-26 still opts in to
+    # native Apple Silicon when available.
+    runs-on: ${{ inputs.targets == 'arm64-macos-26' && 'macos-26' || 'macos-15-intel' }}
     env:
       MACOS_ARCH: ${{ matrix.label == 'macOS-arm64' && 'arm64' || 'x86_64' }}
     steps:
@@ -120,6 +144,18 @@ jobs:
         run: |
           git submodule update --init --depth 1 third_party/furnace
           git -C third_party/furnace submodule update --init --depth 1 extern/fmt extern/adpcm
+      - name: Install ccache
+        run: command -v ccache >/dev/null || HOMEBREW_NO_AUTO_UPDATE=1 brew install ccache
+      - name: Restore compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ runner.os }}-${{ matrix.label }}-v1-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ matrix.label }}-v1-
+      - name: Read Xcode version
+        id: toolchain
+        run: echo "xcode=$(xcodebuild -version | head -1 | tr ' ' '-')" >> "$GITHUB_OUTPUT"
       - name: Install Qt
         uses: jurplel/install-qt-action@v4
         with:
@@ -127,17 +163,35 @@ jobs:
           modules: "qtmultimedia"
           cache: true
           cache-key-prefix: qt-6.8.3-macos-${{ matrix.label }}
+      - name: Restore static dependency cache
+        id: macdeps-cache
+        uses: actions/cache@v4
+        with:
+          path: build/macos-deps
+          key: macos-deps-${{ matrix.label }}-${{ steps.toolchain.outputs.xcode }}-${{ hashFiles('packaging/macos/build-deps.sh') }}
       - name: Build static dependencies
+        if: steps.macdeps-cache.outputs.cache-hit != 'true'
         run: bash packaging/macos/build-deps.sh
+      - name: Restore projectM build cache
+        id: projectm-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/projectm-deps
+            build/projectm-data
+          key: projectm-macos-${{ matrix.label }}-${{ steps.toolchain.outputs.xcode }}-${{ hashFiles('packaging/projectm/build-projectm.sh', 'packaging/projectm/fetch-presets.sh') }}
       - name: Build projectM and presets
+        if: steps.projectm-cache.outputs.cache-hit != 'true'
         run: bash packaging/projectm/build-projectm.sh "$PWD/build/projectm-deps" "$PWD/build/projectm-data"
       - name: Configure and build
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DHIPPO_PROJECTM_SMOKE="$GRAPHICS_CHECK" \
             -DCMAKE_OSX_ARCHITECTURES="$MACOS_ARCH" \
             -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR;$PWD/build/macos-deps;$PWD/build/projectm-deps"
           cmake --build build --parallel
+          ccache --show-stats || true
       - name: Package DMG
         run: bash packaging/macos/package.sh build
       - name: Upload macOS disk image
@@ -147,11 +201,11 @@ jobs:
           path: build/HippoPlayer-*-macOS-*.dmg
           if-no-files-found: error
       - name: Test bundled projectM
-        if: github.event_name == 'workflow_dispatch' && inputs.targets != 'arm64-cross'
+        if: github.event_name == 'workflow_dispatch' && (matrix.label == 'macOS-x86_64' || inputs.targets == 'arm64-macos-26')
         timeout-minutes: 3
         run: bash packaging/projectm/smoke.sh
       - uses: actions/upload-artifact@v4
-        if: always() && github.event_name == 'workflow_dispatch' && inputs.targets != 'arm64-cross'
+        if: always() && github.event_name == 'workflow_dispatch' && (matrix.label == 'macOS-x86_64' || inputs.targets == 'arm64-macos-26')
         with:
           name: projectM-${{ matrix.label }}
           path: build/graphics/
@@ -185,18 +239,37 @@ jobs:
             mingw-w64-ucrt-x86_64-libprojectm
             mingw-w64-ucrt-x86_64-glew
             mingw-w64-ucrt-x86_64-zlib
+            ccache
       - name: Fetch Furnace engine
         run: |
           git submodule update --init --depth 1 third_party/furnace
           git -C third_party/furnace submodule update --init --depth 1 extern/fmt extern/adpcm
+      - name: Restore compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-${{ runner.os }}-windows-x64-v1-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-windows-x64-v1-
+      - name: Normalize compiler cache path
+        run: echo "CCACHE_DIR=$(cygpath -u "$GITHUB_WORKSPACE")/.ccache" >> "$GITHUB_ENV"
+      - name: Restore projectM preset cache
+        id: presets-cache
+        uses: actions/cache@v4
+        with:
+          path: build/projectm-data
+          key: projectm-presets-windows-${{ hashFiles('packaging/projectm/fetch-presets.sh') }}
       - name: Fetch projectM presets
+        if: steps.presets-cache.outputs.cache-hit != 'true'
         run: bash packaging/projectm/fetch-presets.sh "$PWD/build/projectm-data" "$PWD/build/projectm-work"
       - name: Configure and build
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DHIPPO_PROJECTM_SMOKE="$GRAPHICS_CHECK" \
             -DCMAKE_PREFIX_PATH="$MINGW_PREFIX"
           cmake --build build --parallel
+          ccache --show-stats || true
       - name: Package portable ZIP
         run: bash packaging/windows/package.sh build
       - name: Upload Windows portable ZIP
