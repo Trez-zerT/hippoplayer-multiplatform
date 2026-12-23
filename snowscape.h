@@ -482,6 +482,51 @@ inline void drawSnowscape(QImage &image, double t, double pulse, double treble,
     };
     const double topple = motion.fast ? smooth(impact / .34) - smooth((impact - 1.88) / .77) : 0.;
     const bool laughing = motion.fast && impact > .38 && impact < 1.92;
+    auto snowman = [&](int d) {
+        const int m = centre + d * qMin(width / 2 - 18, 97);
+        const QColor blue(85,119,187), frost(187,221,255);
+        round(m,136,15,13,blue,frost,snow);
+        round(m,123,12,11,blue,frost,snow);
+        round(m,107,10,10,blue,frost,snow);
+        oval(m,99,13,3,ink);
+        box(m - 7, 88, 14, 11, ink);
+        box(m - 5, 89, 3, 8, QColor(68,68,102));
+        box(m-7,95,14,3,red);
+        oval(m,88,7,2,QColor(68,85,119));
+        oval(m-2,87,6,2,snow);
+        oval(m,115,10,3,QColor(136,17,51));
+        box(m-8,113,16,3,red);
+        box(m+5,115,4,11,red);
+        for(int j=0;j<3;++j)
+            box(m+5,117+3*j,4,1,gold);
+        for (int k : {-1, 1}) {
+            box(m + 4 * k, 103, 2, 2, ink);
+            line(m + 10 * k, 124, m + 20 * k, 115, ink);
+            line(m + 16 * k, 118, m + 16 * k, 114, ink);
+            line(m + 17 * k, 117, m + 21 * k, 117, ink);
+        }
+        for (int j=0;j<11;++j)
+            box(m-d*j,106,1,1+(10-j)/4,j<3 ? QColor(221,85,0) : QColor(255,153,17));
+        for (int j=-4;j<=4;j+=2)
+            box(m+j,111-j*j/8,1,1,ink);
+        for (int k : {121, 127, 137})
+            round(m,k,2,2,ink,ink,QColor(68,85,119));
+    };
+    // Ground shadows sit beneath all figures. Draw the child shadows first,
+    // then the background snowmen, then the children, so a falling child is
+    // never covered by a snowman's shadow or body on either side.
+    for (int d : {-1, 1}) {
+        const int x = centre + d * span;
+        const double lean = d != side ? topple : 0;
+        oval(x+3+int(d*lean*15), 160, 15+int(lean*6), 2, ice);
+    }
+    if (width >= 166) {
+        for (int d : {-1, 1}) {
+            const int m = centre + d * qMin(width / 2 - 18, 97);
+            oval(m+5, 147, 21, 3, QColor(119,153,204));
+            snowman(d);
+        }
+    }
     for (int d : {-1, 1}) {
         const int x = centre + d * span;
         const bool laugh = laughing && d == side;
@@ -491,7 +536,6 @@ inline void drawSnowscape(QImage &image, double t, double pulse, double treble,
         const QColor shadow = d < 0 ? QColor(102,17,51) : QColor(17,34,85);
         const QColor rim = d < 0 ? QColor(255,102,68) : QColor(68,170,221);
         const double lean = d != side ? topple : 0;
-        oval(x+3+int(d*lean*15), 160, 15+int(lean*6), 2, ice);
         p.save();
         p.translate(x, 159 - 6 * lean);
         p.rotate(d * (86 * lean + (laugh ? 7 + bounce : 0)));
@@ -537,37 +581,6 @@ inline void drawSnowscape(QImage &image, double t, double pulse, double treble,
             for (int i = 0; i < 3; ++i)
                 line(x-d*9, y-11-i*3, x-d*(12+bounce), y-10-i*5, gold);
         }
-        if (width < 166)
-            continue;
-        const int m = centre + d * qMin(width / 2 - 18, 97);
-        oval(m+5, 147, 21, 3, QColor(119,153,204));
-        const QColor blue(85,119,187), frost(187,221,255);
-        round(m,136,15,13,blue,frost,snow);
-        round(m,123,12,11,blue,frost,snow);
-        round(m,107,10,10,blue,frost,snow);
-        oval(m,99,13,3,ink);
-        box(m - 7, 88, 14, 11, ink);
-        box(m - 5, 89, 3, 8, QColor(68,68,102));
-        box(m-7,95,14,3,red);
-        oval(m,88,7,2,QColor(68,85,119));
-        oval(m-2,87,6,2,snow);
-        oval(m,115,10,3,QColor(136,17,51));
-        box(m-8,113,16,3,red);
-        box(m+5,115,4,11,red);
-        for(int j=0;j<3;++j)
-            box(m+5,117+3*j,4,1,gold);
-        for (int k : {-1, 1}) {
-            box(m + 4 * k, 103, 2, 2, ink);
-            line(m + 10 * k, 124, m + 20 * k, 115, ink);
-            line(m + 16 * k, 118, m + 16 * k, 114, ink);
-            line(m + 17 * k, 117, m + 21 * k, 117, ink);
-        }
-        for (int j=0;j<11;++j)
-            box(m-d*j,106,1,1+(10-j)/4,j<3 ? QColor(221,85,0) : QColor(255,153,17));
-        for (int j=-4;j<=4;j+=2)
-            box(m+j,111-j*j/8,1,1,ink);
-        for (int k : {121, 127, 137})
-            round(m,k,2,2,ink,ink,QColor(68,85,119));
     }
     const double flight = qBound(0., motion.turn / motion.flightTime, 1.);
     if (motion.turn >= -.32 && impact < 0) {
