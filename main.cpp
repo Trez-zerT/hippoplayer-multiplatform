@@ -7424,6 +7424,8 @@ int main(int argc, char **argv) {
     if (app.arguments().value(1) == "--projectm-smoke")
         return projectMSmoke(app);
 #endif
+    if (app.arguments().contains("--startup-smoke"))
+        QTimer::singleShot(1200, &app, &QCoreApplication::quit);
     QString lockDir = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
     if (lockDir.isEmpty())
         lockDir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);

@@ -133,6 +133,8 @@ EOF
 
 timeout 20 "$APP/HippoPlayer.exe" --version
 timeout 20 "$DIST/HippoPlayer.exe" --version
+# Exercise the real root launcher and a full Qt window startup on the build agent.
+timeout 30 "$DIST/HippoPlayer.exe" --startup-smoke
 
 rm -f "$OUTPUT"
 (cd "$DIST_ROOT" && zip -qr9 "$OUTPUT" HippoPlayer)

@@ -17,14 +17,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     std::wstring command = L"\"" + exe + L"\"";
-    bool version = false;
+    bool waitForExit = false;
     if (argv) {
         for (int i = 1; i < argc; ++i) {
             command += L" \"";
             command += argv[i];
             command += L"\"";
-            if (wcscmp(argv[i], L"--version") == 0)
-                version = true;
+            if (wcscmp(argv[i], L"--version") == 0 ||
+                wcscmp(argv[i], L"--startup-smoke") == 0)
+                waitForExit = true;
         }
         LocalFree(argv);
     }
@@ -40,7 +41,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         MessageBoxW(nullptr, message.c_str(), L"HippoPlayer", MB_ICONERROR);
         return 1;
     }
-    if (version) {
+    if (waitForExit) {
         WaitForSingleObject(pi.hProcess, INFINITE);
         DWORD code = 1;
         GetExitCodeProcess(pi.hProcess, &code);
