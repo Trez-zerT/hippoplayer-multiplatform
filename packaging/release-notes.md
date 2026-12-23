@@ -1,4 +1,4 @@
-## What's new in 1.3.0
+## What's new in 1.1.3
 
 - **Reworked built-in visualizers:** Copper Bars now orbit two invisible horizontal cylinders with variable thickness, depth sorting and overlapping bars; two slimmer bars circle the inner cylinder in the opposite direction and speed up with the beat. The Plasma, Checker Floor and Rotozoomer effects were refined, the midrange analyser bug was fixed, and starting positions respond to the first music. Rendering and scaling are faster and use less CPU.
 - **December Snowscape:** a seventh built-in effect appears automatically only during December (local time). It includes a moonlit village, detailed firs, snowmen, a snowball fight with varied throws and occasional fast shots that knock one child into the snow, and Santa with a reindeer sleigh that passes intermittently, sometimes as a distant silhouette. Snowfall speed and direction respond to the music.

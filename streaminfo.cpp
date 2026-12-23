@@ -80,7 +80,7 @@ void StreamInfo::open(const QString &url) {
     const int serial = ++generation;
     QNetworkRequest request(target);
     request.setRawHeader("Icy-MetaData", "1");
-    request.setRawHeader("User-Agent", "HippoPlayer/1.3.0");
+    request.setRawHeader("User-Agent", "HippoPlayer/1.1.3");
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                          QNetworkRequest::NoLessSafeRedirectPolicy);
     request.setMaximumRedirectsAllowed(5);
