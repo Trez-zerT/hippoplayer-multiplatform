@@ -61,7 +61,7 @@ if [ -n "$STRAY" ]; then
 fi
 
 # Release builds are ad-hoc signed. They are not notarized, so macOS Gatekeeper
-# needs the user's approval on first launch; GUIDE.md documents this.
+# needs the user's approval on first launch; INSTALL.md documents this.
 codesign --force --deep --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 

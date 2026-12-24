@@ -12,6 +12,8 @@ The full text of the GNU General Public License version 2 is in [COPYING](COPYIN
 
 Transport bitmaps, layout and the original Hippo artwork are adapted from K-P Koljonen's HippoPlayer and remain under the MIT License in [assets/LICENSE.md](assets/LICENSE.md). The original copyright notice is retained there.
 
+The transport and layout references are from [HippoPlayer 2.45](https://github.com/koobo/HippoPlayer/tree/v2.45). Button frames, view and resize icons, and folded corners reference [2.59's `puu016.s`](https://github.com/koobo/HippoPlayer/blob/v2.59/puu016.s). The idle artwork and launcher icon use `gfx/hip.raw` and `dist/HiP.info` from [HippoPlayer 2.67](https://github.com/koobo/HippoPlayer/tree/v2.67) with the Workbench palette.
+
 ## Topaz font
 
 The A1200 Topaz bitmap font is © AmigaInc.; the raw conversion is © dMG/t!s^dS! from the TrueSchool amigafonts collection. It is under GPL-2.0 with the font exception. See [assets/Topaz-README.txt](assets/Topaz-README.txt), [assets/Font-exception-2.0.txt](assets/Font-exception-2.0.txt) and [assets/GPL-2.0.txt](assets/GPL-2.0.txt).

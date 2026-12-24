@@ -1,6 +1,6 @@
 # Building and releasing HippoPlayer
 
-This document covers building HippoPlayer from source, installing a local build, packaging native release artifacts and publishing a release. For end-user installation, see the [download and install section of the user guide](GUIDE.md#download-and-install).
+This document covers source builds, local installation, platform packages and releases. For prebuilt packages, see [INSTALL.md](INSTALL.md).
 
 ## Source build
 
@@ -92,3 +92,15 @@ git push origin v1.1.4
 ```
 
 The workflow extracts the matching release-notes section and fails if it is missing.
+
+## Diagnosing projectM
+
+HippoPlayer tries up to two alternate presets when a preset fails. If projectM cannot start or render, HippoPlayer opens the built-in visualiser for that session. Closing and reopening full-screen mode retries the selected engine.
+
+To collect diagnostics, quit HippoPlayer, start it with `HIPPO_PROJECTM_DEBUG=1`, and open the projectM visualiser for a few seconds. `projectm.log` includes preset paths, graphics and library details, frame statistics and audio levels. The macOS diagnostic renderer limits resolution and frame rate to 1280×720 at about 30 fps. Unset the variable and restart for normal rendering.
+
+| Platform | Default log directory |
+|---|---|
+| Linux | `~/.local/share/HippoPlayer/HippoPlayer/` |
+| macOS | `~/Library/Application Support/HippoPlayer/HippoPlayer/` |
+| Windows | `%LOCALAPPDATA%\HippoPlayer\HippoPlayer\` |
