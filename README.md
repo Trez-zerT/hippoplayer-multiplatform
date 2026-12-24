@@ -26,7 +26,7 @@ Play MOD, XM, S3M, IT, Oktalyzer, OctaMED, C64 Sidplayer, DefleMask DMF, FamiTra
 
 ## Install
 
-Get the package for your system from [GitHub Releases](https://github.com/Trez-zerT/hippoplayer-multiplatform/releases), then follow the [installation instructions](INSTALL.md).
+Get the package for your system from [GitHub Releases](https://github.com/Trez-zerT/hippoplayer-multiplatform/releases), then follow the [installation instructions](INSTALL.md). On Linux, Gear Lever is recommended for installation and automatic updates.
 
 ## Quick start
 

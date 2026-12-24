@@ -4,10 +4,29 @@ Download the package for your system from [GitHub Releases](https://github.com/T
 
 ## Linux (AppImage)
 
+**Gear Lever is the recommended way to install HippoPlayer on Linux.** It integrates the AppImage into your desktop menu and keeps it up to date when a new stable release is published. Install Gear Lever from your distribution's package manager or [Flathub](https://flathub.org/apps/it.mijorus.gearlever).
+
 | System | Download | Requirement |
 |---|---|---|
 | x86_64 | `HippoPlayer-<version>-linux-x86_64.AppImage` | glibc 2.35+ (Ubuntu 22.04+, Debian 12+, Fedora 36+) |
 | ARM64, including Raspberry Pi 4 and 5 | `HippoPlayer-<version>-linux-aarch64.AppImage` | 64-bit OS with glibc 2.38+ (Raspberry Pi OS Trixie, Debian 13+, Ubuntu 24.04+) |
+
+### Install with Gear Lever
+
+1. Download the AppImage for your architecture and open it in Gear Lever to integrate it.
+2. Open HippoPlayer's **Update management** settings in Gear Lever.
+3. Set **Source** to **Github**, then fill in:
+
+   | Field | Value |
+   |---|---|
+   | **Username/Repo** | `Trez-zerT/hippoplayer-multiplatform` |
+   | **Release file name** | `HippoPlayer-*-linux-x86_64.AppImage` for x86_64, or `HippoPlayer-*-linux-aarch64.AppImage` for ARM64 |
+
+4. Choose **Save**. Leave **Allow pre-releases** off to follow stable releases only.
+
+The `*` in the release filename matches the changing version number. Gear Lever checks for a newer release and can download and update the integrated AppImage for you.
+
+### Manual install
 
 Make the file executable and run it. Replace the filename below with the one you downloaded.
 
@@ -16,7 +35,7 @@ chmod +x HippoPlayer-1.1.4-linux-x86_64.AppImage
 ./HippoPlayer-1.1.4-linux-x86_64.AppImage
 ```
 
-The AppImage is self-contained. If your system lacks FUSE 2, run it with `--appimage-extract-and-run`. AppImageLauncher or Gear Lever can add it to your desktop menu.
+The AppImage is self-contained. If your system lacks FUSE 2, run it with `--appimage-extract-and-run`. To update, download the newer release from GitHub Releases and replace the old AppImage; the release file name's version changes.
 
 ## macOS (DMG)
 
