@@ -73,7 +73,7 @@ Before configuring HippoPlayer, build the bundled projectM 4 library and downloa
 
 ## Release workflow
 
-The GitHub release workflow `.github/workflows/release.yml` runs on Ubuntu 22.04 (x86_64), Ubuntu 24.04 ARM64, macOS 15 Intel (cross-building both Intel and Apple Silicon), and Windows Server 2022 (MSYS2 UCRT64). Pushing a tag such as `v1.1.3` builds all five platform packages (two Linux AppImages, two macOS DMGs and the Windows portable ZIP) and publishes them as a GitHub Release:
+The GitHub release workflow `.github/workflows/release.yml` runs on Ubuntu 22.04 (x86_64), Ubuntu 24.04 ARM64, macOS 15 Intel (cross-building both Intel and Apple Silicon), and Windows Server 2022 (MSYS2 UCRT64). Pushing a tag such as `v1.1.4` builds all five platform packages (two Linux AppImages, two macOS DMGs and the Windows portable ZIP) and publishes them as a GitHub Release:
 
 - `HippoPlayer-<version>-linux-x86_64.AppImage`
 - `HippoPlayer-<version>-linux-aarch64.AppImage`
@@ -83,12 +83,12 @@ The GitHub release workflow `.github/workflows/release.yml` runs on Ubuntu 22.04
 
 Manual `workflow_dispatch` runs upload the packages as workflow artifacts without creating a release. Use `targets=arm64-macos-26` to build the Apple Silicon DMG on a native macOS 26 runner when one is available.
 
-The workflow caches the compiled macOS support libraries, projectM builds and preset packs, and reuses compiler output through `ccache` for Furnace and HippoPlayer on Linux and macOS. Cache keys include the architecture, toolchain version and dependency build scripts, so changed dependencies rebuild automatically. A manual `workflow_dispatch` run on `main` warms these caches for later release tags.
+The workflow caches compiled macOS support libraries, Linux/macOS projectM builds and preset packs, and the Windows preset pack. `ccache` reuses compiler output for Furnace and HippoPlayer on Linux and macOS. The macOS jobs download a pinned, checksum-verified universal ccache binary rather than building it through Homebrew. Windows builds directly with MSYS2 GCC. A manual `workflow_dispatch` run on `main` can warm the caches for later release tags. To check whether caching helped, compare the configure/build durations and cache steps for each platform; queue time is separate.
 
 Release notes are stored per version in `packaging/release-notes.md` (newest first). Before tagging a release, bump the version in `CMakeLists.txt`, `main.cpp`, `streaminfo.cpp` and the tag example in `BUILDING.md`, add a `## What's new in <version>` section containing only that release's changes, and push the tag:
 ```sh
-git tag -a v1.1.3 -m 'HippoPlayer 1.1.3'
-git push origin v1.1.3
+git tag -a v1.1.4 -m 'HippoPlayer 1.1.4'
+git push origin v1.1.4
 ```
 
 The workflow extracts the matching release-notes section and fails if it is missing.

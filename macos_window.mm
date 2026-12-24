@@ -20,6 +20,20 @@
 #import <AppKit/AppKit.h>
 #include <QWidget>
 
+@interface HippoOpenPanelDelegate : NSObject <NSOpenSavePanelDelegate> {
+@public
+    QString browsedDirectory;
+}
+@end
+
+@implementation HippoOpenPanelDelegate
+- (void)panel:(id)sender didChangeToDirectoryURL:(NSURL *)url {
+    Q_UNUSED(sender);
+    if (url.path)
+        browsedDirectory = QString::fromUtf8(url.path.UTF8String);
+}
+@end
+
 static NSWindow *nativeWindow(QWidget *window) {
     if (!window || !window->windowHandle())
         return nil;
@@ -76,13 +90,25 @@ QStringList MacWindow::openFilesAndFolders(QWidget *parent, const QString &capti
         panel.directoryURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:dir.constData()]
                                         isDirectory:YES];
     }
+    // Capture navigation, independently of the URL chosen when Open closes the panel.
+    HippoOpenPanelDelegate *tracker = [[HippoOpenPanelDelegate alloc] init];
+    if (panel.directoryURL.path)
+        tracker->browsedDirectory = QString::fromUtf8(panel.directoryURL.path.UTF8String);
+    panel.delegate = tracker;
     NSWindow *ns = nativeWindow(parent);
     if (ns)
         [ns makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
     const NSModalResponse response = [panel runModal];
-    if (viewedDirectory && panel.directoryURL.path)
-        *viewedDirectory = QString::fromUtf8(panel.directoryURL.path.UTF8String);
+    if (viewedDirectory) {
+        *viewedDirectory = tracker->browsedDirectory;
+        if (viewedDirectory->isEmpty() && panel.directoryURL.path)
+            *viewedDirectory = QString::fromUtf8(panel.directoryURL.path.UTF8String);
+    }
+    panel.delegate = nil;
+#if !__has_feature(objc_arc)
+    [tracker release];
+#endif
     QStringList paths;
     if (response == NSModalResponseOK) {
         for (NSURL *url in panel.URLs) {

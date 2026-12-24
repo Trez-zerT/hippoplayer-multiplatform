@@ -79,14 +79,16 @@ class ProjectMRenderer {
         const qsizetype end = chunk.size() / 4 * 4;
         remainder = chunk.mid(end);
         const auto count = qMin<qsizetype>(end / 4, projectm_pcm_get_max_samples());
-        samples.resize(count * 2);
         if (count) {
+            if (samples.size() < size_t(count * 2))
+                samples.resize(count * 2);
             std::memcpy(samples.data(), chunk.constData() + end - count * 4, count * 4);
             projectm_pcm_add_int16(pm, samples.data(), count, PROJECTM_STEREO);
         }
         if (projectMDebug()) {
             pcmFrames += count;
-            for (int s : samples) {
+            for (qsizetype i = 0; i < count * 2; ++i) {
+                const int s = samples[i];
                 pcmPower += double(s) * s;
                 pcmPeak = qMax(pcmPeak, std::abs(s));
             }
@@ -148,12 +150,15 @@ class ProjectMRenderer {
     QString name() const {
         return current < 0 ? QString() : QFileInfo(files.at(current)).completeBaseName();
     }
-    void lock(const std::function<void(QString)> &remember) {
-        locked = true;
-        if (pending >= 0)
+    void toggleLock(const std::function<void(QString)> &remember) {
+        locked = !locked;
+        if (!locked) {
+            presetClock.start();
+        } else if (pending >= 0) {
             rememberPending = true;
-        else if (current >= 0 && remember)
+        } else if (current >= 0 && remember) {
             remember(files.at(current));
+        }
     }
     void select(int index, bool save = false) {
         pending = qMax(0, index);
@@ -326,12 +331,13 @@ class ProjectMRenderer {
         glDepthMask(GL_TRUE);
         glClearColor(0, 0, 0, 1);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        if (report)
-            bindings("before");
         QElapsedTimer timer;
-        timer.start();
+        if (report) {
+            bindings("before");
+            timer.start();
+        }
         projectm_opengl_render_frame(pm);
-        const auto renderMs = timer.elapsed();
+        const auto renderMs = report ? timer.elapsed() : 0;
         if (report)
             bindings("after");
         if (!checkErrors("render"))

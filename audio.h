@@ -46,7 +46,7 @@ bool isFamiTrackerFile(const QString &path);
 struct ModuleStatus {
     bool available = false;
     int order = 0, orders = 0, pattern = 0, row = 0;
-    int speed = 1, tempo = 125, rows = 0, channels = 0;
+    int rows = 0, channels = 0;
 };
 
 struct SidSettings {
@@ -84,6 +84,7 @@ class Audio : public QObject {
     std::array<short, 4096> workerPcm{};
     std::mutex visualizerMutex;
     QByteArray visualizerPcm;
+    std::atomic_bool scopePcmNeeded{false}, peaksNeeded{false}, visualizerPcmNeeded{false};
     std::atomic<qint64> sharedPosition{0};
     void clearModuleSnapshot();
     bool custom = false;
@@ -110,6 +111,8 @@ class Audio : public QObject {
     std::array<short, 4096> pcm{};
     void appendVisualizerPcm(const short *samples, int count);
     QByteArray takeVisualizerPcm();
+    void setScopeDemand(bool samples, bool peaks);
+    void setVisualizerDemand(bool needed);
     static bool sidFastSupported();
     Audio();
     ~Audio() override;
@@ -121,7 +124,7 @@ class Audio : public QObject {
     void filter(bool on);
     ModuleStatus moduleStatus() const;
     QString patternLine(int pattern, int row, int channels, int length) const;
-    float channelPeak(int channel) const;
+    std::array<float, kMaxPeaks> channelPeaks() const;
     // Rendered position updated directly by the audio thread. Used by tests
     // to verify playback continues while the GUI thread is blocked.
     qint64 renderedPosition() const { return sharedPosition.load(); }

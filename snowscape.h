@@ -9,6 +9,7 @@
 
 struct WinterMotion {
     QImage scenery;
+    quint32 scenerySeed = 0x5a17;
     double wait = 3 + QRandomGenerator::global()->generateDouble() * 7;
     double progress = 0, altitude = 0, speed = 0;
     bool distant = false, reverse = false;
@@ -85,14 +86,14 @@ struct WinterMotion {
     }
 };
 
-inline QImage winterBackdrop(QSize size) {
+inline QImage winterBackdrop(QSize size, quint32 seed) {
     QImage image(size, QImage::Format_RGB32);
     QPainter p(&image);
     const double scale = size.height() / 360.;
     const int w = int(std::ceil(size.width() / scale));
     p.scale(scale, scale);
     p.setPen(Qt::NoPen);
-    QRandomGenerator random(0x5a17);
+    QRandomGenerator random(seed);
     auto rect = [&](int x, int y, int width, int height, QRgb rgb) {
         p.fillRect(x, y, width, height, QColor::fromRgb(rgb));
     };
@@ -335,7 +336,7 @@ inline constexpr double ReindeerGait[11][8] = {
 inline void drawSnowscape(QImage &image, double t, double pulse, double treble,
                           WinterMotion &motion) {
     if (motion.scenery.size() != image.size())
-        motion.scenery = winterBackdrop(image.size());
+        motion.scenery = winterBackdrop(image.size(), motion.scenerySeed);
     QPainter p(&image);
     p.drawImage(0, 0, motion.scenery);
     const double scale = image.height() / 180.;
@@ -494,7 +495,7 @@ inline void drawSnowscape(QImage &image, double t, double pulse, double treble,
         box(m - 5, 89, 3, 8, QColor(68,68,102));
         box(m-7,95,14,3,red);
         oval(m,88,7,2,QColor(68,85,119));
-        oval(m-2,87,6,2,snow);
+        oval(m-1,87,4,1,snow);
         oval(m,115,10,3,QColor(136,17,51));
         box(m-8,113,16,3,red);
         box(m+5,115,4,11,red);

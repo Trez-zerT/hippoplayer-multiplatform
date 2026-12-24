@@ -527,6 +527,8 @@ class PlaybackWorker : public QObject {
 
     void publishPcm(const short *pcm, int count) {
         owner->appendVisualizerPcm(pcm, count);
+        if (!owner->scopePcmNeeded.load(std::memory_order_relaxed))
+            return;
         std::lock_guard<std::mutex> lock(owner->pcmMutex);
         auto &dst = owner->workerPcm;
         const int len = std::min(count, int(dst.size()));
@@ -535,8 +537,7 @@ class PlaybackWorker : public QObject {
     }
 
     // Called with owner->modMutex held. libopenmpt is not thread-safe, so
-    // publish everything the GUI needs as lock-free snapshots instead of
-    // making the GUI touch the live module.
+    // Publish a snapshot without making the GUI touch the live module.
     void publishModuleStatus() {
         if (!mod)
             return;
@@ -546,13 +547,12 @@ class PlaybackWorker : public QObject {
         s.orders = mod->get_num_orders();
         s.pattern = mod->get_current_pattern();
         s.row = mod->get_current_row();
-        s.speed = mod->get_current_speed();
-        s.tempo = mod->get_current_tempo();
         s.rows = mod->get_pattern_num_rows(s.pattern);
         s.channels = mod->get_num_channels();
         std::lock_guard<std::mutex> snapshotLock(owner->moduleSnapshotMutex);
         owner->sharedModuleStatus = s;
-        if (!peakTimer.isValid() || peakTimer.elapsed() >= 30) {
+        if (owner->peaksNeeded.load(std::memory_order_relaxed) &&
+            (!peakTimer.isValid() || peakTimer.elapsed() >= 30)) {
             const int n = std::min(s.channels, Audio::kMaxPeaks);
             for (int i = 0; i < Audio::kMaxPeaks; ++i)
                 owner->sharedPeaks[size_t(i)] =
@@ -987,8 +987,10 @@ Audio::Audio() {
             return;
         if (!paused)
             position = sharedPosition.load();
-        std::lock_guard<std::mutex> lock(pcmMutex);
-        pcm = workerPcm;
+        if (scopePcmNeeded.load(std::memory_order_relaxed)) {
+            std::lock_guard<std::mutex> lock(pcmMutex);
+            pcm = workerPcm;
+        }
     });
     visualRefresh.setInterval(16);
 
@@ -1110,10 +1112,12 @@ void Audio::workerError(quint64 s, const QString &why) {
 }
 
 void Audio::appendVisualizerPcm(const short *samples, int count) {
-    if (!samples || count <= 0)
+    if (!samples || count <= 0 || !visualizerPcmNeeded.load(std::memory_order_relaxed))
         return;
     std::lock_guard<std::mutex> lock(visualizerMutex);
-    const int maxBytes = 8192 * 4; // recent stereo frames for scopes and projectM
+    if (!visualizerPcmNeeded.load(std::memory_order_relaxed))
+        return;
+    const int maxBytes = 8192 * 4; // recent stereo frames for the full-screen visualizer
     if (count > maxBytes / 2) {
         samples += count - maxBytes / 2;
         count = maxBytes / 2;
@@ -1135,9 +1139,21 @@ void Audio::samples(const short *p, int n) {
     if (n <= 0)
         return;
     appendVisualizerPcm(p, n);
+    if (!scopePcmNeeded.load(std::memory_order_relaxed))
+        return;
     int len = std::min(n, int(pcm.size()));
     std::move(pcm.begin() + len, pcm.end(), pcm.begin());
     std::copy_n(p + n - len, len, pcm.end() - len);
+}
+
+void Audio::setScopeDemand(bool samples, bool peaks) {
+    scopePcmNeeded.store(samples, std::memory_order_relaxed);
+    peaksNeeded.store(peaks, std::memory_order_relaxed);
+}
+
+void Audio::setVisualizerDemand(bool needed) {
+    if (visualizerPcmNeeded.exchange(needed, std::memory_order_relaxed) && !needed)
+        takeVisualizerPcm();
 }
 
 void Audio::stop() {
@@ -1624,7 +1640,9 @@ ModuleStatus Audio::moduleStatus() const {
 
 QString Audio::patternLine(int pattern, int row, int channels, int length) const {
     const quint64 key = (quint64(pattern) << 48) | (quint64(row) << 32) |
-                        (quint64(channels & 0xff) << 24) | quint64(length & 0xff);
+                        (quint64(channels) << 16) | quint64(length);
+    if (const auto cached = patternLineCache.constFind(key); cached != patternLineCache.constEnd())
+        return *cached;
     {
         std::unique_lock<std::recursive_mutex> lock(modMutex, std::try_to_lock);
         if (lock.owns_lock()) {
@@ -1641,16 +1659,13 @@ QString Audio::patternLine(int pattern, int row, int channels, int length) const
             return line;
         }
     }
-    // Never block the audio thread formatting a pattern row; use the last
-    // successfully formatted line for this position instead.
-    return patternLineCache.value(key);
+    // Retry an uncached row later rather than waiting on the audio thread.
+    return {};
 }
 
-float Audio::channelPeak(int channel) const {
-    if (channel < 0 || channel >= kMaxPeaks)
-        return 0.f;
+auto Audio::channelPeaks() const -> std::array<float, kMaxPeaks> {
     std::lock_guard<std::mutex> lock(moduleSnapshotMutex);
-    return sharedPeaks[size_t(channel)];
+    return sharedPeaks;
 }
 
 void Audio::seek(qint64 ms) {

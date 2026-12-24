@@ -1,7 +1,15 @@
+## What's new in 1.1.4
+
+- **Lower CPU use with the player visible.** Playback updates redraw only the changed pixels around the counter, status and seek thumb. Fractional display scaling no longer causes those updates to rescale the whole window. Closed scopes skip audio analysis and copying they don't need.
+- **Full-screen visualizers.** **Tab** switches engines for the session, **K/L** change tracks, **Left/Right** change effects or presets, and **X** locks or resumes cycling. Built-in scenes vary more between launches. Vertical Bars always rise from the bottom and slowly expand, contract and drift. **C** cycles palettes and **Shift+C** regenerates the selected **Random** palette.
+- **Playlist and picker.** Folder dividers support **Off** and **1–3** folder levels, defaulting to **2**. Colour buttons preview the actual colours, and matching legacy dividers can be converted in one step and undone. The file picker remembers the folder you were browsing. **New** starts playback; **Add** and drag-and-drop only add tracks.
+- **Shortcuts.** The **?** button beside playback mode opens a compact, grouped reference. **Ctrl+G** saves selected Archive.org tracks as well as Modland modules. Search is **Ctrl+S** and volume uses **+/−**.
+- **Builds.** The release workflow reuses cached dependencies and presets; Linux and macOS also reuse compiler output.
+
 ## What's new in 1.1.3
 
 - **Reworked built-in visualizers:** Copper Bars now orbit two invisible horizontal cylinders with variable thickness, depth sorting and overlapping bars; two slimmer bars circle the inner cylinder in the opposite direction and speed up with the beat. The Plasma, Checker Floor and Rotozoomer effects were refined, the midrange analyser bug was fixed, and starting positions respond to the first music. Rendering and scaling are faster and use less CPU.
-- **December Snowscape:** a seventh built-in effect appears automatically only during December (local time). It includes a moonlit village, detailed firs, snowmen, a snowball fight with varied throws and occasional fast shots that knock one child into the snow, and Santa with a reindeer sleigh that passes intermittently, sometimes as a distant silhouette. Snowfall speed and direction respond to the music.
+- A festive environment
 - **Track overlay and controls:** press **T** or **A** in any visualizer to show the playing track for five seconds even when Overlay is Off; press again to hide it. Press **I** for effect/preset names, **C** to cycle built-in palettes and **L** to lock the current effect or preset. Full-screen visualizers are confirmed working on Linux x86_64, Windows, and macOS Apple Silicon and Intel.
 - **Playlist row formatting:** **Preferences → List → Format** edits the row template with clickable `{title}`, `{artist}`, `{album}`, `{filename}`, `{ext}` and `{folder}` tokens, presets, a live preview and Restore Defaults. Empty fields lose redundant brackets and separators, and the format is saved between runs.
 - **Sidplayer and Modland:** Sidplayer `.mus` folder imports and Modland search are fixed. The SID filter now includes complete Stereo Sidplayer pairs and downloads the companion `.str` automatically; saving a stereo tune writes both files.
