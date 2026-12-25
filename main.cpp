@@ -107,7 +107,7 @@
 #endif
 
 #ifndef HIPPO_VERSION
-#define HIPPO_VERSION "1.1.4"
+#define HIPPO_VERSION "1.1.5"
 #endif
 
 const QColor grey("#aaaaaa"), blue("#6688bb"), black("#000000"), white("#ffffff");
@@ -711,6 +711,9 @@ class Window : public QWidget {
     }
     bool event(QEvent *e) override {
         const bool handled = QWidget::event(e);
+        // Our title bar colours do not depend on Qt's active/inactive palette.
+        if (e->type() == QEvent::ActivationChange)
+            update();
 #ifdef Q_OS_MACOS
         if ((e->type() == QEvent::WindowActivate || e->type() == QEvent::ActivationChange) &&
             isActiveWindow())
@@ -7642,9 +7645,13 @@ class Hippo : public Window {
         settings.sync();
     }
     void closeEvent(QCloseEvent *) override {
+        if (quitting)
+            return;
         quitting = true;
         save();
-        QApplication::quit();
+        // Native Quit can close this window while AppKit is already terminating.
+        // Let that close finish before requesting quit ourselves.
+        QMetaObject::invokeMethod(qApp, &QCoreApplication::quit, Qt::QueuedConnection);
     }
     bool listPanePointPx(const QPoint &pt, int *row = nullptr) const {
         if (row)

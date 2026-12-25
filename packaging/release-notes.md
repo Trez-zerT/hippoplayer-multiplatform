@@ -1,3 +1,8 @@
+## What's new in 1.1.5
+
+- **Window focus:** The title bar and its buttons change colour as soon as the window gains or loses focus, even when playback is paused. Playback still redraws only the regions that change.
+- **macOS:** Addressed a crash on quit by letting the window close finish before requesting application shutdown. The fix has not yet been verified on macOS.
+
 ## What's new in 1.1.4
 
 - **Lower CPU use with the player visible.** Playback updates redraw only the changed pixels around the counter, status and seek thumb. Fractional display scaling no longer causes those updates to rescale the whole window. Closed scopes skip audio analysis and copying they don't need.

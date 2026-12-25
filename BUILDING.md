@@ -73,7 +73,7 @@ Before configuring HippoPlayer, build the bundled projectM 4 library and downloa
 
 ## Release workflow
 
-The GitHub release workflow `.github/workflows/release.yml` runs on Ubuntu 22.04 (x86_64), Ubuntu 24.04 ARM64, macOS 15 Intel (cross-building both Intel and Apple Silicon), and Windows Server 2022 (MSYS2 UCRT64). Pushing a tag such as `v1.1.4` builds all five platform packages (two Linux AppImages, two macOS DMGs and the Windows portable ZIP) and publishes them as a GitHub Release:
+The GitHub release workflow `.github/workflows/release.yml` runs on Ubuntu 22.04 (x86_64), Ubuntu 24.04 ARM64, macOS 15 Intel (cross-building both Intel and Apple Silicon), and Windows Server 2022 (MSYS2 UCRT64). Pushing a tag such as `v1.1.5` builds all five platform packages (two Linux AppImages, two macOS DMGs and the Windows portable ZIP) and publishes them as a GitHub Release:
 
 - `HippoPlayer-<version>-linux-x86_64.AppImage`
 - `HippoPlayer-<version>-linux-aarch64.AppImage`
@@ -87,8 +87,8 @@ The workflow caches compiled macOS support libraries, Linux/macOS projectM build
 
 Release notes are stored per version in `packaging/release-notes.md` (newest first). Before tagging a release, bump the version in `CMakeLists.txt`, `main.cpp`, `streaminfo.cpp` and the tag example in `BUILDING.md`, add a `## What's new in <version>` section containing only that release's changes, and push the tag:
 ```sh
-git tag -a v1.1.4 -m 'HippoPlayer 1.1.4'
-git push origin v1.1.4
+git tag -a v1.1.5 -m 'HippoPlayer 1.1.5'
+git push origin v1.1.5
 ```
 
 The workflow extracts the matching release-notes section and fails if it is missing.
