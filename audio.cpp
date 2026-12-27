@@ -37,6 +37,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <gme/gme.h>
 #include <zlib.h>
 #include "mus_backend.h"
 #ifdef WITH_LIBKSS

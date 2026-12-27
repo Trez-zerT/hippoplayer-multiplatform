@@ -36,7 +36,6 @@
 #include <mutex>
 #include <vector>
 #include <libopenmpt/libopenmpt.hpp>
-#include <gme/gme.h>
 
 bool isModule(const QFileInfo &file, bool probeContent = true);
 bool isC64SidplayerMus(const QString &path);
@@ -61,6 +60,7 @@ struct SidSettings {
 };
 
 class PlaybackWorker;
+struct Music_Emu;
 
 class Audio : public QObject {
     friend class PlaybackWorker;
