@@ -70,9 +70,10 @@ export VERSION="$VERSION"
 # The bundled strip from older linuxdeploy releases cannot handle newer ELF
 # relocation sections (e.g. .relr.dyn), so leave libraries unstripped.
 export NO_STRIP=1
-# linuxdeploy-plugin-qt bundles only libqxcb by default. Include the Wayland
-# platform plugins too so HIPPO_NATIVE_WAYLAND=1 works in the AppImage.
-export EXTRA_PLATFORM_PLUGINS="${EXTRA_PLATFORM_PLUGINS:-libqwayland-egl.so;libqwayland-generic.so}"
+# Qt 6.10 uses a single Wayland platform plugin. Ask linuxdeploy-plugin-qt
+# to deploy the associated shell and EGL integration plugins as well.
+export EXTRA_PLATFORM_PLUGINS="${EXTRA_PLATFORM_PLUGINS:-libqwayland.so}"
+export EXTRA_QT_MODULES="waylandcompositor${EXTRA_QT_MODULES:+;$EXTRA_QT_MODULES}"
 
 rm -f "$DIST"/*.AppImage
 (
@@ -90,8 +91,10 @@ rm -f "$DIST"/*.AppImage
 )
 
 if [ "${REQUIRE_WAYLAND_PLUGIN:-0}" = "1" ] &&
-   [ ! -f "$APPDIR/usr/plugins/platforms/libqwayland-generic.so" ]; then
-    echo "The Wayland platform plugin was not bundled into the AppImage" >&2
+   { [ ! -f "$APPDIR/usr/plugins/platforms/libqwayland.so" ] ||
+     [ ! -f "$APPDIR/usr/plugins/wayland-shell-integration/libxdg-shell.so" ] ||
+     [ ! -f "$APPDIR/usr/plugins/wayland-graphics-integration-client/libqt-plugin-wayland-egl.so" ]; }; then
+    echo "The Wayland platform, XDG shell, or EGL integration plugin was not bundled into the AppImage" >&2
     exit 1
 fi
 if ! find "$APPDIR/usr/lib" -maxdepth 1 -name 'libprojectM-4.so*' | grep -q .; then

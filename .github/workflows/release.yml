@@ -17,6 +17,7 @@ permissions:
 
 env:
   GRAPHICS_CHECK: ${{ github.event_name == 'workflow_dispatch' && 'ON' || 'OFF' }}
+  QT_RELEASE_VERSION: "6.10.3"
   CCACHE_DIR: ${{ github.workspace }}/.ccache
   CCACHE_MAXSIZE: 2G
   CCACHE_COMPRESS: "true"
@@ -84,12 +85,12 @@ jobs:
       - name: Install Qt
         uses: jurplel/install-qt-action@v4
         with:
-          version: "6.8.3"
+          version: ${{ env.QT_RELEASE_VERSION }}
           host: ${{ matrix.qt_host }}
           arch: ${{ matrix.qt_arch }}
           modules: "qtmultimedia"
           cache: true
-          cache-key-prefix: qt-6.8.3-linux-${{ matrix.arch }}
+          cache-key-prefix: qt-${{ env.QT_RELEASE_VERSION }}-linux-${{ matrix.arch }}
       - name: Configure and build
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -107,8 +108,27 @@ jobs:
           APPIMAGE_ARCH: ${{ matrix.arch }}
           REQUIRE_WAYLAND_PLUGIN: "1"
         run: |
-          export QMAKE="$(command -v qmake6 || command -v qmake)"
+          export QMAKE="$QT_ROOT_DIR/bin/qmake"
           bash packaging/linux/build-appimage.sh
+      - name: Test M4A playback in the AppImage
+        timeout-minutes: 5
+        run: |
+          sudo apt-get install -y dbus-daemon ffmpeg pulseaudio pulseaudio-utils xvfb xauth
+          export PULSE_RUNTIME_PATH="$RUNNER_TEMP/hippo-pulse"
+          mkdir -m 700 "$PULSE_RUNTIME_PATH"
+          pulseaudio --start --exit-idle-time=-1
+          export PULSE_SERVER="unix:$PULSE_RUNTIME_PATH/native"
+          pactl load-module module-null-sink sink_name=hippo-m4a-smoke
+          pactl set-default-sink hippo-m4a-smoke
+          smoke_dir="$(mktemp -d "$RUNNER_TEMP/hippo-m4a.XXXXXXXX")"
+          (
+            cd "$smoke_dir"
+            "$GITHUB_WORKSPACE"/build/appimage/HippoPlayer-*-linux-${{ matrix.arch }}.AppImage \
+              --appimage-extract > /dev/null
+          )
+          env -u LD_LIBRARY_PATH -u QT_PLUGIN_PATH QT_QPA_PLATFORM=xcb \
+            dbus-run-session -- xvfb-run -a \
+            bash packaging/linux/smoke-m4a.sh "$smoke_dir/squashfs-root/AppRun"
       - name: Upload AppImage
         uses: actions/upload-artifact@v4
         with:
@@ -171,10 +191,10 @@ jobs:
       - name: Install Qt
         uses: jurplel/install-qt-action@v4
         with:
-          version: "6.8.3"
+          version: ${{ env.QT_RELEASE_VERSION }}
           modules: "qtmultimedia"
           cache: true
-          cache-key-prefix: qt-6.8.3-macos-${{ matrix.label }}
+          cache-key-prefix: qt-${{ env.QT_RELEASE_VERSION }}-macos-${{ matrix.label }}
       - name: Restore static dependency cache
         id: macdeps-cache
         uses: actions/cache@v4

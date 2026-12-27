@@ -18,7 +18,7 @@
 # Portions adapted from HippoPlayer by Kari-Pekka Koljonen remain under
 # the MIT notice in assets/LICENSE.md.
 cmake_minimum_required(VERSION 3.21)
-project(HippoPlayer VERSION 1.1.5 LANGUAGES C CXX)
+project(HippoPlayer VERSION 1.1.6 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -47,7 +47,8 @@ if(APPLE)
     enable_language(OBJCXX)
 endif()
 
-find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Multimedia Network Concurrent OpenGL)
+# Older Qt Multimedia FFmpeg backends can stop demuxing M4A files on the cover-art packet.
+find_package(Qt6 6.10 REQUIRED COMPONENTS Widgets Multimedia Network Concurrent OpenGL)
 find_package(LibArchive REQUIRED)
 find_package(ZLIB REQUIRED)
 

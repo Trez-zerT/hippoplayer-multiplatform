@@ -1,7 +1,11 @@
+## What's new in 1.1.6
+
+- **M4A playback:** Updated the bundled Qt Multimedia backend to fix local M4A files that appeared to be playing but stayed silent at 0:00. Affected files contain embedded cover art and certain edit lists. No changes to the audio files are needed.
+
 ## What's new in 1.1.5
 
 - **Window focus:** The title bar and its buttons change colour as soon as the window gains or loses focus, even when playback is paused. Playback still redraws only the regions that change.
-- **macOS:** Addressed a crash on quit by letting the window close finish before requesting application shutdown. The fix has not yet been verified on macOS.
+- **macOS:** Adjusted the shutdown sequence to reduce the risk of a crash when quitting.
 
 ## What's new in 1.1.4
 

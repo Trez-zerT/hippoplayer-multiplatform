@@ -29,12 +29,12 @@ Two independent local playback options add other `.mus` families:
 ### Requirements
 
 - CMake 3.21 or newer and a C++20 compiler
-- Qt 6.8+ with Widgets, Multimedia, Network, Concurrent and, on Linux, DBus
+- Qt 6.10+ with Widgets, Multimedia, Network, Concurrent and, on Linux, DBus
 - Qt's FFmpeg multimedia backend for modern audio formats
 - libarchive, zlib, libopenmpt and Game Music Emu development packages
 - libsidplayfp 2.15+ or 3.x with reSIDfp (optional, for SID playback; 2.x also includes the lower-CPU reSID fallback)
 
-On Fedora the development packages are `gcc-c++ cmake qt6-qtbase-devel qt6-qtmultimedia-devel libarchive-devel zlib-devel libopenmpt-devel game-music-emu-devel libsidplayfp-devel`. On Debian/Ubuntu use the equivalent `-dev` packages and Qt 6.8 or newer.
+On Fedora the development packages are `gcc-c++ cmake qt6-qtbase-devel qt6-qtmultimedia-devel libarchive-devel zlib-devel libopenmpt-devel game-music-emu-devel libsidplayfp-devel`. On Debian/Ubuntu use the equivalent `-dev` packages. If your distribution's Qt packages are too old, use a newer Qt SDK.
 
 DefleMask `.dmf`, FamiTracker `.ftm` and Furnace `.fur` playback uses the embedded [Furnace](https://github.com/tildearrow/furnace) engine from `third_party/furnace`. Fetch it and its `extern/fmt` and `extern/adpcm` submodules before configuring. CMake applies `third_party/patches/furnace-engine-lib.patch` automatically.
 
@@ -67,13 +67,13 @@ Packaging scripts for the release artifacts are in `packaging/`:
 
 Before configuring HippoPlayer, build the bundled projectM 4 library and download its pinned preset/texture packs with `bash packaging/projectm/build-projectm.sh` (Linux/macOS), then add `build/projectm-deps` to `CMAKE_PREFIX_PATH`. The script verifies both edits to projectM 4.1.8 that preserve the host draw framebuffer. macOS packaging checks the selected library in `CMakeCache.txt` and compares its Mach-O UUID with the deployed dylib. Windows builds use the MSYS2 `mingw-w64-ucrt-x86_64-{libprojectm,glew}` packages and `bash packaging/projectm/fetch-presets.sh`. The portable package checks that the player and projectM import the same GLEW DLL. `-DHIPPO_PROJECTM_PRESETS=<dir>` can point CMake at a presets directory containing `presets/` if it is not `build/projectm-data`.
 
-- **Linux AppImage:** build locally (x86_64 or ARM64), then run `bash packaging/linux/build-appimage.sh`. It installs into a temporary AppDir, downloads the matching pinned `linuxdeploy` and Qt plugin if needed, bundles Qt and the non-system libraries, and writes `out/appimage/HippoPlayer-<version>-linux-<arch>.AppImage` (`x86_64` or `aarch64`). Set `APPIMAGE_ARCH` if it differs from the build host. The script needs `curl`, `cmake` and `qmake` for the Qt installation being bundled; set `QMAKE` if `qmake` is not on `PATH`. ARM64 AppImages are built with Qt 6.8.3 on Ubuntu 24.04 and require glibc 2.38 or newer.
-- **macOS DMG:** install Qt 6.8.3 with the Qt Online Installer (the macOS package is universal) and make its Qt root available as `QT_ROOT_DIR` (for example `<Qt install>/6.8.3/macos`). CMake and Ninja are included with the Xcode command-line tools or can be installed separately. Run `bash packaging/macos/build-deps.sh` to download and build static libarchive, libopenmpt and Game Music Emu plus a local shared libsidplayfp 2.16.1 for the current architecture with a macOS 14.0 deployment target. Then configure with `-G Ninja -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR;$PWD/build/macos-deps;$PWD/build/projectm-deps"`, build, and run `bash packaging/macos/package.sh`. The script runs `macdeployqt`, copies Qt, its plugins and FFmpeg into `HippoPlayer.app`, checks that no dylib points outside the bundle, ad-hoc signs it and builds the DMG. Building the support libraries from source avoids Homebrew, whose current Intel formula updates no longer ship macOS bottles. The resulting DMG targets macOS 14 or newer.
+- **Linux AppImage:** build locally (x86_64 or ARM64), then run `bash packaging/linux/build-appimage.sh`. It installs into a temporary AppDir, downloads the matching pinned `linuxdeploy` and Qt plugin if needed, bundles Qt and the non-system libraries, and writes `out/appimage/HippoPlayer-<version>-linux-<arch>.AppImage` (`x86_64` or `aarch64`). Set `APPIMAGE_ARCH` if it differs from the build host. The script needs `curl`, `cmake` and `qmake` for the Qt installation being bundled; set `QMAKE` if `qmake` is not on `PATH`. CI uses Qt 6.10.3 and tests that playback advances for an M4A with cover art and a non-zero edit-list start. ARM64 AppImages are built on Ubuntu 24.04 and require glibc 2.38 or newer.
+- **macOS DMG:** install Qt 6.10.3 with the Qt Online Installer (the macOS package is universal) and make its Qt root available as `QT_ROOT_DIR` (for example `<Qt install>/6.10.3/macos`). CMake and Ninja are included with the Xcode command-line tools or can be installed separately. Run `bash packaging/macos/build-deps.sh` to download and build static libarchive, libopenmpt and Game Music Emu plus a local shared libsidplayfp 2.16.1 for the current architecture with a macOS 14.0 deployment target. Then configure with `-G Ninja -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR;$PWD/build/macos-deps;$PWD/build/projectm-deps"`, build, and run `bash packaging/macos/package.sh`. The script runs `macdeployqt`, copies Qt, its plugins and FFmpeg into `HippoPlayer.app`, checks that no dylib points outside the bundle, ad-hoc signs it and builds the DMG. Building the support libraries from source avoids Homebrew, whose current Intel formula updates no longer ship macOS bottles. The resulting DMG targets macOS 14 or newer.
 - **Windows portable ZIP:** build in an MSYS2 UCRT64 shell with `git zip mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,qt6-base,qt6-multimedia,qt6-multimedia-ffmpeg,libarchive,libopenmpt,libgme,libsidplayfp,zlib}`. Run `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$MINGW_PREFIX"`, `cmake --build build --parallel`, then `bash packaging/windows/package.sh`. The script builds the native root launcher, organizes application binaries under `app/`, Qt plugins under `plugins/`, assets under `resources/`, licenses under `licenses/`, runs `windeployqt` and adds `qt.conf`. The folder runs without MSYS2 installed and no separate Windows installer is currently shipped.
 
 ## Release workflow
 
-The GitHub release workflow `.github/workflows/release.yml` runs on Ubuntu 22.04 (x86_64), Ubuntu 24.04 ARM64, macOS 15 Intel (cross-building both Intel and Apple Silicon), and Windows Server 2022 (MSYS2 UCRT64). Pushing a tag such as `v1.1.5` builds all five platform packages (two Linux AppImages, two macOS DMGs and the Windows portable ZIP) and publishes them as a GitHub Release:
+The GitHub release workflow `.github/workflows/release.yml` runs on Ubuntu 22.04 (x86_64), Ubuntu 24.04 ARM64, macOS 15 Intel (cross-building both Intel and Apple Silicon), and Windows Server 2022 (MSYS2 UCRT64). Pushing a tag such as `v1.1.6` builds all five platform packages (two Linux AppImages, two macOS DMGs and the Windows portable ZIP) and publishes them as a GitHub Release:
 
 - `HippoPlayer-<version>-linux-x86_64.AppImage`
 - `HippoPlayer-<version>-linux-aarch64.AppImage`
@@ -87,8 +87,8 @@ The workflow caches compiled macOS support libraries, Linux/macOS projectM build
 
 Release notes are stored per version in `packaging/release-notes.md` (newest first). Before tagging a release, bump the version in `CMakeLists.txt`, `main.cpp`, `streaminfo.cpp` and the tag example in `BUILDING.md`, add a `## What's new in <version>` section containing only that release's changes, and push the tag:
 ```sh
-git tag -a v1.1.5 -m 'HippoPlayer 1.1.5'
-git push origin v1.1.5
+git tag -a v1.1.6 -m 'HippoPlayer 1.1.6'
+git push origin v1.1.6
 ```
 
 The workflow extracts the matching release-notes section and fails if it is missing.
