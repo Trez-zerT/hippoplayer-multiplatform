@@ -61,6 +61,17 @@ To install locally, including the `hippo` binary, `.desktop` launcher and icon o
 cmake --install out
 ```
 
+## Moving a development checkout
+
+The tracked Git repository and packaging scripts are portable; `build/` and
+`out/` are ignored and hold machine-specific build trees, downloaded toolchains,
+temporary test data and absolute RUNPATHs. On a new machine, clone the repository,
+initialize the Furnace submodules described above, install the requirements and
+projectM/presets, then configure a fresh build directory. Do not copy
+`CMakeCache.txt` or compiled binaries to a different path or architecture. Local
+test fixtures, custom local decoders and untracked reference files are not stored
+in Git and need to be copied or rebuilt separately if wanted.
+
 ## Platform packaging
 
 Packaging scripts for the release artifacts are in `packaging/`:
