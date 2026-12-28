@@ -2,9 +2,21 @@
 
 A desktop recreation of K-P Koljonen’s [HippoPlayer](https://github.com/koobo/HippoPlayer) for the Amiga, running on Linux (x86_64 and ARM64), macOS and Windows. Play classic tracker modules and modern audio files in the same compact player.
 
-![HippoPlayer](assets/player.png)
-
 Play MOD, XM, S3M, IT, Oktalyzer, OctaMED, C64 Sidplayer, DefleMask DMF, FamiTracker FTM, Furnace modules, MP3, Ogg Vorbis, AAC, FLAC, Opus and more.
+
+## Screenshots
+
+**Modern audio:** MP3, AAC and FLAC playback with the HippoScope waveform, Spectrum and Channel meters.
+
+![HippoPlayer playing MP3, AAC and FLAC tracks with the HippoScope waveform, Spectrum and Channel meters](assets/hippoplayer-streams.png)
+
+**Tracker modules:** MOD playback with PatternScope alongside HippoScope, Spectrum and Channel meters.
+
+![HippoPlayer playing a MOD file with PatternScope alongside HippoScope, Spectrum and Channel meters](assets/hippoplayer-mods.png)
+
+**C64 SID and HVSC:** browsing and playing High Voltage SID Collection tunes with HippoScope, Spectrum and Channel meters.
+
+![HippoPlayer browsing HVSC and playing a SID tune with HippoScope, Spectrum and Channel meters](assets/hippoplayer-sids.png)
 
 ## Features
 
