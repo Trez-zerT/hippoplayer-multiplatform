@@ -18,6 +18,8 @@ Click **?** beside playback mode for the full shortcut list. Hover over buttons 
 - Drag selected rows or use **Alt+Up/Down** to reorder them. To move a block with **M**, mark it, select a destination and press **M** again.
 - **Delete** removes selected rows. Right-click the list-view icon or empty list space for sorting, deduplication, selection and other playlist actions. Right-click **M** to add a heading.
 - **Preferences → List** sets automatic divider colours and depth (**Off**, **1**, **2**, **3**). Depth 2 gives headings such as `Artist / Album`. **Apply to N dividers** converts matching older headings in one step and offers **Undo**. **Format** changes track labels with a live preview.
+- HippoPlayer reads file tags across the whole playlist in the background, starting with the tracks you can see. Several tags are read at once, and finished tag information is saved so it does not need to be read again after a relaunch. Right-click the list-view button and choose **Refresh playlist metadata** to reread the file tags for the main playlist.
+- Folder imports are saved as they progress. The status line shows **Scanning** while folders are being read. Once that finishes, **Fetching data** appears while background tags are still being fetched. If you quit partway through, the remaining folders continue on the next launch without duplicating tracks. If a folder is unavailable, the import pauses; use **Retry paused imports** or **Cancel remaining imports** from the list menu.
 
 ## Find and save tracks
 
@@ -35,6 +37,7 @@ Use **Enter** to open a result group or play a track, **Backspace** to go back, 
 ## Player windows and visualisers
 
 - **Pr** opens Preferences. **General** sets scale, Windowshade and whether the playlist is restored on launch. Drag a title bar to move a window. With Windowshade on, double-click the title bar to fold or unfold it.
+- **Safe start:** if saved settings or an unfinished import cause trouble, hold **Shift** while launching HippoPlayer (for example, while clicking its launcher icon), or run `hippo --safe-start` in a terminal. This opens a temporary empty session with fresh settings. Closing it leaves your saved playlist, settings and any unfinished imports untouched. Use the terminal option if your desktop does not pass the held Shift key to the app.
 - **I** opens track information. **1–4** toggle the waveform, spectrum, pattern and channel-meter windows.
 - **5** opens the full-screen visualiser. Use **5/Esc** to exit. **Tab** switches between Built-in and projectM for the session; **Preferences → Visualizer** sets the startup engine, effect or preset, cycling interval, and overlay mode.
 

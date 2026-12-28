@@ -75,6 +75,7 @@
 #include "snowscape.h"
 #include <QSaveFile>
 #include <QSettings>
+#include <QTemporaryDir>
 #include <QScreen>
 #include <QSet>
 #include <QWindow>
@@ -107,7 +108,7 @@
 #endif
 
 #ifndef HIPPO_VERSION
-#define HIPPO_VERSION "1.1.6"
+#define HIPPO_VERSION "1.1.7"
 #endif
 
 const QColor grey("#aaaaaa"), blue("#6688bb"), black("#000000"), white("#ffffff");
@@ -217,20 +218,18 @@ struct DropSource {
     QString source;
     QString origin;
 };
-struct DropBatch {
+struct FolderImport {
     QList<DropSource> sources;
-    QStringList errors;
-    int pending = 0;
+    QStringList directories; // Paths relative to the current source, next directory last.
     int insertAt = -1;
-    bool collecting = true;
-    bool started = false;
-    int generation = 0;
+    bool replace = false, start = false, preserveView = true;
+    bool paused = false, resolveSource = false;
 };
 struct DropStageResult {
     QStringList files;
-    QHash<QString, QString> origins;
-    QStringList errors;
-    QSet<QString> folderTracks;
+    QStringList directories;
+    QString error;
+    bool folder = false;
 };
 
 enum class SearchMode { Modland, RadioRoot, RadioThemes, RadioStations, ArchiveItems, ArchiveTracks, Hvsc };
@@ -3098,7 +3097,9 @@ class Hippo : public Window {
     QStringList queue, favourites, browser, results;
     QHash<QString, QString> remoteOrigins;
     QList<OriginGroup> pendingOriginGroups;
-    int albumSortGeneration = 0;
+    QStringList albumMetadataNeeded;
+    QSet<QString> albumMetadataInFlight;
+    bool albumSortWaiting = false;
     QHash<QString, TrackMeta> playlistMetadata;
     QHash<QString, TrackMeta> archiveMetadata;
     QSet<QString> archiveRequests;
@@ -3119,17 +3120,22 @@ class Hippo : public Window {
     bool hvscLengthsLoaded = false;
     bool hvscStilLoaded = false;
     QHash<QString, TrackMeta> metadataCache;
-    QSet<QString> metadataPending;
-    bool metadataJobRunning = false;
+    QSet<QString> metadataRead, metadataUnavailable, metadataResolving;
+    QSet<QString> metadataInFlight;
+    QHash<QString, quint64> metadataGeneration;
+    QString metadataRefreshWhilePlaying;
     QStringList lastMetadataList;
     int lastMetadataTop = -1, lastMetadataRows = -1;
+    QStringList metadataQueue;
+    qsizetype metadataQueueIndex = 0;
     int source = 0, current = -1;
     QString playing;
     QVariantMap favouriteSongs;
     QString directory, lastFind, scanStatus, lastModlandQuery;
     int scanCount = 0;
-    int scanGeneration = 0;
-    QList<std::shared_ptr<std::atomic_bool>> activeScanCancels;
+    QList<std::shared_ptr<FolderImport>> folderImports;
+    std::shared_ptr<FolderImport> activeImport;
+    QTimer importCheckpointTimer;
     QStringList archiveSaveQueue;
     QString archiveSaveDir;
     int archiveSaveTotal = 0;
@@ -3140,6 +3146,8 @@ class Hippo : public Window {
     int folderDividerColor = 0;
     int folderDividerDepth = 2;
     bool folderDividersShown = true;
+    bool restoredImportDividers = false;
+    bool metadataFetching = false;
     QSet<QString> hiddenFolderTracks;
     ListFormat listFormat;
     VisualizerSettings visualizerSettings;
@@ -3334,6 +3342,8 @@ class Hippo : public Window {
         if (current.isEmpty())
             return;
         const auto key = playing.startsWith(Modland::base) ? playing : audio.file;
+        if (key == metadataRefreshWhilePlaying)
+            return;
         auto &cached = metadataCache[key];
         bool changed = false;
         if (cached.title.isEmpty() && !current.title.isEmpty()) {
@@ -3352,73 +3362,157 @@ class Hippo : public Window {
             update();
     }
 
-    void requestVisibleMetadata() {
-        if (metadataJobRunning || view == 2)
-            return;
+    bool needsMetadata(const QString &path) const {
+        return QDir::isAbsolutePath(path) && !metadataRead.contains(path) &&
+               !metadataUnavailable.contains(path) && !metadataResolving.contains(path) &&
+               !metadataInFlight.contains(path);
+    }
+
+    static QVariantMap metadataFields(const TrackMeta &meta) {
+        return {{"title", meta.title}, {"artist", meta.artist}, {"album", meta.album}};
+    }
+
+    static TrackMeta metadataFromFields(const QVariantMap &fields) {
+        return {fields.value("title").toString(), fields.value("artist").toString(),
+                fields.value("album").toString()};
+    }
+
+    void invalidateFileMetadata(const QStringList &paths) {
+        for (const auto &path : paths) {
+            if (!QDir::isAbsolutePath(path))
+                continue;
+            metadataCache.remove(path);
+            metadataRead.remove(path);
+            metadataUnavailable.remove(path);
+            ++metadataGeneration[path];
+            metadataInFlight.remove(path);
+            if (albumMetadataInFlight.remove(path) &&
+                !albumMetadataNeeded.contains(path))
+                albumMetadataNeeded.append(path);
+            if (path == audio.file)
+                metadataRefreshWhilePlaying = path;
+        }
+        lastMetadataTop = -1;
+        metadataQueueIndex = 0;
+    }
+
+    bool visibleMetadataPath(const QString &path) const {
+        if (view == 2 || folded || !allowResize || !exposed())
+            return false;
+        const auto &current = list();
+        const auto end = qMin<qsizetype>(current.size(), top + rows());
+        for (qsizetype i = qMax(0, top); i < end; ++i)
+            if (current.at(i) == path)
+                return true;
+        return false;
+    }
+
+    QString nextVisibleMetadataPath() {
+        if (view == 2 || folded || !allowResize || !exposed())
+            return {};
         const auto &current = list();
         const int visibleRows = rows();
-        if (top == lastMetadataTop && visibleRows == lastMetadataRows && current == lastMetadataList)
-            return;
-        QStringList batch;
-        const int last = std::min<int>(int(current.size()), top + visibleRows + 2);
-        for (int i = std::max(0, top); i < last; ++i) {
-            const QString &file = current[i];
-            if (file.startsWith("http") || file.startsWith(Modland::base) || divider(file) ||
-                metadataCache.contains(file) || metadataPending.contains(file))
-                continue;
-            if (file.startsWith("radio-") || file.startsWith("archive-") ||
-                file.startsWith("hvsc-"))
-                continue;
-            metadataPending.insert(file);
-            batch << file;
-            if (batch.size() >= 8)
-                break;
-        }
-        if (batch.isEmpty()) {
+        if (top == lastMetadataTop && visibleRows == lastMetadataRows && current == lastMetadataList) {
             lastMetadataList = current;
-            lastMetadataTop = top;
-            lastMetadataRows = visibleRows;
-            return;
+            return {};
         }
-        metadataJobRunning = true;
-        auto results = std::make_shared<QList<QPair<QString, TrackMeta>>>();
-        auto *watcher = new QFutureWatcher<void>(this);
-        connect(watcher, &QFutureWatcher<void>::finished, this, [this, watcher, batch, results] {
-            watcher->deleteLater();
-            bool changed = false;
-            for (const auto &entry : *results) {
-                TrackMeta merged = entry.second;
-                const auto existing = metadataCache.constFind(entry.first);
-                if (existing != metadataCache.constEnd()) {
-                    if (merged.title.isEmpty())
-                        merged.title = existing->title;
-                    if (merged.artist.isEmpty())
-                        merged.artist = existing->artist;
-                    if (merged.album.isEmpty())
-                        merged.album = existing->album;
-                    if (!(merged == *existing)) {
-                        metadataCache.insert(entry.first, merged);
-                        changed = true;
-                    }
-                } else {
-                    metadataCache.insert(entry.first, merged);
-                    changed = true;
+        const auto end = qMin<qsizetype>(current.size(), top + visibleRows);
+        for (qsizetype i = qMax(0, top); i < end; ++i)
+            if (needsMetadata(current.at(i)))
+                return current.at(i);
+        lastMetadataList = current;
+        lastMetadataTop = top;
+        lastMetadataRows = visibleRows;
+        return {};
+    }
+
+    QString nextBackgroundMetadataPath() {
+        if (!metadataQueue.isSharedWith(queue)) {
+            if (metadataQueue != queue)
+                metadataQueueIndex = 0;
+            metadataQueue = queue;
+        }
+        // Bound the GUI work even if a large restored playlist is already cached.
+        const auto end = qMin(metadataQueue.size(), metadataQueueIndex + 128);
+        while (metadataQueueIndex < end) {
+            const auto &path = metadataQueue.at(metadataQueueIndex++);
+            if (needsMetadata(path))
+                return path;
+        }
+        return {};
+    }
+
+    void requestMetadata() {
+        if (quitting)
+            return;
+        constexpr int kMetadataWorkers = 3;
+        bool albumCompleted = false;
+        while (metadataInFlight.size() < kMetadataWorkers) {
+            QString path = nextVisibleMetadataPath();
+            bool albumJob = false;
+            if (path.isEmpty()) {
+                while (!albumMetadataNeeded.isEmpty() &&
+                       !needsMetadata(albumMetadataNeeded.first()))
+                    albumMetadataNeeded.removeFirst();
+                if (!albumMetadataNeeded.isEmpty()) {
+                    path = albumMetadataNeeded.takeFirst();
+                    albumJob = true;
+                } else if (albumSortWaiting && albumMetadataInFlight.isEmpty()) {
+                    albumSortWaiting = false;
+                    albumCompleted = true;
                 }
             }
-            for (const auto &path : batch)
-                metadataPending.remove(path);
-            metadataJobRunning = false;
-            if (changed)
-                update();
-        });
-        watcher->setFuture(QtConcurrent::run([batch, results] {
-            for (const auto &path : batch) {
-                const QFileInfo info(path);
-                const auto meta = info.isFile() && info.isReadable() ? readTrackMetadata(path)
-                                                                     : TrackMeta{};
-                results->append({path, meta});
+            if (path.isEmpty() && !albumSortWaiting)
+                path = nextBackgroundMetadataPath();
+            if (path.isEmpty()) {
+                if (metadataInFlight.isEmpty() && albumMetadataNeeded.isEmpty() &&
+                    !albumSortWaiting && metadataQueueIndex >= metadataQueue.size())
+                    metadataFetching = false;
+                break;
             }
-        }));
+
+            metadataFetching = true;
+            metadataInFlight.insert(path);
+            if (albumJob)
+                albumMetadataInFlight.insert(path);
+            const quint64 generation = metadataGeneration.value(path);
+            auto *watcher = new QFutureWatcher<std::optional<TrackMeta>>(this);
+            connect(watcher, &QFutureWatcherBase::finished, this,
+                    [this, watcher, path, generation] {
+                watcher->deleteLater();
+                if (quitting || metadataGeneration.value(path) != generation)
+                    return;
+                const auto tags = watcher->result();
+                metadataInFlight.remove(path);
+                albumMetadataInFlight.remove(path);
+                if (!tags) {
+                    metadataUnavailable.insert(path);
+                } else {
+                    metadataRead.insert(path);
+                    const auto previous = metadataCache.value(path);
+                    const TrackMeta merged{
+                        tags->title.isEmpty() ? previous.title : tags->title,
+                        tags->artist.isEmpty() ? previous.artist : tags->artist,
+                        tags->album.isEmpty() ? previous.album : tags->album};
+                    if (!(merged == previous)) {
+                        metadataCache.insert(path, merged);
+                        if (visibleMetadataPath(path) || (folded && playing == path))
+                            update();
+                    }
+                }
+                if (albumSortWaiting && albumMetadataNeeded.isEmpty() &&
+                    albumMetadataInFlight.isEmpty()) {
+                    albumSortWaiting = false;
+                    applySort(SortMode::Album);
+                }
+                // A worker is free: fill it immediately with the next visible
+                // row, album request, or background track.
+                requestMetadata();
+            });
+            watcher->setFuture(QtConcurrent::run([path] { return readTrackMetadata(path); }));
+        }
+        if (albumCompleted)
+            applySort(SortMode::Album);
     }
     void toggleListBox() {
         const int compactHeight = qCeil((listY() + 3) * scale);
@@ -3492,12 +3586,26 @@ class Hippo : public Window {
         add("Crop to selection\tCtrl+Del", view == 0 && hasList, [this] { cropToSelection(); });
         add("Remove duplicates", canMove, [this] { removeDuplicates(); });
         add("Clear playlist\tCtrl+Shift+Del", view == 0 && !queue.isEmpty(), [this] { clearQueue(); });
+        if (view == 0 && !folderImports.isEmpty()) {
+            const bool paused = std::any_of(folderImports.cbegin(), folderImports.cend(),
+                                            [](const auto &job) { return job->paused; });
+            add("Retry paused imports", paused, [this] { retryFolderImports(); });
+            add("Cancel remaining imports", true, [this] {
+                cancelScans();
+                update();
+            });
+        }
         menu.addSeparator();
         add("Reverse order", canMove && list().size() > 1, [this] { reverseList(); });
         add("Randomize order", canMove && list().size() > 1, [this] { randomizeList(); });
         add("Sort by filename\tS", canMove, [this] { sortList(SortMode::Filename); });
         add("Sort by folder", canMove, [this] { sortList(SortMode::Folder); });
         add("Sort by album metadata", canMove, [this] { sortList(SortMode::Album); });
+        if (view == 0)
+            add("Refresh playlist metadata", hasList, [this] {
+                invalidateFileMetadata(queue);
+                update();
+            });
         menu.exec(globalPos.isNull() ? mapToGlobal(QPoint(9, listY() + 14) * scale) : globalPos);
     }
     const QString dividerPrefix = "#HIPPO-DIVIDER:";
@@ -3846,31 +3954,17 @@ class Hippo : public Window {
         // Select the first real entry rather than the "[..]" parent row.
         select((!dir.isRoot() && browser.size() > 1) ? 1 : 0);
     }
-    std::shared_ptr<std::atomic_bool> beginScan() {
-        auto cancel = std::make_shared<std::atomic_bool>(false);
-        activeScanCancels.append(cancel);
-        return cancel;
-    }
-    void endScan(const std::shared_ptr<std::atomic_bool> &cancel) {
-        for (int i = activeScanCancels.size() - 1; i >= 0; --i)
-            if (activeScanCancels.at(i) == cancel)
-                activeScanCancels.removeAt(i);
-    }
     void cancelScans() {
-        ++scanGeneration;
-        ++albumSortGeneration;
-        for (const auto &cancel : activeScanCancels)
-            cancel->store(true);
-        activeScanCancels.clear();
+        cancelAlbumSort();
+        if (!folderImports.isEmpty())
+            scheduleImportCheckpoint();
+        folderImports.clear();
+        activeImport.reset();
         scanCount = 0;
         scanStatus.clear();
     }
     void addFolderAsync(const QString &path) {
-        auto batch = std::make_shared<DropBatch>();
-        batch->sources.append({path, {}});
-        batch->generation = scanGeneration;
-        batch->collecting = false;
-        finishDropBatch(batch);
+        queueFolderImport({importSource(path)});
     }
     static QString originUrlForChild(const QString &base, const QString &root,
                                      const QString &absolutePath) {
@@ -3888,119 +3982,49 @@ class Hippo : public Window {
         parent.setPath(path, QUrl::StrictMode);
         return parent.toString(QUrl::FullyEncoded);
     }
-    static DropStageResult collectDropSources(
-        const QList<DropSource> &sources, std::function<void(QString)> progress,
-        std::function<void(DropStageResult)> deliver = {},
-        const std::shared_ptr<std::atomic_bool> &cancel = {}) {
+    static DropStageResult readImportStep(const DropSource &source, const QString &relative) {
         DropStageResult result;
-        DropStageResult batch;
-        auto stopped = [&] { return cancel && cancel->load(); };
-        auto flush = [&] {
-            if (deliver && !batch.files.isEmpty() && !stopped()) {
-                deliver(std::move(batch));
-                batch = {};
-            }
-        };
-        auto addItem = [&](const QString &path, const QString &origin, bool fromFolder = false) {
-            if (stopped())
-                return;
-            auto &output = deliver ? batch : result;
-            output.files << path;
-            if (!origin.isEmpty())
-                output.origins.insert(path, origin);
-            if (fromFolder)
-                output.folderTracks.insert(path);
-            if (deliver && batch.files.size() >= 64)
-                flush();
-        };
-        QElapsedTimer reportClock;
-        auto report = [&](const QString &status) {
-            if (!reportClock.isValid() || reportClock.elapsed() >= 120) {
-                progress(status);
-                reportClock.restart();
-            }
-        };
-        auto processFile = [&](const QFileInfo &info, const DropSource &item) {
-            if (stopped() || !info.isFile() || !info.isReadable())
-                return;
-            const QString suffix = info.suffix().toLower();
-            const bool playlist = QStringList{"m3u", "m3u8", "pls"}.contains(suffix);
-            if (!playlist && !supported(info))
-                return;
-            addItem(info.absoluteFilePath(), item.origin);
-        };
-        int directoryCount = 0;
-        QList<DropSource> orderedSources;
-        QList<DropSource> directorySources;
-        for (const auto &item : sources) {
-            const bool isDir = !item.source.startsWith("http://") &&
-                               !item.source.startsWith("https://") &&
-                               QFileInfo(item.source).isDir();
-            if (isDir) {
-                ++directoryCount;
-                directorySources << item;
-            } else {
-                orderedSources << item;
+        if (source.source.startsWith("http://") || source.source.startsWith("https://")) {
+            result.files << source.source;
+            return result;
+        }
+        const QString path = relative.isEmpty() ? source.source : QDir(source.source).filePath(relative);
+        const QFileInfo info(path);
+        if (!info.exists() || !info.isReadable()) {
+            result.error = "Import paused: cannot read " + info.fileName();
+            return result;
+        }
+        if (!info.isDir()) {
+            const auto suffix = info.suffix().toLower();
+            if (relative.isEmpty() && info.isFile() &&
+                (supported(info) || suffix == "m3u" || suffix == "m3u8" || suffix == "pls"))
+                result.files << info.absoluteFilePath();
+            else if (!relative.isEmpty())
+                result.error = "Import paused: folder has changed: " + info.fileName();
+            return result;
+        }
+        result.folder = true;
+        const QDir dir(path);
+        const auto entries = dir.entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot,
+                                               QDir::Name | QDir::IgnoreCase);
+        for (const auto &entry : entries) {
+            if (entry.isDir()) {
+                // Don't follow nested symlinks, which may lead back to an ancestor.
+                if (!entry.isSymLink())
+                    result.directories << (relative.isEmpty() ? entry.fileName()
+                                                              : relative + "/" + entry.fileName());
+            } else if (entry.isFile() && entry.isReadable() && supported(entry)) {
+                result.files << entry.absoluteFilePath();
             }
         }
-        if (directoryCount > 1) {
-            std::sort(directorySources.begin(), directorySources.end(),
-                      [](const DropSource &a, const DropSource &b) {
-                          const int order = QFileInfo(a.source).fileName().compare(
-                              QFileInfo(b.source).fileName(), Qt::CaseInsensitive);
-                          return order == 0 ? a.source < b.source : order < 0;
-                      });
-            orderedSources = directorySources + orderedSources;
-        } else {
-            orderedSources = sources;
+        // A share or folder can disappear while the directory is being read.
+        // An unsuccessful listing can look empty; keep it pending instead of
+        // committing an empty directory and moving past its tracks.
+        if (!QFileInfo(path).exists()) {
+            result.files.clear();
+            result.directories.clear();
+            result.error = "Import paused: folder is no longer available: " + info.fileName();
         }
-        std::function<bool(const QString &, const QString &, const DropSource &)> scanDirectory;
-        scanDirectory = [&](const QString &dirPath, const QString &root,
-                            const DropSource &item) {
-            if (stopped())
-                return false;
-            QDir dir(dirPath);
-            QStringList audioFiles;
-            for (const auto &info : dir.entryInfoList(QDir::Files, QDir::Name | QDir::IgnoreCase))
-                if (supported(info) && info.isFile() && info.isReadable())
-                    audioFiles << info.absoluteFilePath();
-            if (!audioFiles.isEmpty()) {
-                addItem(folderDividerPrefix() + dir.absolutePath(), {});
-                for (const auto &file : std::as_const(audioFiles)) {
-                    if (stopped())
-                        return false;
-                    addItem(file, originUrlForChild(item.origin, root, file), true);
-                }
-                if (stopped())
-                    return false;
-            }
-            for (const auto &sub :
-                 dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name | QDir::IgnoreCase)) {
-                if (stopped() || !scanDirectory(sub.absoluteFilePath(), root, item))
-                    return false;
-            }
-            return true;
-        };
-        for (const auto &item : orderedSources) {
-            if (stopped())
-                break;
-            if (item.source.startsWith("http://") || item.source.startsWith("https://")) {
-                addItem(item.source, {});
-                continue;
-            }
-            const QFileInfo info(item.source);
-            if (info.isDir()) {
-                report("Scanning " + info.fileName() + "...");
-                scanDirectory(item.source, item.source, item);
-            } else if (info.isFile()) {
-                processFile(info, item);
-            } else if (!item.origin.isEmpty() || isNetworkPath(item.source)) {
-                result.errors << "Could not open dropped network file";
-            } else if (supported(info)) {
-                result.errors << "Could not open " + info.fileName();
-            }
-        }
-        flush();
         return result;
     }
 #ifdef Q_OS_LINUX
@@ -4107,20 +4131,22 @@ class Hippo : public Window {
         fail("Cannot open " + target + ": mount the network share first");
 #endif
     }
-    void finishDropBatch(const std::shared_ptr<DropBatch> &batch) {
-        if (batch->collecting || batch->started || batch->generation != scanGeneration)
+    DropSource importSource(const QString &path) const {
+        QString origin = remoteOrigins.value(path);
+#ifdef Q_OS_LINUX
+        if (origin.isEmpty())
+            origin = originUrlForNetworkPath(path);
+#endif
+        return {path, origin};
+    }
+
+    void queueFolderImport(QList<DropSource> sources, int insertAt = -1,
+                           bool replace = false, bool start = false, bool preserveView = true) {
+        if (sources.isEmpty())
             return;
-        batch->started = true;
-        if (batch->sources.isEmpty()) {
-            if (!batch->errors.isEmpty()) {
-                scanStatus = batch->errors.first();
-                update();
-            }
-            return;
-        }
         QHash<QString, int> seen;
         QList<DropSource> unique;
-        for (const auto &source : batch->sources) {
+        for (const auto &source : sources) {
             const auto it = seen.constFind(source.source);
             if (it == seen.constEnd()) {
                 seen.insert(source.source, unique.size());
@@ -4129,78 +4155,254 @@ class Hippo : public Window {
                 unique[it.value()].origin = source.origin;
             }
         }
-        ++scanCount;
-        if (scanStatus.isEmpty())
-            scanStatus = "Reading dropped files...";
+        if (replace)
+            cancelScans();
+        auto job = std::make_shared<FolderImport>();
+        job->sources = std::move(unique);
+        job->insertAt = insertAt;
+        job->replace = replace;
+        job->start = start;
+        job->preserveView = preserveView;
+        folderImports.append(job);
+        saveImportCheckpoint();
+        continueFolderImports();
+    }
+
+    void scheduleImportCheckpoint() {
+        if (restore && !importCheckpointTimer.isActive())
+            importCheckpointTimer.start(2000);
+    }
+
+    void writeImportCheckpoint() {
+        importCheckpointTimer.stop();
+        if (!restore) {
+            settings.remove("playlistImportCheckpoint");
+            return;
+        }
+        QVariantList imports;
+        for (const auto &job : std::as_const(folderImports)) {
+            QVariantList sources;
+            for (const auto &source : std::as_const(job->sources))
+                sources << QVariantMap{{"path", source.source}, {"origin", source.origin}};
+            imports << QVariantMap{{"sources", sources}, {"directories", job->directories},
+                                   {"insertAt", job->insertAt}, {"replace", job->replace},
+                                   {"start", job->start}, {"preserveView", job->preserveView},
+                                   {"paused", job->paused}};
+        }
+        const QSet<QString> playlistPaths(queue.begin(), queue.end());
+        QStringList hidden;
+        for (const auto &path : std::as_const(hiddenFolderTracks))
+            if (playlistPaths.contains(path))
+                hidden << path;
+        QVariantMap origins;
+        QSet<QString> retained = playlistPaths;
+        for (const auto &path : std::as_const(favourites))
+            retained.insert(path);
+        for (auto it = remoteOrigins.cbegin(); it != remoteOrigins.cend(); ++it)
+            if (retained.contains(it.key()) || playing == it.key())
+                origins.insert(it.key(), it.value());
+        // The visible rows and the traversal position must come from the same
+        // snapshot, so replaying an uncommitted directory can't duplicate rows.
+        settings.setValue("playlistImportCheckpoint",
+                          QVariantMap{{"version", 1}, {"queue", queue}, {"hidden", hidden},
+                                      {"dividersShown", folderDividersShown},
+                                      {"origins", origins}, {"imports", imports}});
+    }
+
+    void saveImportCheckpoint() {
+        writeImportCheckpoint();
+        settings.sync();
+    }
+
+    void restoreImportCheckpoint() {
+        if (!restore || !settings.contains("playlistImportCheckpoint"))
+            return;
+        const auto raw = settings.value("playlistImportCheckpoint");
+        const auto checkpoint = raw.toMap();
+        if (raw.metaType() != QMetaType::fromType<QVariantMap>() ||
+            checkpoint.value("version").toInt() != 1 ||
+            checkpoint.value("queue").metaType() != QMetaType::fromType<QStringList>() ||
+            checkpoint.value("hidden").metaType() != QMetaType::fromType<QStringList>() ||
+            checkpoint.value("origins").metaType() != QMetaType::fromType<QVariantMap>() ||
+            checkpoint.value("imports").metaType() != QMetaType::fromType<QVariantList>()) {
+            scanStatus = "Import recovery data could not be read";
+            return;
+        }
+        queue = checkpoint.value("queue").toStringList();
+        const auto hidden = checkpoint.value("hidden").toStringList();
+        hiddenFolderTracks = QSet<QString>(hidden.begin(), hidden.end());
+        folderDividersShown = checkpoint.value("dividersShown", true).toBool();
+        restoredImportDividers = true;
+        remoteOrigins.clear();
+        const auto origins = checkpoint.value("origins").toMap();
+        for (auto it = origins.cbegin(); it != origins.cend(); ++it)
+            if (isRemoteFileUrl(QUrl(it.value().toString())))
+                remoteOrigins.insert(it.key(), it.value().toString());
+        bool rejectedEntry = false;
+        for (const auto &item : checkpoint.value("imports").toList()) {
+            const auto fields = item.toMap();
+            auto job = std::make_shared<FolderImport>();
+            bool valid = true;
+            for (const auto &entry : fields.value("sources").toList()) {
+                const auto source = entry.toMap();
+                const auto path = source.value("path").toString();
+                const auto origin = source.value("origin").toString();
+                if ((!QDir::isAbsolutePath(path) && !path.startsWith("http://") &&
+                     !path.startsWith("https://") && (path != origin || origin.isEmpty())) ||
+                    (!origin.isEmpty() && !isRemoteFileUrl(QUrl(origin)))) {
+                    valid = false;
+                    break;
+                }
+                job->sources << DropSource{path, origin};
+            }
+            job->directories = fields.value("directories").toStringList();
+            for (const auto &relative : std::as_const(job->directories))
+                if (relative.isEmpty() || QDir::isAbsolutePath(relative) ||
+                    relative == "." || relative == ".." || relative.startsWith("../") ||
+                    QDir::cleanPath(relative) != relative)
+                    valid = false;
+            if (!valid || job->sources.isEmpty()) {
+                rejectedEntry = true;
+                scanStatus = "Some import recovery data could not be read";
+                continue;
+            }
+            job->insertAt = qMax(-1, fields.value("insertAt", -1).toInt());
+            job->replace = fields.value("replace").toBool();
+            job->start = false; // Restoring an import should not autoplay.
+            job->preserveView = true;
+            job->paused = fields.value("paused").toBool();
+            job->resolveSource = true;
+            folderImports.append(job);
+        }
+    }
+
+    void pauseFolderImport(const std::shared_ptr<FolderImport> &job, const QString &error) {
+        job->paused = true;
+        scanStatus = error;
+        activeImport.reset();
+        scheduleImportCheckpoint();
+        continueFolderImports();
+    }
+
+    void retryFolderImports() {
+        for (const auto &job : std::as_const(folderImports)) {
+            if (!job->paused)
+                continue;
+            job->paused = false;
+            job->resolveSource = true;
+        }
+        scheduleImportCheckpoint();
+        continueFolderImports();
+    }
+
+    void applyImportStep(const std::shared_ptr<FolderImport> &job, const DropSource &source,
+                         DropStageResult result) {
+        if (quitting || activeImport != job)
+            return;
+        if (!result.error.isEmpty()) {
+            pauseFolderImport(job, result.error);
+            return;
+        }
+        bool added = false;
+        if (!result.files.isEmpty()) {
+            const auto before = queue.size();
+            if (result.folder) {
+                const auto folder = QFileInfo(result.files.first()).absolutePath();
+                QSet<QString> folderTracks;
+                for (const auto &file : std::as_const(result.files)) {
+                    if (!source.origin.isEmpty())
+                        remoteOrigins.insert(file, originUrlForChild(source.origin, source.source, file));
+                    if (!folderDividersShown)
+                        folderTracks.insert(file);
+                }
+                if (folderDividersShown)
+                    result.files.prepend(folderDividerPrefix() + folder);
+                insertPlaylistItems(std::move(result.files), {}, folderTracks, job->replace,
+                                    job->start, false, job->insertAt, job->preserveView);
+                added = true;
+            } else {
+                if (!source.origin.isEmpty())
+                    remoteOrigins.insert(result.files.first(), source.origin);
+                added = add(std::move(result.files), job->replace, job->start,
+                            false, job->insertAt, job->preserveView, true);
+            }
+            if (added && job->insertAt >= 0)
+                job->insertAt += qMax(0, int(queue.size() - before));
+        }
+        if (added) {
+            job->replace = job->start = false;
+            job->preserveView = true;
+        }
+        if (!job->directories.isEmpty())
+            job->directories.removeLast();
+        for (auto it = result.directories.crbegin(); it != result.directories.crend(); ++it)
+            job->directories.append(*it);
+        if (job->directories.isEmpty()) {
+            job->sources.removeFirst();
+            job->resolveSource = true;
+        }
+        if (job->sources.isEmpty())
+            folderImports.removeOne(job);
+        activeImport.reset();
+        scheduleImportCheckpoint();
+        continueFolderImports();
+    }
+
+    void continueFolderImports() {
+        if (quitting || activeImport)
+            return;
+        scanCount = std::count_if(folderImports.cbegin(), folderImports.cend(),
+                                  [](const auto &job) { return !job->paused; });
+        const auto next = std::find_if(folderImports.cbegin(), folderImports.cend(),
+                                       [](const auto &job) { return !job->paused; });
+        if (next == folderImports.cend()) {
+            if (scanStatus.startsWith("Scanning ") || scanStatus.isEmpty())
+                scanStatus = folderImports.isEmpty() ? QString{} : "Import paused";
+            applyFolderDividerVisibility();
+            update();
+            return;
+        }
+        const auto job = *next;
+        const auto source = job->sources.first();
+        const auto relative = job->directories.isEmpty() ? QString{} : job->directories.last();
+        const auto name = relative.isEmpty() ? QFileInfo(source.source).fileName()
+                                             : relative.section('/', -1);
+        activeImport = job;
+        scanStatus = "Scanning " + name + "...";
         update();
-        const int jobGeneration = scanGeneration;
-        auto cancel = beginScan();
-        QPointer<Hippo> guard(this);
-        auto active = [guard, cancel, jobGeneration] {
-            return guard && !cancel->load() && guard->scanGeneration == jobGeneration;
-        };
-        auto progress = [guard, cancel, jobGeneration](QString status) {
-            if (!guard || cancel->load() || guard->scanGeneration != jobGeneration)
-                return;
-            QMetaObject::invokeMethod(
-                guard,
-                [guard, cancel, jobGeneration, status] {
-                    if (guard && !cancel->load() && guard->scanGeneration == jobGeneration) {
-                        guard->scanStatus = status;
-                        guard->update();
-                    }
-                },
-                Qt::QueuedConnection);
-        };
-        auto nextInsert = std::make_shared<int>(batch->insertAt);
-        auto addChunk = [this, nextInsert, cancel, jobGeneration](DropStageResult chunk) {
-            if (chunk.files.isEmpty() || cancel->load() || scanGeneration != jobGeneration)
-                return;
-            for (auto it = chunk.origins.constBegin(); it != chunk.origins.constEnd(); ++it)
-                remoteOrigins.insert(it.key(), it.value());
-            if (!folderDividersShown)
-                hiddenFolderTracks.unite(chunk.folderTracks);
-            const int at = *nextInsert;
-            const int before = queue.size();
-            add(std::move(chunk.files), false, false, false, at, true);
-            if (at >= 0)
-                *nextInsert = at + std::max(0, int(queue.size() - before));
-        };
-        auto deliver = [guard, addChunk](DropStageResult chunk) {
-            if (!guard)
-                return;
-            QMetaObject::invokeMethod(
-                guard,
-                [guard, addChunk, chunk = std::move(chunk)]() mutable {
-                    if (guard)
-                        addChunk(std::move(chunk));
-                },
-                Qt::QueuedConnection);
-        };
-        auto *watcher = new QFutureWatcher<DropStageResult>(this);
-        connect(watcher, &QFutureWatcher<DropStageResult>::finished, this,
-                [this, watcher, batch, addChunk, cancel, jobGeneration, active] {
-                    const auto result = watcher->result();
-                    watcher->deleteLater();
-                    endScan(cancel);
-                    if (!active())
+        if (!source.origin.isEmpty() && (job->resolveSource || !QDir::isAbsolutePath(source.source))) {
+            resolveRemoteDropUrl(
+                QUrl(source.origin),
+                [this, job](QString path) {
+                    if (quitting || activeImport != job)
                         return;
-                    addChunk(result);
-                    if (--scanCount == 0)
-                        scanStatus.clear();
-                    QStringList errors = batch->errors + result.errors;
-                    if (!errors.isEmpty()) {
-                        scanStatus = errors.size() == 1
-                                         ? errors.first()
-                                         : QString("%1 dropped files could not be read")
-                                               .arg(errors.size());
+                    if (!QDir::isAbsolutePath(path)) {
+                        pauseFolderImport(job, "Import paused: network folder is unavailable");
+                        return;
                     }
-                    applyFolderDividerVisibility();
-                    update();
+                    job->sources.first().source = std::move(path);
+                    job->resolveSource = false;
+                    activeImport.reset();
+                    continueFolderImports();
+                },
+                [this, job](QString error) {
+                    if (!quitting && activeImport == job)
+                        pauseFolderImport(job, "Import paused: " + error);
                 });
-        watcher->setFuture(QtConcurrent::run([unique, progress, deliver, cancel] {
-            return collectDropSources(unique, progress, deliver, cancel);
-        }));
+            return;
+        }
+
+        // A directory listing can block on a network filesystem. Leave it
+        // uncommitted until it returns, and don't join it when quitting.
+        const auto result = std::make_shared<DropStageResult>();
+        auto *reader = QThread::create([source, relative, result] {
+            *result = readImportStep(source, relative);
+        });
+        connect(reader, &QThread::finished, this, [this, job, source, result] {
+            applyImportStep(job, source, std::move(*result));
+        });
+        connect(reader, &QThread::finished, reader, &QObject::deleteLater);
+        reader->start();
     }
     void moveRows(const QList<int> &rowsIn, int insertAt, int cursorInBlock = 0) {
         auto &entries = list();
@@ -4401,63 +4603,32 @@ class Hippo : public Window {
         update();
     }
     void cancelAlbumSort() {
-        ++albumSortGeneration;
-        if (scanStatus == "Reading album metadata...")
-            scanStatus.clear();
+        albumMetadataNeeded.clear();
+        albumMetadataInFlight.clear();
+        albumSortWaiting = false;
     }
     void sortList(SortMode mode = SortMode::Filename) {
         if (view == 2 || list().isEmpty())
             return;
         cancelAlbumSort();
-        const int serial = albumSortGeneration;
         if (mode != SortMode::Album) {
             applySort(mode);
             return;
         }
-        QStringList needed;
-        for (const auto &entry : list()) {
-            if (divider(entry) || entry.startsWith("http://") || entry.startsWith("https://") ||
-                entry.startsWith("radio-") || entry.startsWith("archive-") ||
-                entry.startsWith("hvsc-"))
-                continue;
-            if (!metadataCache.contains(entry) && mergedMetadata(entry).album.isEmpty())
-                needed << entry;
-        }
-        if (needed.isEmpty()) {
+        QSet<QString> seen;
+        for (const auto &entry : list())
+            if (needsMetadata(entry) && !seen.contains(entry) && mergedMetadata(entry).album.isEmpty()) {
+                seen.insert(entry);
+                albumMetadataNeeded << entry;
+            }
+        if (albumMetadataNeeded.isEmpty()) {
             applySort(SortMode::Album);
             return;
         }
-        const bool statusWasEmpty = scanStatus.isEmpty();
-        if (statusWasEmpty)
-            scanStatus = "Reading album metadata...";
+        albumSortWaiting = true;
+        metadataFetching = true;
+        requestMetadata();
         update();
-        auto *watcher = new QFutureWatcher<QList<QPair<QString, TrackMeta>>>(this);
-        connect(watcher, &QFutureWatcher<QList<QPair<QString, TrackMeta>>>::finished, this,
-                [this, watcher, serial, statusWasEmpty] {
-                    const auto results = watcher->result();
-                    watcher->deleteLater();
-                    if (serial != albumSortGeneration)
-                        return;
-                    for (const auto &item : results) {
-                        if (!metadataCache.contains(item.first))
-                            metadataCache.insert(item.first, item.second);
-                    }
-                    if (statusWasEmpty && scanStatus == "Reading album metadata...")
-                        scanStatus.clear();
-                    applySort(SortMode::Album);
-                });
-        watcher->setFuture(QtConcurrent::run([needed] {
-            QList<QPair<QString, TrackMeta>> results;
-            QSet<QString> seen;
-            for (const auto &entry : needed) {
-                if (seen.contains(entry))
-                    continue;
-                seen.insert(entry);
-                if (QFileInfo(entry).isFile())
-                    results.append({entry, readTrackMetadata(entry)});
-            }
-            return results;
-        }));
     }
     void reverseList() {
         if (view == 2 || list().isEmpty())
@@ -5516,23 +5687,10 @@ class Hippo : public Window {
         scan(queue);
         scan(favourites);
     }
-    void add(QStringList paths, bool replace = false, bool start = false, bool insert = false,
-             int insertAt = -1, bool preserveView = false) {
+    bool add(QStringList paths, bool replace = false, bool start = false, bool insert = false,
+             int insertAt = -1, bool preserveView = false, bool fromImport = false) {
         QStringList items;
         QSet<QString> importedFolderTracks;
-        QString preservedCursor;
-        QString preservedTop;
-        QStringList preservedSelection;
-        if (preserveView) {
-            if (view != 0)
-                setView(0);
-            const auto &before = list();
-            preservedCursor = before.value(selected);
-            preservedTop = before.value(top);
-            for (int row : selection)
-                if (row >= 0 && row < before.size())
-                    preservedSelection << before.at(row);
-        }
         // File pickers and drops may deliver a directory as an unordered
         // selection of files. Sort both forms, but keep playlists and URLs in place.
         qsizetype batchStart = 0;
@@ -5721,9 +5879,32 @@ class Hippo : public Window {
         }
         sortBatch();
         if (items.isEmpty())
-            return;
-        if (replace) {
+            return false;
+        if (replace && !fromImport)
             cancelScans();
+        insertPlaylistItems(std::move(items), imported, importedFolderTracks, replace,
+                            start, insert, insertAt, preserveView);
+        return true;
+    }
+
+    void insertPlaylistItems(QStringList items, const QHash<QString, TrackMeta> &imported,
+                             const QSet<QString> &importedFolderTracks, bool replace, bool start,
+                             bool insert, int insertAt, bool preserveView) {
+        QString preservedCursor;
+        QString preservedTop;
+        QStringList preservedSelection;
+        if (preserveView) {
+            if (view != 0)
+                setView(0);
+            const auto &before = list();
+            preservedCursor = before.value(selected);
+            preservedTop = before.value(top);
+            for (int row : selection)
+                if (row >= 0 && row < before.size())
+                    preservedSelection << before.at(row);
+        }
+        invalidateFileMetadata(items);
+        if (replace) {
             stop();
             queue.clear();
             hiddenFolderTracks.clear();
@@ -5811,16 +5992,35 @@ class Hippo : public Window {
         return paths;
     }
     void choose(bool replace = false) {
-        const auto paths = pickPaths(replace ? "New list" : "Add music");
-        if (!paths.isEmpty())
-            add(paths, replace, replace);
+        importPickedPaths(pickPaths(replace ? "New list" : "Add music"), replace, replace);
+    }
+
+    void importPickedPaths(const QStringList &paths, bool replace = false, bool start = false,
+                           bool insert = false) {
+        QList<DropSource> directories, files;
+        for (const auto &path : paths) {
+            if (QFileInfo(path).isDir())
+                directories << importSource(QFileInfo(path).absoluteFilePath());
+            else
+                files << importSource(path);
+        }
+        if (directories.isEmpty()) {
+            add(paths, replace, start, insert);
+            return;
+        }
+        std::sort(directories.begin(), directories.end(), [](const auto &a, const auto &b) {
+            const int order = QFileInfo(a.source).fileName().compare(
+                QFileInfo(b.source).fileName(), Qt::CaseInsensitive);
+            return order == 0 ? a.source < b.source : order < 0;
+        });
+        queueFolderImport(directories + files, insert ? qMin(selected + 1, int(queue.size())) : -1,
+                          replace, start, false);
     }
     void program(bool save) {
         if (!save) {
             const auto paths = pickPaths("Load program",
                                          {"Playlists (*.m3u *.m3u8 *.pls)", "All files (*)"});
-            if (!paths.isEmpty())
-                add(paths, true);
+            importPickedPaths(paths, true);
             return;
         }
         if (view == 3 && searchMode == SearchMode::RadioThemes) {
@@ -5938,6 +6138,7 @@ class Hippo : public Window {
         current = index;
         infoTop = 0;
         playing = items(source).value(index);
+        metadataRefreshWhilePlaying.clear();
         audio.displayName = nameOf(playing);
         int sub = source == 1 ? favouriteSongs.value(playing).toInt() : 0;
         if (playing.startsWith(Modland::base))
@@ -6235,6 +6436,25 @@ class Hippo : public Window {
             const QVariant sub = favouriteSongs.take(oldPath);
             favouriteSongs.insert(newPath, sub);
         }
+        if (playlistMetadata.contains(oldPath)) {
+            const auto tags = playlistMetadata.take(oldPath);
+            if (!playlistMetadata.contains(newPath))
+                playlistMetadata.insert(newPath, tags);
+        }
+        if (metadataCache.contains(oldPath)) {
+            const auto tags = metadataCache.take(oldPath);
+            if (!metadataCache.contains(newPath) || !metadataRead.contains(newPath))
+                metadataCache.insert(newPath, tags);
+        }
+        if (metadataRead.remove(oldPath))
+            metadataRead.insert(newPath);
+        metadataUnavailable.remove(oldPath);
+        if (metadataInFlight.remove(oldPath))
+            ++metadataGeneration[oldPath];
+        if (albumMetadataInFlight.remove(oldPath) && needsMetadata(newPath) &&
+            !albumMetadataNeeded.contains(newPath))
+            albumMetadataNeeded.append(newPath);
+        std::replace(albumMetadataNeeded.begin(), albumMetadataNeeded.end(), oldPath, newPath);
         remoteOrigins.remove(oldPath);
         remoteOrigins.insert(newPath, origin);
     }
@@ -6242,7 +6462,13 @@ class Hippo : public Window {
         if (pendingOriginGroups.isEmpty())
             return;
         const OriginGroup group = pendingOriginGroups.takeFirst();
-        const auto next = [this] { QTimer::singleShot(0, this, [this] { resolveNextOriginGroup(); }); };
+        const auto next = [this, group] {
+            for (const auto &item : group.items)
+                metadataResolving.remove(item.first);
+            lastMetadataTop = -1;
+            metadataQueueIndex = 0;
+            QTimer::singleShot(0, this, [this] { resolveNextOriginGroup(); });
+        };
         if (group.items.isEmpty()) {
             next();
             return;
@@ -6284,7 +6510,11 @@ class Hippo : public Window {
                         update();
                     next();
                 },
-                [next](QString) { next(); });
+                [this, group, next](QString) {
+                    for (const auto &item : group.items)
+                        metadataUnavailable.insert(item.first);
+                    next();
+                });
         };
         // Ask KIOFuse/GVFS for the current mount path without touching the old
         // network mount synchronously; a stale FUSE root can block for minutes.
@@ -6292,12 +6522,14 @@ class Hippo : public Window {
     }
     void restoreRemoteOrigins() {
         pendingOriginGroups.clear();
+        metadataResolving.clear();
         QHash<QString, int> groupIndex;
         const auto saved = remoteOrigins;
         for (auto it = saved.constBegin(); it != saved.constEnd(); ++it) {
             const QString oldPath = it.key();
             if (!queue.contains(oldPath) && !favourites.contains(oldPath) && playing != oldPath)
                 continue;
+            metadataResolving.insert(oldPath);
             const QString root = remoteMountRoot(oldPath);
             const QString groupKey = root.isEmpty() ? "path:" + oldPath : root;
             auto existing = groupIndex.constFind(groupKey);
@@ -6423,7 +6655,7 @@ class Hippo : public Window {
                 break;
             }
             if (right)
-                add(pickPaths("Insert music"), false, false, true);
+                importPickedPaths(pickPaths("Insert music"), false, false, true);
             else if (view == 2 && !list().isEmpty()) {
                 const auto path = list().at(selected);
                 const QFileInfo info(path);
@@ -6442,14 +6674,14 @@ class Hippo : public Window {
                 for (int i : actionRows())
                     if (!divider(list().at(i)))
                         paths << list().at(i);
-                add(paths);
+                importPickedPaths(paths);
             } else if (QApplication::keyboardModifiers() & Qt::ShiftModifier) {
                 auto dir = QFileDialog::getExistingDirectory(this, "Add directory", directory);
                 if (!dir.isEmpty()) {
                     directory = QDir(dir).absolutePath();
                     settings.setValue("directory", directory);
                     settings.sync();
-                    add({dir});
+                    addFolderAsync(dir);
                 }
             } else
                 choose();
@@ -6705,6 +6937,8 @@ class Hippo : public Window {
             second = download.status;
         if (!scanStatus.isEmpty())
             second = scanStatus;
+        else if (metadataFetching)
+            second = "Fetching data";
         if (audio.streaming) {
             if (!audio.title.isEmpty())
                 first = audio.title;
@@ -6826,7 +7060,7 @@ class Hippo : public Window {
         bevel(p, pane);
         for (int i = 0; i < rows() && i + top < list().size(); i++) {
             int j = top + i, y = y0 + 2 + i * 9;
-            auto &file = list()[j];
+            const auto &file = list().at(j);
             QString label = view == 2 ? nameOf(file) : displayLabel(file);
             QColor dividerBg = grey, dividerFg = black;
             const int dColor = dividerColor(file);
@@ -7281,7 +7515,7 @@ class Hippo : public Window {
             if (n != 3 || !list().isEmpty())
                 action(n);
         };
-        keys->open = [this](QString path) { add({path}, false, true); };
+        keys->open = [this](QString path) { importPickedPaths({path}, false, true); };
 #endif
         audio.finished = [this] { advance = true; };
         scrobbler.load(settings);
@@ -7325,18 +7559,31 @@ class Hippo : public Window {
         favouriteSongs = settings.value("subSongs").toMap();
         if (restore)
             queue = settings.value("queue").toStringList();
-        folderDividersShown = hiddenFolderTracks.isEmpty();
         const auto savedOrigins = settings.value("remoteOrigins").toMap();
         for (auto it = savedOrigins.constBegin(); it != savedOrigins.constEnd(); ++it)
             if (!it.key().isEmpty() && !it.value().toString().isEmpty())
                 remoteOrigins.insert(it.key(), it.value().toString());
+        restoreImportCheckpoint();
+        if (!restoredImportDividers)
+            folderDividersShown = hiddenFolderTracks.isEmpty();
+        scanCount = std::count_if(folderImports.cbegin(), folderImports.cend(),
+                                  [](const auto &job) { return !job->paused; });
+        importCheckpointTimer.setSingleShot(true);
+        connect(&importCheckpointTimer, &QTimer::timeout, this, &Hippo::saveImportCheckpoint);
         const auto savedPlaylistMeta = settings.value("playlistMetadata").toMap();
         for (auto it = savedPlaylistMeta.constBegin(); it != savedPlaylistMeta.constEnd(); ++it) {
-            const auto fields = it.value().toMap();
-            TrackMeta meta{fields.value("title").toString(), fields.value("artist").toString(),
-                           fields.value("album").toString()};
+            const auto meta = metadataFromFields(it.value().toMap());
             if (!it.key().isEmpty() && !meta.isEmpty())
                 playlistMetadata.insert(it.key(), meta);
+        }
+        const auto savedFileMeta = settings.value("fileMetadata").toMap();
+        for (auto it = savedFileMeta.constBegin(); it != savedFileMeta.constEnd(); ++it) {
+            const auto fields = it.value().toMap();
+            const auto meta = metadataFromFields(fields);
+            if (!meta.isEmpty())
+                metadataCache.insert(it.key(), meta);
+            if (fields.value("read").toBool())
+                metadataRead.insert(it.key());
         }
         // The old geometry included a permanently visible seek bar and oversized default.
         const auto factor = settings.value("compact/scale", 1).toDouble();
@@ -7424,9 +7671,8 @@ class Hippo : public Window {
                 }
             }
             syncAudioMetadata();
+            requestMetadata();
             if (exposed()) {
-                if (!folded && allowResize)
-                    requestVisibleMetadata();
                 QString counter = clockText(audio.position);
                 if (!audio.file.isEmpty() && !audio.streaming)
                     counter += " / " + (audio.duration ? clockText(audio.duration) : "--:--");
@@ -7633,15 +7879,26 @@ class Hippo : public Window {
             if (!playlistPaths.contains(it.key()))
                 continue;
             keptPlaylistMeta.insert(it.key(), it.value());
-            QVariantMap fields;
-            fields.insert("title", it.value().title);
-            fields.insert("artist", it.value().artist);
-            fields.insert("album", it.value().album);
-            playlistMeta.insert(it.key(), fields);
+            playlistMeta.insert(it.key(), metadataFields(it.value()));
         }
         playlistMetadata = keptPlaylistMeta;
         settings.setValue("playlistMetadata", playlistMeta);
+        const QSet<QString> favouritePaths(favourites.begin(), favourites.end());
+        QVariantMap fileMeta;
+        for (const auto &path : playlistPaths) {
+            if (!restore && !favouritePaths.contains(path))
+                continue;
+            const auto meta = metadataCache.value(path);
+            const bool read = metadataRead.contains(path);
+            if (meta.isEmpty() && !read)
+                continue;
+            auto fields = metadataFields(meta);
+            fields.insert("read", read);
+            fileMeta.insert(path, fields);
+        }
+        settings.setValue("fileMetadata", fileMeta);
         settings.setValue("selected", view == 0 ? selected : 0);
+        writeImportCheckpoint();
         settings.sync();
     }
     void closeEvent(QCloseEvent *) override {
@@ -7919,52 +8176,19 @@ class Hippo : public Window {
         clearExternalDrag();
         if (scanCount == 0)
             scanStatus.clear();
-        auto batch = std::make_shared<DropBatch>();
-        batch->insertAt = insertAt;
-        batch->generation = scanGeneration;
+        QList<DropSource> sources;
         for (const auto &url : e->mimeData()->urls()) {
-            QString path;
             if (url.isLocalFile())
-                path = url.toLocalFile();
-            else if (url.scheme().startsWith("http"))
-                path = url.toString();
+                sources << importSource(url.toLocalFile());
+            else if (url.scheme() == "http" || url.scheme() == "https")
+                sources << DropSource{url.toString(), {}};
             else if (isRemoteFileUrl(url)) {
-                ++batch->pending;
-                const QString target = displayRemoteUrl(url);
-                resolveRemoteDropUrl(
-                    url,
-                    [this, batch, url](QString localPath) {
-                        batch->sources.append({localPath, url.toString(QUrl::FullyEncoded)});
-                        if (--batch->pending == 0)
-                            finishDropBatch(batch);
-                    },
-                    [this, batch](QString error) {
-                        batch->errors << error;
-                        if (--batch->pending == 0)
-                            finishDropBatch(batch);
-                    });
-                continue;
-            } else {
-                if (!url.scheme().isEmpty())
-                    batch->errors << "Cannot open " + displayRemoteUrl(url);
-                continue;
-            }
-            if (!path.isEmpty()) {
-                QString origin = url.isLocalFile() ? remoteOrigins.value(path) : QString();
-#ifdef Q_OS_LINUX
-                if (origin.isEmpty() && url.isLocalFile())
-                    origin = originUrlForNetworkPath(path);
-#endif
-                batch->sources.append({path, origin});
-            }
+                const auto remote = url.toString(QUrl::FullyEncoded);
+                sources << DropSource{remote, remote};
+            } else if (!url.scheme().isEmpty())
+                scanStatus = "Cannot open " + displayRemoteUrl(url);
         }
-        batch->collecting = false;
-        if (batch->pending == 0)
-            finishDropBatch(batch);
-        else {
-            scanStatus = "Opening dropped network files...";
-            update();
-        }
+        queueFolderImport(std::move(sources), insertAt);
         update();
         e->setDropAction(Qt::CopyAction);
         e->accept();
@@ -8204,6 +8428,9 @@ static void preferXWaylandForWindowManagement() {
 int main(int argc, char **argv) {
     if (printVersion(argc, argv))
         return 0;
+    const bool safeFlag = std::any_of(argv + 1, argv + argc, [](const char *arg) {
+        return std::strcmp(arg, "--safe-start") == 0;
+    });
 #ifdef Q_OS_LINUX
     preferXWaylandForWindowManagement();
 #endif
@@ -8211,6 +8438,19 @@ int main(int argc, char **argv) {
     app.setOrganizationName("HippoPlayer");
     app.setApplicationName("HippoPlayer");
     app.setApplicationVersion(HIPPO_VERSION);
+    // Safe start uses an isolated profile: closing it can't overwrite the saved
+    // session or its folder-import checkpoint. Also accept Shift from the launcher.
+    const bool safeStart = safeFlag ||
+        (QApplication::queryKeyboardModifiers() & Qt::ShiftModifier);
+    QTemporaryDir safeProfile;
+    if (safeStart) {
+        if (!safeProfile.isValid()) {
+            std::fprintf(stderr, "HippoPlayer: could not create temporary safe-start settings\n");
+            return 1;
+        }
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, safeProfile.path());
+    }
 #ifdef HIPPO_PROJECTM_SMOKE
     if (app.arguments().value(1) == "--projectm-smoke")
         return projectMSmoke(app);
@@ -8226,8 +8466,8 @@ int main(int argc, char **argv) {
                                                      QCryptographicHash::Sha256)
                                 .toHex()
                                 .left(16));
-    const QString serverName = "hippoplayer-" + instanceId;
-    QLockFile instanceLock(lockDir + "/hippoplayer-" + instanceId + ".lock");
+    const QString serverName = "hippoplayer-" + instanceId + (safeStart ? "-safe" : "");
+    QLockFile instanceLock(lockDir + "/" + serverName + ".lock");
     if (!instanceLock.tryLock(0)) {
         QLocalSocket socket;
         socket.connectToServer(serverName);
@@ -8265,7 +8505,12 @@ int main(int argc, char **argv) {
     hip.show();
     hip.restoreOpenWindows();
     hip.restoreRemoteOrigins();
-    if (argc > 1)
-        hip.add(app.arguments().mid(1), false, true);
+    hip.continueFolderImports();
+    QStringList files;
+    for (const auto &arg : app.arguments().mid(1))
+        if (!arg.startsWith("--"))
+            files << arg;
+    if (!files.isEmpty())
+        hip.importPickedPaths(files, false, true);
     return app.exec();
 }

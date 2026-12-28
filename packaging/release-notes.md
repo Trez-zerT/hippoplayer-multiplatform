@@ -1,6 +1,13 @@
+## What's new in 1.1.7
+
+- **Faster background scans of metadata:** HippoPlayer reads tags for the whole playlist in the background, starting with the tracks you can see. Finished tag information is kept when you quit, so it doesn't need to be read again next time. The status line shows **Scanning** while folders are read and **Fetching data** while tags are fetched. Use **Refresh playlist metadata** to reread tags.
+- **Resumable folder imports:** If you quit during a large import, the remaining folders continue on the next launch without duplicating tracks. If a folder is unavailable, the import pauses instead of being skipped; use **Retry paused imports** or **Cancel remaining imports** from the list menu.
+- **Improved icon fidelity:** App and launcher icons have been updated to match the original artwork more closely.
+- **Safe start:** Hold **Shift** while launching HippoPlayer, or run `hippo --safe-start` from a terminal, to open a temporary empty session. Your saved playlist, settings and any unfinished imports are left untouched when you close it. The terminal option is useful on desktops that do not pass the held Shift key to the app.
+
 ## What's new in 1.1.6
 
-- **M4A playback:** Updated the bundled Qt Multimedia backend to fix local M4A files that appeared to be playing but stayed silent at 0:00. Affected files contain embedded cover art and certain edit lists. No changes to the audio files are needed.
+- **M4A playback:** Updated the bundled Qt Multimedia backend to fix local M4A files that appeared to be playing but stayed silent at 0:00. Affected files contain embedded cover art and certain edit lists.
 
 ## What's new in 1.1.5
 

@@ -490,11 +490,11 @@ static void readOpenMpt(const QString &path, TrackMeta &meta) {
     }
 }
 
-TrackMeta readTrackMetadata(const QString &path) {
+std::optional<TrackMeta> readTrackMetadata(const QString &path) {
     TrackMeta meta;
     QFile file(path);
-    if (!file.open(QFile::ReadOnly))
-        return meta;
+    if (!QFileInfo(file).isFile() || !file.open(QFile::ReadOnly))
+        return std::nullopt;
     const QString ext = QFileInfo(path).suffix().toLower();
     const QByteArray magic = file.peek(12);
     file.seek(0);

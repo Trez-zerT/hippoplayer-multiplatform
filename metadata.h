@@ -1,5 +1,6 @@
 #pragma once
 #include <QString>
+#include <optional>
 
 struct TrackMeta {
     QString title, artist, album;
@@ -10,4 +11,5 @@ struct TrackMeta {
     }
 };
 
-TrackMeta readTrackMetadata(const QString &path);
+// No value means the file could not be opened; an empty tag set is a valid result.
+std::optional<TrackMeta> readTrackMetadata(const QString &path);
