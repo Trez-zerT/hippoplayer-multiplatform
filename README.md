@@ -22,6 +22,7 @@ Play MOD, XM, S3M, IT, Oktalyzer, OctaMED, C64 Sidplayer, DefleMask DMF, FamiTra
 
 - **Streaming radio:** search Radio Browser or browse curated top, genre and country playlists, see live station and track metadata, and save stations as M3U playlists. Stream directly from URLs, M3U/PLS wrappers and mounted network shares.
 - **Archive.org audio:** search Archive.org items, expand them into metadata-aware track lists, play them directly or save individual tracks with album folders and clean filenames.
+- **Additional online sources:** search additional online audio and video catalogues from **Ctrl+S**, browse songs, albums and playlists with track previews, play cached tracks with next-track prefetch, and save tracks into album folders with clean metadata-based names.
 - **Modland and HVSC:** search and download tracker modules, SID tunes, chiptunes and Furnace modules, including complete Stereo Sidplayer pairs, or browse a local High Voltage SID Collection with STIL and Songlengths.
 - **Scrobbling:** optionally send Now Playing updates and listens to ListenBrainz or a compatible API server from **Preferences → Scrobble**.
 - **Retro visualizers:** the built-in Amiga-style full-screen engine renders Copper Bars, Vertical Bars, Plasma, Checker Floor, Rotozoomer and Starfield, plus the seasonal Snowscape in December. Effects react to bass, midrange and treble, with five curated palettes and a regenerable **Random** palette.
@@ -45,7 +46,7 @@ Get the package for your system from [GitHub Releases](https://github.com/Trez-z
 Drop files or folders onto the player. Double-click a track to play it. Press **Space** to pause or resume.
 
 - **Pr** opens preferences, including window scale, Windowshade and folder-divider colour and depth.
-- **Ctrl+S** opens online search for Modland, radio stations, Archive.org audio or a local HVSC collection.
+- **Ctrl+S** opens online search for Modland, radio stations, Archive.org audio, additional online sources or a local HVSC collection.
 - **1–4** toggle scopes; **5** opens the full-screen visualiser, where **Tab** switches engines and **Left/Right** change effects or presets.
 - **?** beside playback mode opens the keyboard shortcut overview.
 - Double-click a title bar to fold it into Windowshade.

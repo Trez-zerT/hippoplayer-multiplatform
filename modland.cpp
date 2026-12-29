@@ -43,7 +43,8 @@ void Modland::cancel() {
         reply->abort();
     reply.clear();
 }
-void Modland::request(QString url, QString destination, std::function<void(QString)> done) {
+void Modland::request(QString url, QString destination, std::function<void(QString)> done,
+                      std::function<void(QString)> fail) {
     QNetworkRequest req{QUrl(url)};
     req.setTransferTimeout(30000);
     auto r = network.get(req);
@@ -63,12 +64,16 @@ void Modland::request(QString url, QString destination, std::function<void(QStri
             return;
         if (r->error() != QNetworkReply::NoError) {
             status = r->errorString();
+            if (fail)
+                fail(status);
             return;
         }
         QSaveFile file(destination);
         auto data = r->readAll();
         if (!file.open(QFile::WriteOnly) || file.write(data) != data.size() || !file.commit()) {
             status = file.errorString();
+            if (fail)
+                fail(status);
             return;
         }
         status.clear();
@@ -192,7 +197,8 @@ void Modland::search(QString query, int formats, std::function<void(QStringList)
         QFileInfo(path).lastModified().daysTo(QDateTime::currentDateTime()) < 7)
         run(path);
     else
-        request("https://modland.com/allmods.zip", path, run);
+        request("https://modland.com/allmods.zip", path, run,
+                [done](QString) { done({}); });
 }
 void Modland::fetch(QString url, std::function<void(QString)> done) {
     cancel();

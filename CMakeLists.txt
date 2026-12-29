@@ -18,7 +18,7 @@
 # Portions adapted from HippoPlayer by Kari-Pekka Koljonen remain under
 # the MIT notice in assets/LICENSE.md.
 cmake_minimum_required(VERSION 3.21)
-project(HippoPlayer VERSION 1.1.7 LANGUAGES C CXX)
+project(HippoPlayer VERSION 1.1.8 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -86,7 +86,7 @@ find_library(MPT openmpt REQUIRED)
 find_path(GME_INCLUDE gme/gme.h REQUIRED)
 find_library(GME gme REQUIRED)
 
-set(HIPPO_SOURCES main.cpp audio.cpp metadata.cpp modland.cpp furnace_backend.cpp streaminfo.cpp scrobbler.cpp)
+set(HIPPO_SOURCES main.cpp audio.cpp metadata.cpp modland.cpp furnace_backend.cpp streaminfo.cpp scrobbler.cpp ytdlp.cpp)
 add_executable(hippo WIN32 MACOSX_BUNDLE ${HIPPO_SOURCES})
 target_include_directories(hippo PRIVATE ${MPT_INCLUDE} ${GME_INCLUDE}
     ${FURNACE_DIR}/src ${FURNACE_DIR}/src/engine ${FURNACE_DIR}/src/audio)

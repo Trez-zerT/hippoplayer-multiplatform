@@ -1,3 +1,10 @@
+## What's new in 1.1.8
+
+- **Additional online sources:** **Ctrl+S** now searches additional online audio and video catalogues alongside Modland, Radio, Archive.org and local HVSC. Songs, albums and playlists can be browsed; album rows show the artist, track count and length, and **I** previews a track list without opening it.
+- **Online playback and saving:** tracks from additional online sources are cached locally for instant replay, and the next track is quietly prefetched in Once and Loop modes. Playback retries temporary network failures instead of skipping through the list. Saved tracks use album folders and `Artist - Title` names, keep the original audio stream (usually M4A/AAC) with embedded tags when FFmpeg is available, retry failed tracks, and list any that still fail.
+- **Online source settings:** the final **Preferences** tab manages the helper tools, with first-use download confirmation, automatic updates, optional browser cookies, extra options and a **Delete** option. Save and download dialogs remember the last folder you chose.
+- **Search feedback and navigation:** while a search or loading step is running, the selected item pulses slowly, or a pulsing **Searching…** row appears in an empty list. Hierarchical results and the file browser now include a **...** parent row for mouse navigation; **Backspace** still works.
+
 ## What's new in 1.1.7
 
 - **Faster background scans of metadata:** HippoPlayer reads tags for the whole playlist in the background, starting with the tracks you can see. Finished tag information is kept when you quit, so it doesn't need to be read again next time. The status line shows **Scanning** while folders are read and **Fetching data** while tags are fetched. Use **Refresh playlist metadata** to reread tags.

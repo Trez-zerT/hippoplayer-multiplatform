@@ -62,6 +62,8 @@ Modland catalogue indexing uses [libarchive](https://www.libarchive.org/), Copyr
 
 Radio search uses the public-domain [Radio Browser](https://www.radio-browser.info) directory. Curated country, genre and top radio playlists are provided by [72FM radio-playlists](https://github.com/AlonDrilich/radio-playlists) under CC0 1.0; station names, logos and streams belong to their respective stations. Archive.org search, item metadata and streamed recordings are provided by [Internet Archive](https://archive.org/) under their own terms. The [High Voltage SID Collection](https://hvsc.c64.org/) is freeware and is accessed only when the user selects an existing local copy.
 
+Online media search, playback and saving use [yt-dlp](https://github.com/yt-dlp/yt-dlp) and the [yt-dlp nightly builds](https://github.com/yt-dlp/yt-dlp-nightly-builds), together with the [QuickJS-NG](https://github.com/quickjs-ng/quickjs) JavaScript runtime. Release packages do not bundle these programs; HippoPlayer downloads the official releases into its app data folder at runtime after verifying their published checksums. yt-dlp is Unlicense/GPL-3.0+ (official binaries include GPL-3.0+ components); QuickJS-NG is MIT-licensed. Content and services remain subject to their respective terms and the rights of their uploaders.
+
 ## Bundled libraries
 
 Qt 6, FFmpeg, libarchive, zlib, libopenmpt, Game Music Emu, libsidplayfp and libprojectM are linked at build time and keep their own licenses. Release packages bundle their runtime libraries alongside HippoPlayer; the corresponding license texts are available from those projects. The embedded Furnace engine is built from the bundled submodule and its sources are part of this repository.

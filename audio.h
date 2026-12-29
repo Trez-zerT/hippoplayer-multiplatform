@@ -92,6 +92,8 @@ class Audio : public QObject {
     void samples(const short *pcm, int count);
     void fail(QString why);
     void playMediaFile(const QString &path);
+    QString pendingTitle, pendingArtist, pendingAlbum, pendingDescription;
+    QString activeTitle, activeArtist, activeAlbum, activeDescription;
     void stopWorker();
     bool startTracker(const QAudioFormat &fmt, StereoRenderer *renderer, void *sid,
                       Music_Emu *game, openmpt::module *module);
@@ -116,6 +118,8 @@ class Audio : public QObject {
     static bool sidFastSupported();
     Audio();
     ~Audio() override;
+    void setMetadataOverride(const QString &title, const QString &artist, const QString &album,
+                             const QString &description);
     void play(QString path, int sub = 0);
     void stop();
     void pause();

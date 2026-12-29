@@ -8,6 +8,7 @@
 | Console chiptunes | NSF, NSFE, SPC, GBS, VGM, AY, SAP, KSS, GYM and HES through Game Music Emu |
 | Commodore 64 | SID and RealSID (`.sid`, `.rsid`), C64 Sidplayer `.mus`, and Stereo Sidplayer `.mus` with a companion `.str` |
 | Playlists | Import M3U, M3U8 and PLS; export M3U. Entry metadata is retained where available. |
+| Online media | Search songs, albums and playlists with yt-dlp, cache audio locally before playback, and save selected tracks using the original best audio stream (usually M4A/AAC, with metadata embedded via FFmpeg when available). Requires a network connection and the auto-installed yt-dlp + QuickJS binaries. |
 
 ### SID and Sidplayer
 

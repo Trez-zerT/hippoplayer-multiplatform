@@ -13,7 +13,7 @@ Click **?** beside playback mode for the full shortcut list. Hover over buttons 
 
 ## Work with playlists
 
-- **Shift+M** cycles through the playlist, favourites, file browser and search results. In the file browser, **Enter** opens a folder and **Backspace** goes up. Select a folder and click **Add** to import it.
+- **Shift+M** cycles through the playlist, favourites, file browser and search results. In the file browser, **Enter** opens a folder and the **...** row (or **Backspace**) goes up. Select a folder and click **Add** to import it.
 - Click a row to select it, **Ctrl/Cmd+click** to toggle it, or **Shift+click** to select a range. Right-click a track to toggle its favourite status.
 - Drag selected rows or use **Alt+Up/Down** to reorder them. To move a block with **M**, mark it, select a destination and press **M** again.
 - **Delete** removes selected rows. Right-click the list-view icon or empty list space for sorting, deduplication, selection and other playlist actions. Right-click **M** to add a heading.
@@ -31,8 +31,23 @@ Press **Ctrl+S** and choose a source:
 | Radio | Enter a station name, or leave it blank to browse station lists. **Ctrl+U** opens a known HTTP(S) stream URL. |
 | Archive.org | Open a result to see its tracks. Select tracks and press **Ctrl+G** to save them, or use the list menu to save all Archive.org tracks in that list. |
 | Local HVSC | Choose your extracted HVSC folder, then browse or search the collection. |
+| Online media | Leave the search box empty to choose **Songs**, **Albums** or **Playlists**. Entering a query searches songs directly. Album results show the artist, track count and total length; select an album and press **I** to see its track list without opening it. Open an album or playlist to see its tracks. Press **Ctrl+G** to save selected online tracks, or use the list menu to save selected/all online tracks in that list. Saved tracks are grouped in an album-named folder (or a fallback folder when no album is available) and named `Artist - Title.ext` from metadata. Failed tracks are retried once automatically; tracks that still fail are listed with their errors. |
 
-Use **Enter** to open a result group or play a track, **Backspace** to go back, and **Add** to copy tracks to the playlist.
+Use **Enter** (or double-click) to open a result group or play a track, the **...** row at the top of Radio, Archive.org, online media and HVSC sub-results to go back, **Backspace** to go back, and **Add** to copy tracks to the playlist. While a search or loading step is running, the selected item pulses slowly (or a pulsing **Searching…** row appears when the list is empty) until the results arrive.
+
+### Online media playback and saving
+
+HippoPlayer uses the official nightly `yt-dlp` binary and a small QuickJS runtime, which are not bundled with the package. The first online-media action that needs them shows a confirmation dialog describing the download (about 45 MB): **OK** downloads and verifies them into the app data folder and keeps them updated automatically; **Cancel** leaves them uninstalled and cancels that action. Downloaded binaries are stored with owner-only permissions; on macOS the quarantine attribute is cleared after checksum verification so Gatekeeper does not block them separately from HippoPlayer. If Deno or Node is installed, it is used instead of the managed QuickJS runtime. Audio is cached locally before playback, so replaying a track is immediate. While an online track is playing from an album or list in Once or Loop mode, HippoPlayer quietly prefetches the next track into the cache so the following song starts without waiting. **Ctrl+U** also accepts an online video, playlist or album URL.
+
+Saved online tracks keep the original best audio stream (usually M4A/AAC) instead of re-encoding to a lossy format; when FFmpeg is available, title/artist/album tags are embedded into the saved file.
+
+The main display and **I** information window show the track title, channel or artist, album (when available), upload date, duration and source URL, followed by the audio format details. Metadata is read from the saved file or a small `.meta.json` file beside the cached audio, falling back to the search result information.
+
+If fetching a track fails temporarily (for example a bot check, HTTP 403 or a network error), HippoPlayer retries the same track with increasing delays and shows the retry status instead of skipping through the rest of the album. Tracks that are genuinely unavailable or DRM-protected are still skipped automatically.
+
+The online-media tab in **Preferences** shows the yt-dlp and JavaScript runtime status, with **Install/Update yt-dlp**, **Delete yt-dlp**, **Auto-update** and **Extra options**. **Delete yt-dlp** removes the downloaded yt-dlp and QuickJS runtime from the application data folder (cached audio is kept); the next online-media action will show the download confirmation again. **Cookies** can optionally load cookies from an installed browser (`Off`, `Auto` or a specific browser) to help when the service asks to sign in or show a bot check. Browser cookies may risk account restrictions, so this is off by default.
+
+On ordinary home connections search, playback and saving work without manual setup. If the service has flagged your IP address (for example on a VPN, datacenter or shared network), no local setting is guaranteed to bypass that; enabling cookies is the available fallback.
 
 ## Player windows and visualisers
 
@@ -54,5 +69,7 @@ Use **Enter** to open a result group or play a track, **Backspace** to go back, 
 
 - **SID** adjusts chip model, clock, and emulation settings. Changes apply when the next SID tune loads.
 - **Modland** selects which formats appear in search results.
+- The online-media **Preferences** tab manages the self-updating yt-dlp and QuickJS binaries (including **Delete yt-dlp**), auto-update, optional browser cookies and extra yt-dlp arguments.
 - **Scrobble** connects to ListenBrainz or a compatible server. Set the server and token, test the connection, then enable scrobbling. **Remember** stores the token unencrypted in local settings; leave it off for session-only use.
 - **Save** stores your preferences. **Ctrl+Q** saves and quits from the main player.
+- Save and download dialogs remember the last folder you chose.

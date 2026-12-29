@@ -957,12 +957,18 @@ Audio::Audio() {
             if (!value.isEmpty())
                 lines << md.metaDataKeyToString(k) + ": " + value;
         }
-        description = lines.join('\n');
-        title = md.stringValue(QMediaMetaData::Title);
-        artist = md.stringValue(QMediaMetaData::ContributingArtist);
-        if (artist.isEmpty())
-            artist = md.stringValue(QMediaMetaData::Author);
-        album = md.stringValue(QMediaMetaData::AlbumTitle);
+        const QString fileTitle = md.stringValue(QMediaMetaData::Title);
+        const QString fileArtist = md.stringValue(QMediaMetaData::ContributingArtist);
+        const QString fileAuthor = md.stringValue(QMediaMetaData::Author);
+        const QString fileAlbum = md.stringValue(QMediaMetaData::AlbumTitle);
+        const QString details = lines.join('\n');
+        title = fileTitle.isEmpty() ? activeTitle : fileTitle;
+        artist = !fileArtist.isEmpty() ? fileArtist : !fileAuthor.isEmpty() ? fileAuthor : activeArtist;
+        album = fileAlbum.isEmpty() ? activeAlbum : fileAlbum;
+        description = activeDescription.isEmpty()
+                          ? details
+                          : details.isEmpty() ? activeDescription
+                                              : activeDescription + "\n" + details;
     });
     connect(&player, &QMediaPlayer::errorOccurred, this, [this](auto, QString message) {
         if (!file.isEmpty() && !custom)
@@ -1191,6 +1197,14 @@ void Audio::stop() {
     title.clear();
     artist.clear();
     album.clear();
+    pendingTitle.clear();
+    pendingArtist.clear();
+    pendingAlbum.clear();
+    pendingDescription.clear();
+    activeTitle.clear();
+    activeArtist.clear();
+    activeAlbum.clear();
+    activeDescription.clear();
     error.clear();
     sidHeader.clear();
     sidUsing.clear();
@@ -1241,8 +1255,29 @@ void Audio::filter(bool on) {
         mod->ctl_set_boolean("render.resampler.emulate_amiga", on);
 }
 
+void Audio::setMetadataOverride(const QString &title, const QString &artist,
+                                const QString &album, const QString &description) {
+    pendingTitle = title;
+    pendingArtist = artist;
+    pendingAlbum = album;
+    pendingDescription = description;
+}
+
 void Audio::play(QString path, int sub) {
+    const QString pTitle = pendingTitle;
+    const QString pArtist = pendingArtist;
+    const QString pAlbum = pendingAlbum;
+    const QString pDescription = pendingDescription;
     stop();
+    activeTitle = pTitle;
+    activeArtist = pArtist;
+    activeAlbum = pAlbum;
+    activeDescription = pDescription;
+    title = activeTitle;
+    artist = activeArtist;
+    album = activeAlbum;
+    if (!activeDescription.isEmpty())
+        description = activeDescription;
     file = path;
     QFileInfo fi(path);
     QString ext = fi.suffix().toLower();

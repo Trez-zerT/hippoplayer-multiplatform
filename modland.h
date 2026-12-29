@@ -28,7 +28,8 @@ class Modland : public QObject {
     QNetworkAccessManager network;
     QPointer<QNetworkReply> reply;
     int generation = 0;
-    void request(QString url, QString destination, std::function<void(QString)> done);
+    void request(QString url, QString destination, std::function<void(QString)> done,
+                 std::function<void(QString)> fail = {});
 
   public:
     static inline const QString base = "https://modland.com/pub/modules/";

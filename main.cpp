@@ -25,6 +25,7 @@
 #include <QPushButton>
 #include "scrobbler.h"
 #include "modland.h"
+#include "ytdlp.h"
 #ifdef Q_OS_MACOS
 #include "macos_window.h"
 #endif
@@ -108,7 +109,7 @@
 #endif
 
 #ifndef HIPPO_VERSION
-#define HIPPO_VERSION "1.1.7"
+#define HIPPO_VERSION "1.1.8"
 #endif
 
 const QColor grey("#aaaaaa"), blue("#6688bb"), black("#000000"), white("#ffffff");
@@ -132,6 +133,7 @@ QString clockText(qint64 ms) {
         .arg(ms / 60000, 2, 10, QChar('0'))
         .arg(ms / 1000 % 60, 2, 10, QChar('0'));
 }
+const QString searchParentEntry = QStringLiteral("#HIPPO-SEARCH-PARENT");
 QString nameOf(const QString &file) {
     if (file.startsWith(Modland::base))
         return QUrl(file).fileName();
@@ -232,7 +234,20 @@ struct DropStageResult {
     bool folder = false;
 };
 
-enum class SearchMode { Modland, RadioRoot, RadioThemes, RadioStations, ArchiveItems, ArchiveTracks, Hvsc };
+enum class SearchMode {
+    Modland,
+    RadioRoot,
+    RadioThemes,
+    RadioStations,
+    ArchiveItems,
+    ArchiveTracks,
+    Hvsc,
+    YouTubeRoot,
+    YouTubeSongs,
+    YouTubeAlbums,
+    YouTubePlaylists,
+    YouTubePlaylistTracks
+};
 enum class SortMode { Filename, Folder, Album };
 struct RadioTheme {
     QString key, type, id, name, path, url;
@@ -3087,6 +3102,7 @@ class Hippo : public Window {
   public:
     Audio audio;
     Modland catalogue, download;
+    YtDlp ytdlp, youtubeDownloader, youtubePrefetcher;
     QSettings settings;
     Scrobbler scrobbler;
     QTimer timer;
@@ -3112,6 +3128,11 @@ class Hippo : public Window {
     QHash<QString, QString> streamResolveCache;
     QPointer<QNetworkReply> streamWrapperReply;
     QString searchStatus;
+    bool searchBusy = false;
+    bool searchBusyYouTube = false;
+    quint64 searchBusySerial = 0;
+    QElapsedTimer searchPulseClock;
+    int lastSearchPulseStep = -1;
     bool radioIndexBusy = false;
     bool radioIndexLoaded = false;
     QString hvscRoot;
@@ -3142,6 +3163,22 @@ class Hippo : public Window {
     int archiveSaveDone = 0;
     int archiveSaveFailed = 0;
     bool archiveSaveBusy = false;
+    QString lastYouTubeQuery;
+    QHash<QString, YouTubeResult> youtubeLists;
+    QHash<QString, YouTubeResult> youtubeInfo;
+    QStringList youtubeDownloadQueue;
+    QStringList youtubeRetryQueue;
+    QSet<QString> youtubeRetryUsed;
+    QList<QPair<QString, QString>> youtubeDownloadFailureList;
+    QString youtubeDownloadDir;
+    int youtubeDownloadTotal = 0;
+    int youtubeDownloadDone = 0;
+    int youtubeDownloadFailed = 0;
+    bool youtubeDownloadBusy = false;
+    int youtubePlaySerial = 0;
+    bool youtubeFetching = false;
+    QString youtubePrefetchingUrl;
+    quint64 youtubePrefetchSerial = 0;
     int modlandFormats = Modland::AllFormats;
     int folderDividerColor = 0;
     int folderDividerDepth = 2;
@@ -3196,6 +3233,8 @@ class Hippo : public Window {
     int expandedHeight = 0;
 
     QString displayLabel(const QString &file) const {
+        if (file == searchParentEntry)
+            return "...";
         if (divider(file))
             return nameOf(file);
         if (file.startsWith("radio-cat:")) {
@@ -3216,6 +3255,15 @@ class Hippo : public Window {
             if (cat == "demos")
                 return "Demos";
         }
+        if (file.startsWith("yt-cat:")) {
+            const QString cat = file.mid(7);
+            if (cat == "songs")
+                return "Songs";
+            if (cat == "albums")
+                return "Albums (YouTube Music)";
+            if (cat == "playlists")
+                return "Playlists";
+        }
         if (file.startsWith("hvsc-dir:"))
             return QFileInfo(file.mid(9)).fileName() + "/";
         if (const auto it = radioThemeByKey.constFind(file); it != radioThemeByKey.constEnd())
@@ -3229,6 +3277,26 @@ class Hippo : public Window {
                 detail << it->date.left(10);
             if (!detail.isEmpty())
                 label += " (" + detail.join(" - ") + ")";
+            return label;
+        }
+        if (youtubeLists.contains(file)) {
+            const TrackMeta meta = mergedMetadata(file);
+            const YouTubeResult info = youtubeInfo.value(file, youtubeLists.value(file));
+            QString title = !meta.title.isEmpty() ? meta.title : info.title;
+            if (title.isEmpty())
+                title = nameOf(file);
+            QString artist = !meta.artist.isEmpty() ? meta.artist : info.artist;
+            if (artist.isEmpty())
+                artist = !info.channel.isEmpty() ? info.channel : info.uploader;
+            QString label = artist.isEmpty() ? title : title + " [" + artist + "]";
+            const int count = info.count > 0 ? info.count : int(info.tracks.size());
+            QStringList extra;
+            if (count > 0)
+                extra << QString("%1 track%2").arg(count).arg(count == 1 ? "" : "s");
+            if (info.totalDuration >= 60)
+                extra << QString("%1 min").arg(qRound(info.totalDuration / 60.0));
+            if (!extra.isEmpty())
+                label += " (" + extra.join(", ") + ")";
             return label;
         }
         return listFormat.label(mergedMetadata(file), file, nameOf(file));
@@ -3341,7 +3409,9 @@ class Hippo : public Window {
         TrackMeta current{audio.title.trimmed(), audio.artist.trimmed(), audio.album.trimmed()};
         if (current.isEmpty())
             return;
-        const auto key = playing.startsWith(Modland::base) ? playing : audio.file;
+        const auto key = (playing.startsWith(Modland::base) || ytdlp.isYoutubeUrl(playing))
+                             ? playing
+                             : audio.file;
         if (key == metadataRefreshWhilePlaying)
             return;
         auto &cached = metadataCache[key];
@@ -3569,6 +3639,15 @@ class Hippo : public Window {
                 [this, selectedArchive] { saveArchiveUrls(selectedArchive); });
             add("Save all Archive.org tracks locally...", true,
                 [this, allArchive] { saveArchiveUrls(allArchive); });
+        }
+        const QStringList allYoutube = allYoutubeUrls();
+        if (!allYoutube.isEmpty()) {
+            const QStringList selectedYoutube = youtubeUrlsInRows(actionRows());
+            add(QString("Download selected YouTube audio...") + (view == 3 ? "" : "\tCtrl+G"),
+                !selectedYoutube.isEmpty(),
+                [this, selectedYoutube] { downloadYoutubeUrls(selectedYoutube); });
+            add("Download all YouTube audio...", true,
+                [this, allYoutube] { downloadYoutubeUrls(allYoutube); });
         }
         menu.addSeparator();
         const bool hasList = !list().isEmpty();
@@ -3951,7 +4030,7 @@ class Hippo : public Window {
                                          QDir::DirsFirst | QDir::Name | QDir::IgnoreCase))
             if (f.isDir() || supported(f))
                 browser << f.absoluteFilePath();
-        // Select the first real entry rather than the "[..]" parent row.
+        // Select the first real entry rather than the "..." parent row.
         select((!dir.isRoot() && browser.size() > 1) ? 1 : 0);
     }
     void cancelScans() {
@@ -4485,7 +4564,14 @@ class Hippo : public Window {
     }
     void deleteSelection() {
         auto &entries = list();
-        const auto rows = actionRows();
+        QList<int> rows = actionRows();
+        if (view == 3) {
+            QList<int> filtered;
+            for (int i : rows)
+                if (entries.value(i) != searchParentEntry)
+                    filtered << i;
+            rows = filtered;
+        }
         if (rows.isEmpty())
             return;
         if (view == 1)
@@ -4716,6 +4802,13 @@ class Hippo : public Window {
         else
             select(0);
     }
+    bool hasSearchParent() const {
+        if (searchHistory.isEmpty())
+            return false;
+        const auto &previous = searchHistory.last().results;
+        return !previous.isEmpty() &&
+               !(previous.size() == 1 && previous.first() == searchParentEntry);
+    }
     void pushSearchHistory() {
         if (view != 3)
             return;
@@ -4730,16 +4823,23 @@ class Hippo : public Window {
         searchStatus.clear();
         if (view != 3)
             setView(3);
-        select(0);
+        select(!results.isEmpty() && results.first() == searchParentEntry && results.size() > 1
+                   ? 1
+                   : 0);
         update();
     }
     void setSearchResults(const QStringList &items, SearchMode mode, const QString &status) {
         results = items;
+        if (hasSearchParent() &&
+            (results.isEmpty() || results.first() != searchParentEntry))
+            results.prepend(searchParentEntry);
         searchMode = mode;
         searchStatus = status;
         if (view != 3)
             setView(3);
-        select(0);
+        select(!results.isEmpty() && results.first() == searchParentEntry && results.size() > 1
+                   ? 1
+                   : 0);
         update();
     }
     void resetSearchView() {
@@ -4748,6 +4848,42 @@ class Hippo : public Window {
         searchStatus.clear();
         if (view != 3)
             setView(3);
+    }
+    quint64 beginSearchWait(const QString &status = {}, bool youtube = false) {
+        const quint64 serial = ++searchBusySerial;
+        searchBusy = true;
+        searchBusyYouTube = youtube;
+        searchPulseClock.restart();
+        lastSearchPulseStep = -1;
+        if (!status.isEmpty())
+            searchStatus = status;
+        update();
+        return serial;
+    }
+    void endSearchWait(quint64 serial) {
+        if (serial != searchBusySerial)
+            return;
+        searchBusy = false;
+        searchBusyYouTube = false;
+        update();
+    }
+    QString searchWaitLabel() const {
+        if (searchBusy && view == 3) {
+            const QString yt = ytdlp.status();
+            if (yt.startsWith("Loading YouTube albums") || yt.startsWith("Installing yt-dlp") ||
+                yt.startsWith("Updating yt-dlp") || yt.startsWith("Installing JS runtime"))
+                return yt;
+        }
+        return searchStatus.isEmpty() ? QString("Searching...") : searchStatus;
+    }
+    QColor searchPulseFill() const {
+        const double period = 1.6;
+        double t = searchPulseClock.isValid() ? searchPulseClock.elapsed() / 1000.0 : 0.0;
+        t = 0.5 + 0.5 * std::sin(t * 2.0 * std::numbers::pi / period);
+        const QColor dark("#3f5c85"), light("#7c9dc6");
+        return QColor::fromRgbF(dark.redF() + (light.redF() - dark.redF()) * t,
+                                dark.greenF() + (light.greenF() - dark.greenF()) * t,
+                                dark.blueF() + (light.blueF() - dark.blueF()) * t);
     }
     void runModlandSearch(const QString &query, bool switchView) {
         lastModlandQuery = query;
@@ -4762,12 +4898,16 @@ class Hippo : public Window {
             top = 0;
             update();
         }
-        catalogue.search(query, modlandFormats, [this](QStringList hits) {
+        const quint64 searchSerial = beginSearchWait("Searching Modland...");
+        catalogue.search(query, modlandFormats, [this, searchSerial](QStringList hits) {
+            if (searchSerial != searchBusySerial)
+                return;
             results = hits;
             searchMode = SearchMode::Modland;
             searchStatus.clear();
             if (view == 3)
                 select(0);
+            endSearchWait(searchSerial);
             update();
         });
     }
@@ -4818,10 +4958,11 @@ class Hippo : public Window {
             return;
         }
         radioIndexBusy = true;
+        const quint64 searchSerial = beginSearchWait("Radio: loading curated playlists...");
         fetchCachedText(
             "https://raw.githubusercontent.com/AlonDrilich/radio-playlists/main/index.json",
             searchCacheDir() + "/radio-index.json", 24,
-            [this, ready](QByteArray data) {
+            [this, ready, searchSerial](QByteArray data) {
                 QJsonDocument doc = QJsonDocument::fromJson(data);
                 QJsonArray playlists;
                 if (doc.isObject())
@@ -4831,6 +4972,7 @@ class Hippo : public Window {
                 if (playlists.isEmpty()) {
                     radioIndexBusy = false;
                     searchStatus = "Radio playlist index was empty";
+                    endSearchWait(searchSerial);
                     update();
                     return;
                 }
@@ -4852,8 +4994,9 @@ class Hippo : public Window {
                 radioIndexLoaded = true;
                 radioIndexBusy = false;
                 ready();
+                endSearchWait(searchSerial);
             },
-            [this, fail](QString error) {
+            [this, fail, searchSerial](QString error) {
                 radioIndexBusy = false;
                 if (fail)
                     fail(error);
@@ -4861,6 +5004,7 @@ class Hippo : public Window {
                     searchStatus = "Radio index error: " + error;
                     update();
                 }
+                endSearchWait(searchSerial);
             });
     }
     static QString jsonValueText(const QJsonValue &value) {
@@ -4904,11 +5048,12 @@ class Hippo : public Window {
         if (theme.url.isEmpty())
             return;
         const QString cachePath = searchCacheDir() + "/playlists/" + theme.path;
-        searchStatus = "Radio: loading " + theme.name + "...";
-        update();
+        const quint64 searchSerial = beginSearchWait("Radio: loading " + theme.name + "...");
         fetchCachedText(
             theme.url, cachePath, 24,
-            [this, theme](QByteArray data) {
+            [this, theme, searchSerial](QByteArray data) {
+                if (searchSerial != searchBusySerial)
+                    return;
                 QStringList items;
                 QHash<QString, TrackMeta> meta;
                 parseStationPlaylist(data, items, meta);
@@ -4918,9 +5063,13 @@ class Hippo : public Window {
                 setSearchResults(items, SearchMode::RadioStations,
                                  "Radio: " + theme.name + " - " +
                                      QString::number(items.size()) + " stations");
+                endSearchWait(searchSerial);
             },
-            [this, theme](QString error) {
+            [this, theme, searchSerial](QString error) {
+                if (searchSerial != searchBusySerial)
+                    return;
                 searchStatus = "Radio playlist error: " + error;
+                endSearchWait(searchSerial);
                 update();
             });
     }
@@ -4934,17 +5083,18 @@ class Hippo : public Window {
         params.addQueryItem("reverse", "true");
         url.setQuery(params);
         resetSearchView();
-        searchStatus = "Searching radio stations...";
-        setView(3);
-        update();
+        const quint64 searchSerial = beginSearchWait("Searching radio stations...");
         QNetworkRequest request(url);
         request.setHeader(QNetworkRequest::UserAgentHeader, "HippoPlayer/" HIPPO_VERSION);
         request.setTransferTimeout(30000);
         QNetworkReply *reply = searchNetwork.get(request);
-        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        connect(reply, &QNetworkReply::finished, this, [this, reply, searchSerial] {
             reply->deleteLater();
+            if (searchSerial != searchBusySerial)
+                return;
             if (reply->error() != QNetworkReply::NoError) {
                 searchStatus = "Radio search error: " + reply->errorString();
+                endSearchWait(searchSerial);
                 update();
                 return;
             }
@@ -4971,6 +5121,7 @@ class Hippo : public Window {
             setSearchResults(items, SearchMode::RadioStations,
                              items.isEmpty() ? QString("No radio stations found")
                                              : QString("Radio: %1 stations").arg(items.size()));
+            endSearchWait(searchSerial);
         });
     }
     void searchArchive(const QString &query, bool liveOnly) {
@@ -4987,17 +5138,18 @@ class Hippo : public Window {
         params.addQueryItem("sort[]", "downloads desc");
         url.setQuery(params);
         resetSearchView();
-        searchStatus = "Searching Archive.org audio...";
-        setView(3);
-        update();
+        const quint64 searchSerial = beginSearchWait("Searching Archive.org audio...");
         QNetworkRequest request(url);
         request.setHeader(QNetworkRequest::UserAgentHeader, "HippoPlayer/" HIPPO_VERSION);
         request.setTransferTimeout(30000);
         QNetworkReply *reply = searchNetwork.get(request);
-        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        connect(reply, &QNetworkReply::finished, this, [this, reply, searchSerial] {
             reply->deleteLater();
+            if (searchSerial != searchBusySerial)
+                return;
             if (reply->error() != QNetworkReply::NoError) {
                 searchStatus = "Archive.org error: " + reply->errorString();
+                endSearchWait(searchSerial);
                 update();
                 return;
             }
@@ -5022,23 +5174,26 @@ class Hippo : public Window {
             setSearchResults(items, SearchMode::ArchiveItems,
                              items.isEmpty() ? QString("No Archive.org audio items found")
                                              : QString("Archive.org: %1 items").arg(items.size()));
+            endSearchWait(searchSerial);
         });
     }
     void openArchiveItem(const QString &key) {
         const ArchiveItem item = archiveItemByKey.value(key);
         if (item.identifier.isEmpty())
             return;
-        searchStatus = "Archive.org: loading " + item.identifier + "...";
-        update();
+        const quint64 searchSerial = beginSearchWait("Archive.org: loading " + item.identifier + "...");
         QNetworkRequest request(QUrl("https://archive.org/metadata/" +
                                      QString::fromLatin1(QUrl::toPercentEncoding(item.identifier))));
         request.setHeader(QNetworkRequest::UserAgentHeader, "HippoPlayer/" HIPPO_VERSION);
         request.setTransferTimeout(30000);
         QNetworkReply *reply = archiveNetwork.get(request);
-        connect(reply, &QNetworkReply::finished, this, [this, reply, item] {
+        connect(reply, &QNetworkReply::finished, this, [this, reply, item, searchSerial] {
             reply->deleteLater();
+            if (searchSerial != searchBusySerial)
+                return;
             if (reply->error() != QNetworkReply::NoError) {
                 searchStatus = "Archive.org error: " + reply->errorString();
+                endSearchWait(searchSerial);
                 update();
                 return;
             }
@@ -5107,6 +5262,7 @@ class Hippo : public Window {
             }
             if (tracks.isEmpty()) {
                 searchStatus = "Archive.org: no playable audio tracks in this item";
+                endSearchWait(searchSerial);
                 update();
                 return;
             }
@@ -5114,6 +5270,7 @@ class Hippo : public Window {
             setSearchResults(tracks, SearchMode::ArchiveTracks,
                              "Archive.org: " + item.title + " - " +
                                  QString::number(tracks.size()) + " tracks");
+            endSearchWait(searchSerial);
         });
     }
     void saveRadioTheme(const QString &key) {
@@ -5122,11 +5279,13 @@ class Hippo : public Window {
             return;
         auto safeName = theme.name;
         safeName.replace('/', '-');
-        auto path = QFileDialog::getSaveFileName(this, "Save radio playlist",
-                                                 directory + "/Radio - " + safeName + ".m3u",
-                                                 "M3U (*.m3u)");
+        auto path = QFileDialog::getSaveFileName(
+            this, "Save radio playlist",
+            QDir(saveDialogStartDir()).absoluteFilePath("Radio - " + safeName + ".m3u"),
+            "M3U (*.m3u)");
         if (path.isEmpty())
             return;
+        rememberSaveDirectory(path);
         const QString cachePath = searchCacheDir() + "/playlists/" + theme.path;
         fetchCachedText(
             theme.url, cachePath, 24,
@@ -5170,6 +5329,24 @@ class Hippo : public Window {
                 cleaned.chop(1);
         }
         return cleaned;
+    }
+    QString saveDialogStartDir() const {
+        const QString saved = settings.value("saveDirectory").toString();
+        if (!saved.isEmpty() && QDir(saved).exists())
+            return saved;
+        if (!directory.isEmpty() && QDir(directory).exists())
+            return directory;
+        return QDir::homePath();
+    }
+    void rememberSaveDirectory(const QString &path) {
+        if (path.isEmpty())
+            return;
+        const QFileInfo info(path);
+        const QString dir = info.isDir() ? info.absoluteFilePath() : info.absolutePath();
+        if (dir.isEmpty() || !QDir(dir).exists())
+            return;
+        settings.setValue("saveDirectory", dir);
+        settings.sync();
     }
     QString archiveAlbumFolder(const QString &url) const {
         const TrackMeta meta = mergedMetadata(url);
@@ -5287,8 +5464,12 @@ class Hippo : public Window {
             return;
         }
         QString dir = destination;
-        if (dir.isEmpty())
-            dir = QFileDialog::getExistingDirectory(this, "Save Archive.org tracks", directory);
+        if (dir.isEmpty()) {
+            dir = QFileDialog::getExistingDirectory(this, "Save Archive.org tracks",
+                                                    saveDialogStartDir());
+            if (!dir.isEmpty())
+                rememberSaveDirectory(dir);
+        }
         if (dir.isEmpty())
             return;
         archiveSaveDir = QDir(dir).absolutePath();
@@ -5315,6 +5496,722 @@ class Hippo : public Window {
                 urls << value;
         }
         return urls;
+    }
+    QStringList youtubeUrlsInRows(const QList<int> &rows) const {
+        QStringList urls;
+        for (int row : rows) {
+            const QString value = list().value(row);
+            if (ytdlp.isYoutubeUrl(value) && !urls.contains(value))
+                urls << value;
+        }
+        return urls;
+    }
+    QStringList allYoutubeUrls() const {
+        QStringList urls;
+        for (const auto &value : list())
+            if (ytdlp.isYoutubeUrl(value) && !urls.contains(value))
+                urls << value;
+        return urls;
+    }
+    void applyYoutubeMetadata(const QString &url, const YouTubeResult &info) {
+        if (info.title.isEmpty())
+            return;
+        auto merge = [](QString &dst, const QString &src) {
+            if (!src.isEmpty())
+                dst = src;
+        };
+        auto &full = youtubeInfo[url];
+        full.url = url;
+        merge(full.id, info.id);
+        merge(full.title, info.title);
+        merge(full.channel, info.channel);
+        merge(full.artist, info.artist);
+        merge(full.album, info.album);
+        merge(full.uploader, info.uploader);
+        merge(full.uploadDate, info.uploadDate);
+        if (info.duration > 0)
+            full.duration = info.duration;
+        if (info.totalDuration > 0)
+            full.totalDuration = info.totalDuration;
+        if (!info.tracks.isEmpty())
+            full.tracks = info.tracks;
+        if (info.playlist)
+            full.playlist = true;
+        if (info.count > 0)
+            full.count = info.count;
+        const QString artist = !full.artist.isEmpty() ? full.artist : full.channel;
+        TrackMeta meta{full.title, artist, full.album};
+        playlistMetadata.insert(url, meta);
+        if (playing == url) {
+            audio.title = meta.title;
+            audio.artist = meta.artist;
+            audio.album = meta.album;
+            audio.displayName =
+                meta.artist.isEmpty() ? meta.title : meta.title + " - " + meta.artist;
+        }
+    }
+    void loadYoutubeSidecar(const QString &audioPath, const QString &url) {
+        const QFileInfo fi(audioPath);
+        QFile file(fi.absolutePath() + "/" + fi.completeBaseName() + ".meta.json");
+        if (!file.open(QIODevice::ReadOnly))
+            return;
+        const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+        if (!doc.isObject())
+            return;
+        const auto obj = doc.object();
+        YouTubeResult info;
+        info.id = obj.value("id").toString();
+        info.url = obj.value("webpage_url").toString();
+        if (info.url.isEmpty())
+            info.url = url;
+        info.title = obj.value("title").toString();
+        info.channel = obj.value("channel").toString();
+        info.uploader = obj.value("uploader").toString();
+        info.artist = obj.value("artist").toString();
+        info.album = obj.value("album").toString();
+        info.uploadDate = obj.value("upload_date").toString();
+        info.duration = obj.value("duration").toInt();
+        if (!info.title.isEmpty())
+            applyYoutubeMetadata(url.isEmpty() ? info.url : url, info);
+    }
+    QString youtubeDescription(const QString &url) const {
+        const YouTubeResult info = youtubeInfo.value(url);
+        const TrackMeta meta = mergedMetadata(url);
+        QStringList lines;
+        const QString channel = !info.channel.isEmpty() ? info.channel : info.uploader;
+        const QString artist = !info.artist.isEmpty() ? info.artist : meta.artist;
+        // The channel/artist is already shown in the details line unless a
+        // separate artist differs from the channel.
+        if (!artist.isEmpty() && artist != channel)
+            lines << "Artist: " + artist;
+        if (!channel.isEmpty() && channel != artist)
+            lines << "Channel: " + channel;
+        const QString album = !info.album.isEmpty() ? info.album : meta.album;
+        if (!album.isEmpty())
+            lines << "Album: " + album;
+        if (info.uploadDate.size() == 8)
+            lines << QString("Uploaded: %1-%2-%3")
+                         .arg(info.uploadDate.mid(0, 4), info.uploadDate.mid(4, 2),
+                              info.uploadDate.mid(6, 2));
+        if (info.duration > 0)
+            lines << "Duration: " + clockText(qint64(info.duration) * 1000);
+        if (!url.isEmpty())
+            lines << "URL: " + url;
+        return lines.join('\n');
+    }
+    void openYouTubeRoot(const QString &query = {}) {
+        lastYouTubeQuery = query.trimmed();
+        pushSearchHistory();
+        setSearchResults({"yt-cat:songs", "yt-cat:albums", "yt-cat:playlists"},
+                         SearchMode::YouTubeRoot,
+                         "YouTube: choose Songs, Albums or Playlists");
+    }
+    void runYouTubeCategory(const QString &category, const QString &query) {
+        QString text = query.trimmed();
+        if (text.isEmpty()) {
+            bool ok = false;
+            text = QInputDialog::getText(this, "YouTube search",
+                                         "Search " + category + " for:", QLineEdit::Normal,
+                                         lastYouTubeQuery, &ok)
+                       .trimmed();
+            if (!ok || text.isEmpty())
+                return;
+        }
+        lastYouTubeQuery = text;
+        pushSearchHistory();
+        const YtDlp::SearchCategory kind =
+            category == "albums"    ? YtDlp::SearchCategory::Albums
+            : category == "playlists" ? YtDlp::SearchCategory::Playlists
+                                      : YtDlp::SearchCategory::Songs;
+        if (view != 3)
+            setView(3);
+        const quint64 searchSerial =
+            beginSearchWait("Searching YouTube " + category + "...", true);
+        const auto guard = QPointer<Hippo>(this);
+        ytdlp.search(text, kind, 25,
+                     [this, guard, category, searchSerial](const QList<YouTubeResult> &items,
+                                                           const QString &error) {
+            if (!guard || searchSerial != searchBusySerial)
+                return;
+            if (!error.isEmpty()) {
+                searchStatus = "YouTube: " + error;
+                endSearchWait(searchSerial);
+                update();
+                return;
+            }
+            QStringList urls;
+            for (const auto &item : items) {
+                if (item.playlist)
+                    youtubeLists.insert(item.url, item);
+                else
+                    youtubeLists.remove(item.url);
+                applyYoutubeMetadata(item.url, item);
+                if (!urls.contains(item.url))
+                    urls << item.url;
+            }
+            const SearchMode mode = category == "albums"      ? SearchMode::YouTubeAlbums
+                                    : category == "playlists" ? SearchMode::YouTubePlaylists
+                                                              : SearchMode::YouTubeSongs;
+            const QString status =
+                mode == SearchMode::YouTubeAlbums
+                    ? QString("YouTube albums: %1 - Enter opens, I lists tracks").arg(urls.size())
+                    : QString("YouTube %1: %2 results").arg(category).arg(urls.size());
+            setSearchResults(urls, mode, status);
+            endSearchWait(searchSerial);
+        });
+    }
+    void openYouTubeList(const QString &url, const QString &title = {}) {
+        pushSearchHistory();
+        if (view != 3)
+            setView(3);
+        const quint64 searchSerial =
+            beginSearchWait(QString("Loading YouTube ") +
+                                (youtubeLists.value(url).playlist ? "playlist" : "album") + "...",
+                            true);
+        const auto guard = QPointer<Hippo>(this);
+        ytdlp.playlist(url, 50,
+                       [this, guard, url, title, searchSerial](
+                           const QList<YouTubeResult> &items, const QString &listTitle,
+                           const QString &error) {
+            if (!guard || searchSerial != searchBusySerial)
+                return;
+            if (!error.isEmpty()) {
+                searchStatus = "YouTube: " + error;
+                endSearchWait(searchSerial);
+                update();
+                return;
+            }
+            QStringList urls;
+            for (const auto &item : items) {
+                applyYoutubeMetadata(item.url, item);
+                if (!urls.contains(item.url))
+                    urls << item.url;
+            }
+            const QString name = !title.isEmpty()   ? title
+                                 : !listTitle.isEmpty() ? listTitle
+                                                        : mergedMetadata(url).title;
+            setSearchResults(urls, SearchMode::YouTubePlaylistTracks,
+                             QString("YouTube: %1 - %2 tracks")
+                                 .arg(name.isEmpty() ? "playlist" : name)
+                                 .arg(urls.size()));
+            endSearchWait(searchSerial);
+        });
+    }
+    void searchYoutube(const QString &text) {
+        if (text.trimmed().isEmpty()) {
+            openYouTubeRoot();
+            return;
+        }
+        resetSearchView();
+        lastYouTubeQuery = text.trimmed();
+        results = {"yt-cat:songs", "yt-cat:albums", "yt-cat:playlists"};
+        searchMode = SearchMode::YouTubeRoot;
+        runYouTubeCategory("songs", text);
+    }
+    void expandYoutubeListInQueue(const QString &url) {
+        scanStatus = "Loading YouTube playlist...";
+        update();
+        const auto guard = QPointer<Hippo>(this);
+        ytdlp.playlist(url, 100, [this, guard, url](const QList<YouTubeResult> &items,
+                                                    const QString &, const QString &error) {
+            if (!guard || playing != url)
+                return;
+            if (!error.isEmpty()) {
+                scanStatus = "YouTube: " + error;
+                update();
+                return;
+            }
+            QStringList urls;
+            for (const auto &item : items) {
+                applyYoutubeMetadata(item.url, item);
+                if (ytdlp.isYoutubeUrl(item.url) && !urls.contains(item.url))
+                    urls << item.url;
+            }
+            if (urls.isEmpty()) {
+                scanStatus = "YouTube playlist is empty";
+                update();
+                return;
+            }
+            scanStatus.clear();
+            if (const int idx = queue.indexOf(url); idx >= 0) {
+                queue.removeAt(idx);
+                for (int i = 0; i < urls.size(); ++i)
+                    queue.insert(idx + i, urls[i]);
+                if (view != 0)
+                    setView(0);
+                startTrack(idx);
+                update();
+                return;
+            }
+            if (view != 0)
+                setView(0);
+            playing = urls.first();
+            const TrackMeta meta = mergedMetadata(playing);
+            audio.displayName =
+                meta.artist.isEmpty() ? meta.title : meta.title + " - " + meta.artist;
+            startYouTubeTrack(playing, 0);
+            update();
+        });
+    }
+    QString youtubeCacheDir() const {
+        return QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/youtube";
+    }
+    void cancelYoutubePrefetch() {
+        ++youtubePrefetchSerial;
+        if (!youtubePrefetchingUrl.isEmpty()) {
+            youtubePrefetcher.cancel();
+            youtubePrefetchingUrl.clear();
+        }
+    }
+    void scheduleYoutubePrefetch(const QString &currentUrl) {
+        cancelYoutubePrefetch();
+        if (!ytdlp.isYoutubeUrl(currentUrl))
+            return;
+        const int serial = youtubePlaySerial;
+        QTimer::singleShot(2500, this, [this, serial, currentUrl]() {
+            if (serial != youtubePlaySerial || playing != currentUrl || youtubeFetching)
+                return;
+            if (mode == 2 || mode == 3)
+                return;
+            auto &tracks = items(source);
+            if (tracks.isEmpty())
+                return;
+            const int i = current >= 0 && tracks.value(current) == currentUrl
+                              ? current
+                              : int(tracks.indexOf(currentUrl));
+            if (i < 0)
+                return;
+            int next = -1;
+            const int count = int(tracks.size());
+            if (mode == 1) {
+                for (int step = 1; step < count; ++step) {
+                    const int candidate = (i + step) % count;
+                    if (!divider(tracks[candidate])) {
+                        next = candidate;
+                        break;
+                    }
+                }
+            } else {
+                for (int candidate = i + 1; candidate < count; ++candidate) {
+                    if (!divider(tracks[candidate])) {
+                        next = candidate;
+                        break;
+                    }
+                }
+            }
+            if (next < 0)
+                return;
+            const QString nextUrl = tracks.at(next);
+            if (!ytdlp.isYoutubeUrl(nextUrl) || ytdlp.isYoutubeListUrl(nextUrl) ||
+                nextUrl == currentUrl)
+                return;
+            const QString cache = youtubeCacheDir();
+            if (!YtDlp::cachedAudioPath(nextUrl, cache).isEmpty())
+                return;
+            const quint64 prefetchSerial = ++youtubePrefetchSerial;
+            youtubePrefetchingUrl = nextUrl;
+            const auto guard = QPointer<Hippo>(this);
+            youtubePrefetcher.preparePlayback(
+                nextUrl, cache,
+                [this, guard, prefetchSerial, nextUrl](const QString &path, const QString &error) {
+                    if (!guard || prefetchSerial != youtubePrefetchSerial)
+                        return;
+                    youtubePrefetchingUrl.clear();
+                    if (error.isEmpty())
+                        loadYoutubeSidecar(path, nextUrl);
+                });
+        });
+    }
+    static bool youtubeErrorIsDefinitive(const QString &error) {
+        const QString s = error.toLower();
+        return s.contains("drm-protected") || s.contains("drm protected") ||
+               s.contains("unsupported youtube") || s.contains("video unavailable") ||
+               s.contains("this video is unavailable") || s.contains("has been removed") ||
+               s.contains("private video") || s.contains("members-only") ||
+               s.contains("members only") || s.contains("not available in your country") ||
+               s.contains("playlist is empty") || s.contains("copyright");
+    }
+    void startYouTubeTrack(const QString &url, int sub) {
+        const int serial = ++youtubePlaySerial;
+        youtubeFetching = true;
+        const auto guard = QPointer<Hippo>(this);
+        auto attempt = std::make_shared<int>(0);
+        auto tryFetch = std::make_shared<std::function<void()>>();
+        *tryFetch = [this, guard, serial, url, sub, attempt, tryFetch]() {
+            if (!guard || serial != youtubePlaySerial || playing != url)
+                return;
+            scanStatus = *attempt == 0
+                             ? QString("Fetching YouTube audio...")
+                             : QString("Retrying YouTube audio (%1/3)...").arg(*attempt + 1);
+            update();
+            const QString cache = youtubeCacheDir();
+            ytdlp.preparePlayback(
+                url, cache,
+                [this, guard, serial, url, sub, attempt, tryFetch](const QString &path,
+                                                                   const QString &error) {
+                    if (!guard || serial != youtubePlaySerial)
+                        return;
+                    if (!error.isEmpty()) {
+                        if (error.contains("cancelled", Qt::CaseInsensitive) ||
+                            error.contains("canceled", Qt::CaseInsensitive)) {
+                            youtubeFetching = false;
+                            scanStatus = "YouTube: " + error;
+                            audio.error = scanStatus;
+                            update();
+                            return;
+                        }
+                        const bool definitive = youtubeErrorIsDefinitive(error);
+                        if (!definitive && *attempt < 2) {
+                            const int used = (*attempt)++;
+                            const int delayMs = used == 0 ? 4000 : 10000;
+                            scanStatus =
+                                QString("YouTube retry %1/2: %2").arg(*attempt).arg(error);
+                            update();
+                            QTimer::singleShot(
+                                delayMs, this, [this, guard, serial, url, tryFetch]() {
+                                    if (!guard || serial != youtubePlaySerial || playing != url)
+                                        return;
+                                    (*tryFetch)();
+                                });
+                            return;
+                        }
+                        youtubeFetching = false;
+                        scanStatus = "YouTube: " + error;
+                        audio.error = scanStatus;
+                        // Track-specific errors can advance to the next result;
+                        // transient failures stay put instead of cascading skips.
+                        if (definitive)
+                            advance = true;
+                        update();
+                        return;
+                    }
+                    youtubeFetching = false;
+                    scanStatus.clear();
+                    if (playing != url) {
+                        update();
+                        return;
+                    }
+                    loadYoutubeSidecar(path, url);
+                    const TrackMeta meta = mergedMetadata(url);
+                    audio.setMetadataOverride(meta.title, meta.artist, meta.album,
+                                              youtubeDescription(url));
+                    audio.play(path, sub);
+                    if (!meta.title.isEmpty()) {
+                        audio.title = meta.title;
+                        audio.artist = meta.artist;
+                        audio.album = meta.album;
+                        audio.displayName =
+                            meta.artist.isEmpty() ? meta.title : meta.title + " - " + meta.artist;
+                    }
+                    scheduleYoutubePrefetch(url);
+                    update();
+                });
+        };
+        const TrackMeta known = mergedMetadata(url);
+        if (!known.title.isEmpty()) {
+            audio.title = known.title;
+            audio.displayName =
+                known.artist.isEmpty() ? known.title : known.title + " - " + known.artist;
+            (*tryFetch)();
+            return;
+        }
+        scanStatus = "Fetching YouTube info...";
+        update();
+        ytdlp.info(url, [this, guard, serial, url, tryFetch](const YouTubeResult &info,
+                                                             const QString &) {
+            if (!guard || serial != youtubePlaySerial || playing != url)
+                return;
+            applyYoutubeMetadata(url, info);
+            if (view == 0 || view == 1 || view == 3)
+                update();
+            (*tryFetch)();
+        });
+    }
+    QString youtubeTrackLabel(const QString &url) const {
+        const YouTubeResult info = youtubeInfo.value(url);
+        const TrackMeta meta = mergedMetadata(url);
+        const QString title = !meta.title.isEmpty() ? meta.title : info.title;
+        QString artist = !meta.artist.isEmpty() ? meta.artist : info.artist;
+        if (artist.isEmpty())
+            artist = !info.channel.isEmpty() ? info.channel : info.uploader;
+        if (title.isEmpty())
+            return url;
+        return artist.isEmpty() ? title : artist + " - " + title;
+    }
+    void saveYoutubeProcessNext() {
+        if (youtubeDownloadQueue.isEmpty()) {
+            if (!youtubeRetryQueue.isEmpty()) {
+                scanStatus = QString("Retrying %1 YouTube track(s)...")
+                                 .arg(youtubeRetryQueue.size());
+                update();
+                QTimer::singleShot(3000, this, [this] {
+                    if (!youtubeDownloadQueue.isEmpty() || youtubeRetryQueue.isEmpty())
+                        return;
+                    youtubeDownloadQueue = youtubeRetryQueue;
+                    youtubeRetryQueue.clear();
+                    saveYoutubeProcessNext();
+                });
+                return;
+            }
+            {
+                youtubeDownloadBusy = false;
+                const int failed = youtubeDownloadFailureList.size();
+                const QString message =
+                    failed > 0 ? QString("Saved %1 YouTube tracks, %2 failed")
+                                     .arg(youtubeDownloadDone)
+                                     .arg(failed)
+                               : QString("Saved %1 YouTube tracks").arg(youtubeDownloadDone);
+                scanStatus = message;
+                update();
+                if (failed > 0) {
+                    QStringList details;
+                    for (const auto &entry : youtubeDownloadFailureList)
+                        details << QString("%1\n  %2").arg(entry.first, entry.second);
+                    QMessageBox::warning(
+                        this, "YouTube downloads",
+                        QString("Saved %1 YouTube track(s); %2 failed after retry:\n\n%3")
+                            .arg(youtubeDownloadDone)
+                            .arg(failed)
+                            .arg(details.join("\n\n")));
+                }
+                youtubeDownloadFailureList.clear();
+                QTimer::singleShot(6000, this, [this, message] {
+                    if (scanStatus == message) {
+                        scanStatus.clear();
+                        update();
+                    }
+                });
+                return;
+            }
+        }
+        const QString url = youtubeDownloadQueue.takeFirst();
+        const bool isRetry = youtubeRetryUsed.contains(url);
+        const QString label = youtubeTrackLabel(url);
+        const int processed = youtubeDownloadDone + youtubeDownloadFailed;
+        scanStatus = isRetry ? QString("Retrying YouTube audio: %1").arg(label)
+                             : QString("Downloading YouTube audio %1/%2: %3")
+                                   .arg(processed + 1)
+                                   .arg(youtubeDownloadTotal)
+                                   .arg(label);
+        update();
+        const auto guard = QPointer<Hippo>(this);
+        youtubeDownloader.download(url, youtubeDownloadDir,
+                       [this, guard, url](bool ok, const QString &message) {
+                           if (!guard)
+                               return;
+                           if (!ok && (message.contains("cancelled", Qt::CaseInsensitive) ||
+                                       message.contains("canceled", Qt::CaseInsensitive))) {
+                               youtubeDownloadQueue.clear();
+                               youtubeRetryQueue.clear();
+                               youtubeRetryUsed.clear();
+                               youtubeDownloadFailureList.clear();
+                               youtubeDownloadFailed = 0;
+                               youtubeDownloadBusy = false;
+                               const QString cancelled = "YouTube download cancelled";
+                               scanStatus = cancelled;
+                               update();
+                               QTimer::singleShot(4000, this, [this, cancelled] {
+                                   if (scanStatus == cancelled) {
+                                       scanStatus.clear();
+                                       update();
+                                   }
+                               });
+                               return;
+                           }
+                           if (ok) {
+                               ++youtubeDownloadDone;
+                           } else if (!youtubeRetryUsed.contains(url)) {
+                               youtubeRetryUsed.insert(url);
+                               youtubeRetryQueue << url;
+                           } else {
+                               ++youtubeDownloadFailed;
+                               youtubeDownloadFailureList.append(
+                                   {youtubeTrackLabel(url), message});
+                           }
+                           QTimer::singleShot(0, this, [this] { saveYoutubeProcessNext(); });
+                       },
+                       [this, guard](const QString &status) {
+                           if (!guard)
+                               return;
+                           scanStatus = status;
+                           update();
+                       });
+    }
+    void beginYoutubeDownloads(const QStringList &filtered, const QString &dir) {
+        youtubeDownloadDir = QDir(dir).absolutePath();
+        youtubeDownloadQueue = filtered;
+        youtubeRetryQueue.clear();
+        youtubeRetryUsed.clear();
+        youtubeDownloadFailureList.clear();
+        youtubeDownloadTotal = filtered.size();
+        youtubeDownloadDone = youtubeDownloadFailed = 0;
+        youtubeDownloadBusy = true;
+        saveYoutubeProcessNext();
+    }
+    void downloadYoutubeUrls(QStringList urls, const QString &destination = {}) {
+        QStringList filtered;
+        for (const auto &url : urls)
+            if (ytdlp.isYoutubeUrl(url) && !filtered.contains(url))
+                filtered << url;
+        if (filtered.isEmpty())
+            return;
+        if (youtubeDownloadBusy) {
+            scanStatus = "A YouTube download is already running";
+            update();
+            return;
+        }
+        QString dir = destination;
+        if (dir.isEmpty()) {
+            dir = QFileDialog::getExistingDirectory(this, "Save YouTube audio",
+                                                    saveDialogStartDir());
+            if (!dir.isEmpty())
+                rememberSaveDirectory(dir);
+        }
+        if (dir.isEmpty())
+            return;
+        QStringList lists;
+        for (const auto &url : filtered)
+            if (ytdlp.isYoutubeListUrl(url))
+                lists << url;
+        if (lists.isEmpty()) {
+            beginYoutubeDownloads(filtered, dir);
+            return;
+        }
+        auto tracks = std::make_shared<QStringList>();
+        for (const auto &url : filtered)
+            if (!ytdlp.isYoutubeListUrl(url))
+                *tracks << url;
+        scanStatus = "Loading YouTube playlist for download...";
+        update();
+        const auto guard = QPointer<Hippo>(this);
+        auto expandLists = std::make_shared<std::function<void(int)>>();
+        *expandLists = [this, guard, lists, dir, tracks, expandLists](int index) {
+            if (index >= lists.size()) {
+                if (tracks->isEmpty())
+                    scanStatus = "YouTube playlist is empty";
+                else
+                    beginYoutubeDownloads(*tracks, dir);
+                update();
+                return;
+            }
+            youtubeDownloader.playlist(lists.at(index), 50,
+                           [this, guard, lists, dir, index, tracks, expandLists](
+                               const QList<YouTubeResult> &items, const QString &,
+                               const QString &error) {
+                               if (!guard)
+                                   return;
+                               if (!error.isEmpty()) {
+                                   scanStatus = "YouTube: " + error;
+                                   update();
+                                   return;
+                               }
+                               for (const auto &item : items) {
+                                   applyYoutubeMetadata(item.url, item);
+                                   if (!tracks->contains(item.url))
+                                       *tracks << item.url;
+                               }
+                               (*expandLists)(index + 1);
+                           });
+        };
+        (*expandLists)(0);
+    }
+    void youtubeInstallOrUpdate() {
+        const auto guard = QPointer<Hippo>(this);
+        scanStatus = QFileInfo::exists(ytdlp.binaryPath()) ? "Updating yt-dlp..."
+                                                           : "Installing yt-dlp...";
+        update();
+        ytdlp.update([this, guard](bool ok, const QString &error) {
+            if (!guard)
+                return;
+            scanStatus = ok ? QString("yt-dlp ready") : QString("yt-dlp: %1").arg(error);
+            prefs.update();
+            update();
+        });
+    }
+    void deleteYtdlp() {
+        const auto answer = QMessageBox::question(
+            this, "Delete yt-dlp",
+            "Remove the downloaded yt-dlp and QuickJS runtime from HippoPlayer's application "
+            "data?\n\nCached YouTube audio is kept. The next YouTube action will ask to download "
+            "yt-dlp again.",
+            QMessageBox::Ok | QMessageBox::Cancel, QMessageBox::Cancel);
+        if (answer != QMessageBox::Ok)
+            return;
+        if (youtubeDownloadBusy) {
+            youtubeDownloader.cancel();
+            youtubeDownloadQueue.clear();
+            youtubeRetryQueue.clear();
+            youtubeRetryUsed.clear();
+            youtubeDownloadFailureList.clear();
+            youtubeDownloadBusy = false;
+        }
+        cancelYoutubePrefetch();
+        if (youtubeFetching)
+            stop();
+        if (searchBusy && searchBusyYouTube) {
+            ++searchBusySerial;
+            searchBusy = false;
+            searchBusyYouTube = false;
+            searchStatus.clear();
+        }
+        youtubeDownloader.cancel();
+        youtubePrefetcher.cancel();
+        QString error;
+        if (!ytdlp.removeManaged(&error)) {
+            scanStatus = "Delete yt-dlp failed: " + error;
+            update();
+            prefs.update();
+            return;
+        }
+        scanStatus = "yt-dlp deleted";
+        update();
+        prefs.update();
+        QTimer::singleShot(4000, this, [this] {
+            if (scanStatus == "yt-dlp deleted") {
+                scanStatus.clear();
+                update();
+            }
+        });
+    }
+    void setYtdlpConfig(const YtDlp::Config &cfg) {
+        ytdlp.configure(cfg);
+        youtubeDownloader.configure(cfg);
+        youtubePrefetcher.configure(cfg);
+        settings.setValue("ytdlpAutoUpdate", cfg.autoUpdate);
+        settings.setValue("ytdlpCookies", cfg.cookiesBrowser);
+        settings.setValue("ytdlpExtraArgs", cfg.extraArgs);
+    }
+    void editYtdlpOptions() {
+        QDialog dialog(&prefs);
+        dialog.setWindowTitle("yt-dlp options");
+        auto *layout = new QVBoxLayout(&dialog);
+        layout->addWidget(new QLabel(
+            "Extra arguments passed to every yt-dlp call, e.g.\n"
+            "--js-runtimes node or --proxy http://127.0.0.1:8080\n"
+            "Browser cookies are set on the YouTube preferences tab.",
+            &dialog));
+        auto *edit = new QLineEdit(ytdlp.config().extraArgs, &dialog);
+        layout->addWidget(edit);
+        auto *buttons =
+            new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+        layout->addWidget(buttons);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        if (dialog.exec() != QDialog::Accepted)
+            return;
+        auto cfg = ytdlp.config();
+        cfg.extraArgs = edit->text().trimmed();
+        setYtdlpConfig(cfg);
+    }
+    void cycleYtdlpCookies() {
+        QStringList options{"off", "auto"};
+        for (const auto &browser : YtDlp::detectedBrowsers())
+            if (!options.contains(browser))
+                options << browser;
+        auto cfg = ytdlp.config();
+        const int index = options.indexOf(cfg.cookiesBrowser);
+        cfg.cookiesBrowser = options.value((index + 1) % options.size(), "off");
+        setYtdlpConfig(cfg);
     }
     QString validHvscRoot(QString path) const {
         if (path.isEmpty())
@@ -5409,20 +6306,23 @@ class Hippo : public Window {
     }
     void searchHvsc(const QString &query) {
         resetSearchView();
-        searchStatus = "Searching HVSC...";
-        setView(3);
-        update();
+        const quint64 searchSerial = beginSearchWait("Searching HVSC...");
         const QString root = hvscRoot;
         const QStringList terms = query.split(' ', Qt::SkipEmptyParts);
         QPointer<Hippo> guard(this);
         auto *watcher = new QFutureWatcher<QStringList>(this);
-        connect(watcher, &QFutureWatcher<QStringList>::finished, this, [this, watcher] {
-            const QStringList hits = watcher->result();
-            watcher->deleteLater();
-            setSearchResults(hits, SearchMode::Hvsc,
-                             hits.isEmpty() ? QString("HVSC: no matches")
-                                            : QString("HVSC: %1 matches").arg(hits.size()));
-        });
+        connect(watcher, &QFutureWatcher<QStringList>::finished, this,
+                [this, watcher, guard, searchSerial] {
+                    const QStringList hits = watcher->result();
+                    watcher->deleteLater();
+                    if (!guard || searchSerial != searchBusySerial)
+                        return;
+                    setSearchResults(
+                        hits, SearchMode::Hvsc,
+                        hits.isEmpty() ? QString("HVSC: no matches")
+                                       : QString("HVSC: %1 matches").arg(hits.size()));
+                    endSearchWait(searchSerial);
+                });
         watcher->setFuture(QtConcurrent::run([root, terms] {
             QHash<QString, QString> stil;
             QFile stilFile(root + "/DOCUMENTS/STIL.txt");
@@ -5481,9 +6381,10 @@ class Hippo : public Window {
         source->addItem("Radio");
         source->addItem("Archive.org audio");
         source->addItem("HVSC (local)");
+        source->addItem("YouTube (yt-dlp)");
         auto *query = new QLineEdit(&dialog);
         query->setPlaceholderText("Artist, title or station");
-        source->setCurrentIndex(qBound(0, settings.value("searchSource", 0).toInt(), 3));
+        source->setCurrentIndex(qBound(0, settings.value("searchSource", 0).toInt(), 4));
         auto *live = new QCheckBox("Live Music Archive only", &dialog);
         form->addRow("Source", source);
         form->addRow("Search", query);
@@ -5499,6 +6400,7 @@ class Hippo : public Window {
                 src == 1   ? "Station name (empty: browse curated lists)"
                 : src == 2 ? "Archive.org audio search"
                 : src == 3 ? "HVSC composer, game or title (empty: browse)"
+                : src == 4 ? "YouTube video, artist or title"
                            : "Modland artist or title");
         };
         connect(source, &QComboBox::currentIndexChanged, &dialog, [&] { updateFields(); });
@@ -5525,7 +6427,7 @@ class Hippo : public Window {
         } else if (source->currentIndex() == 2) {
             if (!text.isEmpty())
                 searchArchive(text, live->isChecked());
-        } else {
+        } else if (source->currentIndex() == 3) {
             if (!ensureHvscRoot())
                 return;
             if (!text.isEmpty()) {
@@ -5535,6 +6437,9 @@ class Hippo : public Window {
                 setView(3);
                 openHvscRoot();
             }
+        } else {
+            resetSearchView();
+            searchYoutube(text);
         }
     }
     void search() {
@@ -5544,9 +6449,11 @@ class Hippo : public Window {
         auto url = list().value(selected);
         if (!url.startsWith(Modland::base))
             return;
-        auto dest = QFileDialog::getSaveFileName(this, "Download", directory + "/" + nameOf(url));
+        auto dest = QFileDialog::getSaveFileName(
+            this, "Download", QDir(saveDialogStartDir()).absoluteFilePath(nameOf(url)));
         if (dest.isEmpty())
             return;
+        rememberSaveDirectory(dest);
         download.fetch(url, [this, dest, url](QString path) {
             if (Modland::stereoPair(url)) {
                 const auto companion = QFileInfo(dest).absoluteDir().filePath(
@@ -6028,17 +6935,22 @@ class Hippo : public Window {
                 saveRadioTheme(results.at(selected));
             return;
         }
-        auto path = QFileDialog::getSaveFileName(this, "Save program", directory + "/Hippo.m3u8",
-                                                 "M3U (*.m3u8 *.m3u)");
+        auto path = QFileDialog::getSaveFileName(
+            this, "Save program", QDir(saveDialogStartDir()).absoluteFilePath("Hippo.m3u8"),
+            "M3U (*.m3u8 *.m3u)");
         if (path.isEmpty())
             return;
+        rememberSaveDirectory(path);
         QStringList lines{"#EXTM3U"};
         for (const auto &entry : list()) {
             if (divider(entry))
                 continue;
+            if (entry == searchParentEntry)
+                continue;
             if (entry.startsWith("radio-cat:") || entry.startsWith("hvsc-cat:") ||
-                entry.startsWith("hvsc-dir:") || radioThemeByKey.contains(entry) ||
-                archiveItemByKey.contains(entry))
+                entry.startsWith("hvsc-dir:") || entry.startsWith("yt-cat:") ||
+                radioThemeByKey.contains(entry) || archiveItemByKey.contains(entry) ||
+                youtubeLists.contains(entry))
                 continue;
             TrackMeta meta;
             auto fill = [&](const TrackMeta &source) {
@@ -6078,6 +6990,16 @@ class Hippo : public Window {
             pending->abort();
         }
         download.cancel();
+        ++youtubePlaySerial;
+        cancelYoutubePrefetch();
+        if (youtubeFetching && !youtubeDownloadBusy) {
+            ytdlp.cancel();
+            youtubeFetching = false;
+            if (scanStatus.startsWith("Fetching YouTube") ||
+                scanStatus.startsWith("Retrying YouTube") ||
+                scanStatus.startsWith("YouTube retry"))
+                scanStatus.clear();
+        }
         audio.stop();
         advance = false;
         playing.clear();
@@ -6128,7 +7050,8 @@ class Hippo : public Window {
         auto &tracks = items(source);
         if (index < 0)
             return;
-        while (index < tracks.size() && divider(tracks[index]))
+        while (index < tracks.size() &&
+               (divider(tracks[index]) || tracks[index] == searchParentEntry))
             ++index;
         if (index >= tracks.size())
             return;
@@ -6141,7 +7064,11 @@ class Hippo : public Window {
         metadataRefreshWhilePlaying.clear();
         audio.displayName = nameOf(playing);
         int sub = source == 1 ? favouriteSongs.value(playing).toInt() : 0;
-        if (playing.startsWith(Modland::base))
+        if (ytdlp.isYoutubeListUrl(playing))
+            expandYoutubeListInQueue(playing);
+        else if (ytdlp.isYoutubeUrl(playing))
+            startYouTubeTrack(playing, sub);
+        else if (playing.startsWith(Modland::base))
             download.fetch(playing, [this, sub](QString path) { audio.play(path, sub); });
         else if (playing.startsWith("http://") || playing.startsWith("https://"))
             playStreamOrWrapper(playing, sub);
@@ -6153,8 +7080,14 @@ class Hippo : public Window {
         }
     }
     void play() {
+        if (searchBusy && view == 3 && results.isEmpty())
+            return;
         if (view == 3 && selected >= 0 && selected < results.size()) {
             const QString item = results.at(selected);
+            if (item == searchParentEntry) {
+                goBackSearch();
+                return;
+            }
             if (item.startsWith("radio-cat:")) {
                 openRadioCategory(item.mid(10));
                 return;
@@ -6176,6 +7109,14 @@ class Hippo : public Window {
             }
             if (item.startsWith("hvsc-dir:")) {
                 openHvscDirectory(item.mid(9));
+                return;
+            }
+            if (item.startsWith("yt-cat:")) {
+                runYouTubeCategory(item.mid(7), lastYouTubeQuery);
+                return;
+            }
+            if (youtubeLists.contains(item)) {
+                openYouTubeList(item);
                 return;
             }
         }
@@ -6232,6 +7173,7 @@ class Hippo : public Window {
                 break;
             i = (i + count) % count;
             if (!failedTracks.contains(tracks[i]) && !divider(tracks[i]) &&
+                tracks[i] != searchParentEntry &&
                 !(source == 2 && QFileInfo(tracks[i]).isDir())) {
                 startTrack(i);
                 return;
@@ -6244,10 +7186,11 @@ class Hippo : public Window {
     }
     void favourite() {
         auto path = list().value(selected);
-        if (path.isEmpty() || divider(path) || QFileInfo(path).isDir() ||
-            path.startsWith("radio-cat:") || path.startsWith("hvsc-cat:") ||
-            path.startsWith("hvsc-dir:") || radioThemeByKey.contains(path) ||
-            archiveItemByKey.contains(path))
+        if (path.isEmpty() || path == searchParentEntry || divider(path) ||
+            QFileInfo(path).isDir() || path.startsWith("radio-cat:") ||
+            path.startsWith("hvsc-cat:") || path.startsWith("hvsc-dir:") ||
+            path.startsWith("yt-cat:") || radioThemeByKey.contains(path) ||
+            archiveItemByKey.contains(path) || youtubeLists.contains(path))
             return;
         if (!favourites.removeAll(path)) {
             favourites << path;
@@ -6646,11 +7589,14 @@ class Hippo : public Window {
             break;
         case 11:
             if (view == 3 && selected >= 0 && selected < results.size() &&
-                (results.at(selected).startsWith("radio-cat:") ||
+                (results.at(selected) == searchParentEntry ||
+                 results.at(selected).startsWith("radio-cat:") ||
                  results.at(selected).startsWith("hvsc-cat:") ||
                  results.at(selected).startsWith("hvsc-dir:") ||
+                 results.at(selected).startsWith("yt-cat:") ||
                  radioThemeByKey.contains(results.at(selected)) ||
-                 archiveItemByKey.contains(results.at(selected)))) {
+                 archiveItemByKey.contains(results.at(selected)) ||
+                 youtubeLists.contains(results.at(selected)))) {
                 play();
                 break;
             }
@@ -6661,7 +7607,7 @@ class Hippo : public Window {
                 const QFileInfo info(path);
                 const auto parent = QDir(directory).absoluteFilePath("..");
                 if (info.isDir()) {
-                    // Never recursively import the "[..]" parent entry. Real
+                    // Never recursively import the "..." parent entry. Real
                     // folders are scanned off the GUI thread so large trees
                     // cannot freeze the window while Add is pressed.
                     if (info.absoluteFilePath() != QFileInfo(parent).absoluteFilePath())
@@ -6671,9 +7617,11 @@ class Hippo : public Window {
                 }
             } else if (view && !list().isEmpty()) {
                 QStringList paths;
-                for (int i : actionRows())
-                    if (!divider(list().at(i)))
-                        paths << list().at(i);
+                for (int i : actionRows()) {
+                    const QString &entry = list().at(i);
+                    if (!divider(entry) && entry != searchParentEntry)
+                        paths << entry;
+                }
                 importPickedPaths(paths);
             } else if (QApplication::keyboardModifiers() & Qt::ShiftModifier) {
                 auto dir = QFileDialog::getExistingDirectory(this, "Add directory", directory);
@@ -6859,11 +7807,11 @@ class Hippo : public Window {
             {"Ctrl+Del / Ctrl+Shift+Del", "Crop to selection / clear main list"},
             {nullptr, "Radio, Archive.org and online search"},
             {"Ctrl+U", "Open an HTTP(S) stream"},
-            {"Ctrl+S", "Search Modland, Radio, Archive or HVSC"},
+            {"Ctrl+S", "Search Modland, Radio, Archive, HVSC or YouTube"},
             {"Enter", "Open Archive item/group or play result"},
             {"Del or Backspace", "Return to previous search results"},
             {"A / W", "Add results / save radio theme as M3U"},
-            {"Ctrl+G", "Save Modland module or Archive tracks"},
+            {"Ctrl+G", "Save Modland/Archive or download YouTube audio"},
             {nullptr, "Full-screen visualiser"},
             {"5 or Esc / Tab", "Close / switch Built-in and projectM"},
             {"K / L / Space", "Previous / next track / pause or resume"},
@@ -6932,7 +7880,8 @@ class Hippo : public Window {
         if (view == 2)
             first = directory.right(chars);
         if (view == 3)
-            second = searchStatus.isEmpty() ? catalogue.status : searchStatus;
+            second = searchBusy ? searchWaitLabel()
+                                : (searchStatus.isEmpty() ? catalogue.status : searchStatus);
         if (!download.status.isEmpty())
             second = download.status;
         if (!scanStatus.isEmpty())
@@ -7058,6 +8007,8 @@ class Hippo : public Window {
                16, knob});
         QRect pane(29, y0, w - 36, h - y0 - 4);
         bevel(p, pane);
+        const bool searchWaiting = searchBusy && view == 3 && !externalDragActive;
+        const QColor waitingFill = searchWaiting ? searchPulseFill() : blue;
         for (int i = 0; i < rows() && i + top < list().size(); i++) {
             int j = top + i, y = y0 + 2 + i * 9;
             const auto &file = list().at(j);
@@ -7068,21 +8019,28 @@ class Hippo : public Window {
                 label = "-- " + dividerLabel(file) + " --";
                 dividerPalette(dColor, dividerBg, dividerFg);
             } else if (view == 2 && QFileInfo(file).isDir()) {
-                label = (j == 0 && !QDir(directory).isRoot()) ? "[..]" : "[" + nameOf(file) + "]";
+                label = (j == 0 && !QDir(directory).isRoot()) ? "..." : "[" + nameOf(file) + "]";
             }
             // While dragging external files in, keep the list visually quiet so
             // the single blue insertion line is unambiguous.
+            const bool cursorRow = j == selected;
             const bool rowSelected = !externalDragActive && selection.contains(j);
+            const bool waitingRow = searchWaiting && (rowSelected || cursorRow);
             if (rowSelected) {
-                p.fillRect(31, y - 1, w - 40, 9, blue);
+                p.fillRect(31, y - 1, w - 40, 9,
+                           searchWaiting && cursorRow ? waitingFill : blue);
             } else {
                 if (divider(file) && dColor > 0)
                     p.fillRect(31, y - 1, w - 40, 9, dividerBg);
-                if (!externalDragActive && j == selected) {
-                    p.fillRect(31, y - 1, w - 40, 1, blue);
-                    p.fillRect(31, y + 7, w - 40, 1, blue);
-                    p.fillRect(31, y - 1, 1, 9, blue);
-                    p.fillRect(w - 10, y - 1, 1, 9, blue);
+                if (!externalDragActive && cursorRow) {
+                    if (searchWaiting) {
+                        p.fillRect(31, y - 1, w - 40, 9, waitingFill);
+                    } else {
+                        p.fillRect(31, y - 1, w - 40, 1, blue);
+                        p.fillRect(31, y + 7, w - 40, 1, blue);
+                        p.fillRect(31, y - 1, 1, 9, blue);
+                        p.fillRect(w - 10, y - 1, 1, 9, blue);
+                    }
                 }
             }
             const QChar marker = file == playing             ? QChar('>')
@@ -7090,7 +8048,7 @@ class Hippo : public Window {
                                  : favourites.contains(file)  ? QChar('*')
                                                               : QChar(' ');
             text(p, 31, y, QString(marker) + label.left((w - 48) / 8),
-                 rowSelected ? white : divider(file) ? dividerFg : black);
+                 rowSelected || waitingRow ? white : divider(file) ? dividerFg : black);
             gadgets.append({{30, y - 1, w - 40, 9}, file, {}});
         }
         const bool externalDrop =
@@ -7105,6 +8063,9 @@ class Hippo : public Window {
         if (list().isEmpty() && view == 0) {
             p.drawImage(pane.x() + (pane.width() - logo.width()) / 2,
                         pane.y() + (pane.height() - logo.height()) / 2, logo);
+        } else if (list().isEmpty() && view == 3 && searchBusy) {
+            p.fillRect(31, y0 + 1, w - 40, 9, searchPulseFill());
+            text(p, 31, y0 + 2, (" " + searchWaitLabel()).left((w - 48) / 8), white);
         } else if (list().isEmpty()) {
             text(p, 32, y0 + 4,
                  view == 1   ? "No favourites"
@@ -7112,7 +8073,7 @@ class Hippo : public Window {
                              : "Drop files here or use Add");
         }
     }
-    static constexpr int prefsPageY = titleHeight + 34;
+    static constexpr int prefsPageY = titleHeight + 49;
     void resizeAll(qreal z) {
         if (!allowResize)
             toggleListBox();
@@ -7123,9 +8084,10 @@ class Hippo : public Window {
             scopes[i].dimensions(i == 2 ? 360 : 264, 96, z);
     }
     void preferences(QPainter &p, int, int) {
-        const QString tabs[] = {"General", "SID", "Modland", "List", "Visualizer", "Scrobble"};
+        const QString tabs[] = {"General", "SID", "Modland", "List", "Visualizer", "Scrobble",
+                                "YouTube"};
         const int tabX[] = {9, 87, 177}, tabW[] = {78, 90, 78};
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 7; ++i) {
             const int col = i % 3;
             prefs.gadget(p, {tabX[col], titleHeight + 2 + (i / 3) * 15, tabW[col], 13},
                          tabs[i], tabs[i] + " preferences",
@@ -7259,7 +8221,8 @@ class Hippo : public Window {
             for (int i = 0; i < summaryLines.size() && i < 3; ++i)
                 text(p, 9, y0 + 55 + i * 9, summaryLines[i]);
 
-            prefs.gadget(p, {9, y0 + 89, 120, 14}, "Search online", "Modland, radio or Archive.org",
+            prefs.gadget(p, {9, y0 + 89, 120, 14}, "Search online",
+                         "Modland, radio, Archive.org, HVSC or YouTube",
                          [this](bool) { search(); });
             prefs.gadget(p, {132, y0 + 89, 123, 14}, "Save selection",
                          "Save the selected Modland result to a file",
@@ -7397,6 +8360,38 @@ class Hippo : public Window {
             text(p, 9, y0 + 71, scrobbler.connectionStatus().left(30));
             text(p, 9, y0 + 85, scrobbler.submissionStatus().left(30));
             text(p, 9, y0 + 103, scrobbler.remembersToken() ? "Token saved unencrypted" : "Token for this session only");
+        } else if (prefsTab == 6) {
+            const bool installed = QFileInfo::exists(ytdlp.binaryPath());
+            const bool runtime = !ytdlp.runtimePath().isEmpty();
+            text(p, 9, y0 + 4, QString("yt-dlp: %1   JS: %2")
+                                   .arg(installed ? "Ready" : "Missing",
+                                        runtime ? "QuickJS" : "System"));
+            prefs.gadget(p, {9, y0 + 16, 120, 14},
+                         installed ? "Update yt-dlp" : "Install yt-dlp",
+                         "Download the official nightly yt-dlp and QuickJS runtime",
+                         [this](bool) { youtubeInstallOrUpdate(); });
+            prefs.gadget(p, {132, y0 + 16, 123, 14}, "Delete yt-dlp",
+                         "Remove downloaded yt-dlp and QuickJS runtime (cached audio is kept)",
+                         [this](bool) { deleteYtdlp(); });
+            prefs.gadget(p, {9, y0 + 33, 120, 14},
+                         ytdlp.config().autoUpdate ? "Auto-update: On" : "Auto-update: Off",
+                         "Check for yt-dlp updates weekly and on YouTube errors",
+                         [this](bool) {
+                             auto cfg = ytdlp.config();
+                             cfg.autoUpdate = !cfg.autoUpdate;
+                             setYtdlpConfig(cfg);
+                         }, ytdlp.config().autoUpdate);
+            prefs.gadget(p, {132, y0 + 33, 123, 14},
+                         "Cookies: " + YtDlp::cookiesLabel(ytdlp.config().cookiesBrowser),
+                         "Optional browser cookies for YouTube bot checks (auto-detects browsers)",
+                         [this](bool) { cycleYtdlpCookies(); });
+            prefs.gadget(p, {9, y0 + 50, 246, 14}, "Extra options...",
+                         "Additional yt-dlp arguments",
+                         [this](bool) { editYtdlpOptions(); });
+            text(p, 9, y0 + 70, "Ctrl+S: Songs / Albums / Playlists");
+            text(p, 9, y0 + 82, "Ctrl+G: download selected YouTube audio");
+            text(p, 9, y0 + 94, "Cookies may risk account restrictions");
+            text(p, 9, y0 + 106, ytdlp.status().left(30));
         }
 
         prefs.gadget(p, {9, y0 + 119, 120, 14}, "Save", "Save settings", [this](bool) {
@@ -7413,7 +8408,31 @@ class Hippo : public Window {
     }
     void information(QPainter &p, int w, int h) {
         QStringList lines;
-        if (audio.file.isEmpty())
+        const YouTubeResult selectedAlbum =
+            (view == 3 && selected >= 0 && selected < results.size())
+                ? youtubeInfo.value(results.at(selected))
+                : YouTubeResult{};
+        if (!selectedAlbum.tracks.isEmpty()) {
+            lines << selectedAlbum.title;
+            QString artist = !selectedAlbum.artist.isEmpty() ? selectedAlbum.artist
+                                                              : selectedAlbum.channel;
+            QString summary = artist;
+            const int count =
+                selectedAlbum.count > 0 ? selectedAlbum.count : int(selectedAlbum.tracks.size());
+            if (count > 0)
+                summary += (summary.isEmpty() ? "" : " - ") +
+                           QString("%1 tracks").arg(count);
+            if (selectedAlbum.totalDuration >= 60)
+                summary += ", " +
+                           QString("%1 min").arg(qRound(selectedAlbum.totalDuration / 60.0));
+            if (!summary.isEmpty())
+                lines << summary;
+            lines << QString();
+            for (int i = 0; i < selectedAlbum.tracks.size(); ++i)
+                lines << QString("%1. %2").arg(i + 1).arg(selectedAlbum.tracks[i]);
+            if (count > selectedAlbum.tracks.size())
+                lines << QString("... %1 more tracks").arg(count - selectedAlbum.tracks.size());
+        } else if (audio.file.isEmpty())
             lines << "HippoPlayer" << "Amiga original: K-P Koljonen" << ""
                   << "A: Add  Shift+A: Add folder  N: New  O: Open"
                   << "P: Load playlist   W: Save playlist"
@@ -7424,6 +8443,16 @@ class Hippo : public Window {
         else if (audio.streaming) {
             lines << (audio.title.isEmpty() ? QString("Live stream") : audio.title)
                   << audio.streamSubtitle << "" << audio.description.split('\n');
+        } else if (ytdlp.isYoutubeUrl(playing) && !audio.title.isEmpty()) {
+            lines << audio.title;
+            QString details;
+            if (!audio.artist.isEmpty() && !audio.album.isEmpty())
+                details = audio.artist + " - " + audio.album;
+            else
+                details = !audio.artist.isEmpty() ? audio.artist : audio.album;
+            if (!details.isEmpty() && details != audio.title)
+                lines << details;
+            lines << audio.description.split('\n');
         } else {
             lines << nameOf(playing) << audio.title;
             QString details;
@@ -7523,8 +8552,28 @@ class Hippo : public Window {
             if (!scrobbler.isEnabled() || !scrobbler.hasToken())
                 return;
             syncAudioMetadata();
-            scrobbler.progress(serial, delta, audio.duration, mergedMetadata(audio.file));
+            scrobbler.progress(serial, delta, audio.duration,
+                               mergedMetadata(ytdlp.isYoutubeUrl(playing) ? playing : audio.file));
         };
+        {
+            YtDlp::Config yc;
+            yc.extraArgs = settings.value("ytdlpExtraArgs").toString();
+            yc.cookiesBrowser = settings.value("ytdlpCookies", "off").toString();
+            yc.autoUpdate = settings.value("ytdlpAutoUpdate", true).toBool();
+            ytdlp.configure(yc);
+            youtubeDownloader.configure(yc);
+            youtubePrefetcher.configure(yc);
+        }
+        {
+            auto confirmDownload = [this](const QString &message) {
+                return QMessageBox::question(this, "Download yt-dlp", message,
+                                             QMessageBox::Ok | QMessageBox::Cancel,
+                                             QMessageBox::Ok) == QMessageBox::Ok;
+            };
+            ytdlp.confirmDownload = confirmDownload;
+            youtubeDownloader.confirmDownload = confirmDownload;
+            youtubePrefetcher.confirmDownload = confirmDownload;
+        }
         audio.setVolume(settings.value("volume", 80).toInt());
         audio.filter(settings.value("amiga", true).toBool());
         audio.sidSettings.model = qBound(0, settings.value("sidModel", 0).toInt(), 2);
@@ -7640,10 +8689,17 @@ class Hippo : public Window {
         connect(&timer, &QTimer::timeout, this,
                 [this, lastDisplay = PlaybackDisplay{},
                  lastInfo = std::tuple<QString, QString, QString, QString, QString, QString,
-                                             int, int, bool>{},
+                                             int, int, bool, int, int, QString>{},
                  lastPrefs = std::array<QString, 3>{},
                  lastDividerAction = qsizetype(-3),
                  lastScope = std::tuple<QString, qint64, bool>{}]() mutable {
+            if (searchBusy && view == 3) {
+                const int step = int(searchPulseClock.elapsed() / 80);
+                if (step != lastSearchPulseStep) {
+                    lastSearchPulseStep = step;
+                    update();
+                }
+            }
             if (listDragging || externalDragActive)
                 autoScrollListDrag();
             if (listPressButton == Qt::RightButton && !rightHoldOpened &&
@@ -7724,7 +8780,8 @@ class Hippo : public Window {
             if (info.exposed() && !info.folded) {
                 auto details = std::make_tuple(audio.file, audio.title, audio.artist, audio.album,
                                                audio.streamSubtitle, audio.description, audio.song,
-                                               audio.songs, audio.streaming);
+                                               audio.songs, audio.streaming, view, selected,
+                                               view == 3 ? results.value(selected) : QString());
                 if (details != lastInfo) {
                     lastInfo = std::move(details);
                     info.update();
@@ -7735,6 +8792,8 @@ class Hippo : public Window {
                 bool dividerActionChanged = false;
                 if (prefsTab == 5)
                     status = {scrobbler.connectionStatus(), scrobbler.submissionStatus(), {}};
+                else if (prefsTab == 6)
+                    status = {ytdlp.status(), {}, {}};
                 else if (prefsTab == 1)
                     status = {audio.sidHeader, audio.sidUsing, audio.sidEngine};
                 else if (prefsTab == 0) {
@@ -7846,6 +8905,9 @@ class Hippo : public Window {
         hiddenTracks.removeDuplicates();
         settings.setValue("hiddenFolderTracks", hiddenTracks);
         settings.setValue("listFormat", listFormat.pattern());
+        settings.setValue("ytdlpAutoUpdate", ytdlp.config().autoUpdate);
+        settings.setValue("ytdlpCookies", ytdlp.config().cookiesBrowser);
+        settings.setValue("ytdlpExtraArgs", ytdlp.config().extraArgs);
         settings.setValue("visualEngine", visualizerSettings.engine);
         settings.setValue("visualEngineVersion", 1);
         settings.setValue("visualEffect", visualizerSettings.effect);
@@ -7873,13 +8935,24 @@ class Hippo : public Window {
             return kept;
         }();
         settings.setValue("remoteOrigins", origins);
+        // Keep metadata for rows still visible in the search view/history even
+        // though only queue/favourite entries are persisted across restarts.
+        QSet<QString> retainedPlaylistPaths = playlistPaths;
+        if (!playing.isEmpty())
+            retainedPlaylistPaths.insert(playing);
+        for (const auto &entry : std::as_const(results))
+            retainedPlaylistPaths.insert(entry);
+        for (const auto &snapshot : std::as_const(searchHistory))
+            for (const auto &entry : snapshot.results)
+                retainedPlaylistPaths.insert(entry);
         QVariantMap playlistMeta;
         QHash<QString, TrackMeta> keptPlaylistMeta;
         for (auto it = playlistMetadata.constBegin(); it != playlistMetadata.constEnd(); ++it) {
-            if (!playlistPaths.contains(it.key()))
+            if (!retainedPlaylistPaths.contains(it.key()))
                 continue;
             keptPlaylistMeta.insert(it.key(), it.value());
-            playlistMeta.insert(it.key(), metadataFields(it.value()));
+            if (playlistPaths.contains(it.key()))
+                playlistMeta.insert(it.key(), metadataFields(it.value()));
         }
         playlistMetadata = keptPlaylistMeta;
         settings.setValue("playlistMetadata", playlistMeta);
@@ -8372,8 +9445,11 @@ class Hippo : public Window {
             break;
         case Qt::Key_G:
             if (ctrl) {
+                const QStringList youtube = youtubeUrlsInRows(actionRows());
                 if (list().value(selected).startsWith(Modland::base))
                     saveModule();
+                else if (!youtube.isEmpty())
+                    downloadYoutubeUrls(youtube);
                 else
                     saveArchiveUrls(archiveUrlsInRows(actionRows()));
             }
