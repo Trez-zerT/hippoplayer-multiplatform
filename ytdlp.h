@@ -42,7 +42,6 @@ struct YouTubeResult {
 // QProcess argument lists (never a shell); network downloads verify SHA-256
 // sums from the same GitHub release before replacing a binary.
 class YtDlp : public QObject {
-    Q_OBJECT
   public:
     struct Config {
         QString extraArgs;
@@ -87,9 +86,6 @@ class YtDlp : public QObject {
     void download(const QString &url, const QString &destDir,
                   std::function<void(bool, const QString &)> done,
                   std::function<void(const QString &)> progress = {});
-
-  signals:
-    void statusChanged(const QString &status);
 
   private:
     struct ReleaseAsset {

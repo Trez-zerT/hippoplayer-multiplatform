@@ -240,7 +240,6 @@ void YtDlp::setStatus(const QString &status) {
     if (statusText == status)
         return;
     statusText = status;
-    emit statusChanged(status);
 }
 
 void YtDlp::cancel() {
