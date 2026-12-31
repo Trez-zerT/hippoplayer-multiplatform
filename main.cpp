@@ -8618,7 +8618,7 @@ class Hippo : public Window {
             toggleListBox();
         dimensions(264, titleHeight + 126, z);
         info.dimensions(264, 100, z);
-        prefs.dimensions(264, prefsPageY + 141, z);
+        prefs.dimensions(264, prefsPageY + 164, z);
         for (int i = 0; i < 4; i++)
             scopes[i].dimensions(i == 2 ? 360 : 264, 96, z);
     }
@@ -8952,11 +8952,11 @@ class Hippo : public Window {
             text(p, 9, y0 + 106, ytdlp.status().left(30));
         }
 
-        prefs.gadget(p, {9, y0 + 119, 120, 14}, "Save", "Save settings", [this](bool) {
+        prefs.gadget(p, {9, y0 + 145, 120, 14}, "Save", "Save settings", [this](bool) {
             save();
             hideWindow(prefs);
         });
-        prefs.gadget(p, {132, y0 + 119, 123, 14}, "Close", "Close preferences",
+        prefs.gadget(p, {132, y0 + 145, 123, 14}, "Close", "Close preferences",
                      [this](bool) { hideWindow(prefs); });
     }
     void url() {
