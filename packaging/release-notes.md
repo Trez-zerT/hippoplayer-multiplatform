@@ -1,7 +1,7 @@
 ## What's new in 1.1.9
 
 - **Improved playlist sorting** using the track, disc, album, artist and year tags embedded in music files. Folder imports now default to album, disc and track order, so tracks from different albums in one folder no longer mix together by filename. The **Sort by** menu adds album year, artist, folder date and file date choices, both directions; folder dividers no longer block sorting, and rows show the chosen order immediately.
-- **Multi-disc releases** are separated into **Disc 1**, **Disc 2**, … headings and keep each disc's tracks in the correct order, including flat box-set folders such as *The Overmuch Box*. Album and disc dividers use the folder divider colour, omit a redundant album heading that matches the folder name, and disappear when another sort breaks the album grouping before returning when you sort by album again.
+- **Multi-disc releases** are separated into **Disc 1**, **Disc 2**, … headings and keep each disc's tracks in the correct order, including flat box-set folders. Album and disc dividers use the folder divider colour, omit a redundant album heading that matches the folder name, and disappear when another sort breaks the album grouping before returning when you sort by album again.
 
 ## What's new in 1.1.8
 
