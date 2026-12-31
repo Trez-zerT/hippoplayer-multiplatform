@@ -27,7 +27,7 @@ Play MOD, XM, S3M, IT, Oktalyzer, OctaMED, C64 Sidplayer, DefleMask DMF, FamiTra
 - **Scrobbling:** optionally send Now Playing updates and listens to ListenBrainz or a compatible API server from **Preferences → Scrobble**.
 - **Retro visualizers:** the built-in Amiga-style full-screen engine renders Copper Bars, Vertical Bars, Plasma, Checker Floor, Rotozoomer and Starfield, plus the seasonal Snowscape in December. Effects react to bass, midrange and treble, with five curated palettes and a regenerable **Random** palette.
 - **projectM visualizers:** bundled projectM 4 with the classic MilkDrop preset and texture packs, selectable/random preset cycling and automatic fallback to the built-in visualizer. Press **T** or **A** to show the playing track, **I** for the effect/preset name and **X** to toggle automatic cycling.
-- **Playlist tools:** multi-selection, drag reordering, folder dividers, favourites, smart sorting and configurable row formatting with `{title}`, `{artist}`, `{album}`, `{filename}`, `{ext}` and `{folder}` fields.
+- **Playlist tools:** multi-selection, drag reordering, non-blocking folder dividers, album/disc dividers, disc/track-order defaults inside folders, favourites, multi-key sorting (filename, folder, album, album year, artist, modified time, both directions) and configurable row formatting with `{title}`, `{artist}`, `{album}`, `{track}`, `{disc}`, `{year}`, `{filename}`, `{ext}` and `{folder}` fields.
 
 ## Documentation
 

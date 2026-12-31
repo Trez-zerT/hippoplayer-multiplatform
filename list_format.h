@@ -16,7 +16,8 @@ class ListFormat {
   public:
     static QString standard() { return QStringLiteral("{title} [{artist}]"); }
     static QStringList fields() {
-        return {"{title}", "{artist}", "{album}", "{filename}", "{ext}", "{folder}"};
+        return {"{title}", "{artist}", "{album}", "{filename}", "{ext}",
+                "{folder}", "{track}", "{disc}", "{year}"};
     }
     explicit ListFormat(QString value = {}) {
         format = value.trimmed().left(256);
@@ -66,6 +67,9 @@ class ListFormat {
                     value.clear();
                 break;
             }
+            case 6: value = m.track > 0 ? QString::number(m.track) : QString{}; break;
+            case 7: value = m.disc > 0 ? QString::number(m.disc) : QString{}; break;
+            case 8: value = m.year > 0 ? QString::number(m.year) : QString{}; break;
             }
             value = value.trimmed();
             if (part.field >= 0 && value.isEmpty()) {

@@ -32,6 +32,39 @@ static void assignIfEmpty(QString &target, const QString &value) {
         target = cleaned;
 }
 
+static int parsePositiveNumber(const QString &value) {
+    const QString cleaned = value.trimmed();
+    qsizetype i = 0;
+    while (i < cleaned.size() && cleaned.at(i).isSpace())
+        ++i;
+    qsizetype j = i;
+    while (j < cleaned.size() && cleaned.at(j).isDigit())
+        ++j;
+    if (j == i)
+        return 0;
+    bool ok = false;
+    const int number = cleaned.mid(i, j - i).toInt(&ok);
+    return ok && number > 0 ? number : 0;
+}
+
+static int parseYear(const QString &value) {
+    const QString cleaned = value.trimmed();
+    for (qsizetype i = 0; i + 3 < cleaned.size(); ++i) {
+        if (!cleaned.at(i).isDigit())
+            continue;
+        bool ok = false;
+        const int number = cleaned.mid(i, 4).toInt(&ok);
+        if (ok && number >= 1000 && number <= 2999)
+            return number;
+    }
+    return 0;
+}
+
+static void assignIfZero(int &target, int value) {
+    if (target == 0 && value > 0)
+        target = value;
+}
+
 static QString decodeId3Text(const QByteArray &frame, int version) {
     if (frame.isEmpty())
         return {};
@@ -112,6 +145,12 @@ static void readId3v2(QFile &file, TrackMeta &meta) {
                 assignIfEmpty(meta.artist, decodeId3Text(payload, version));
             else if (id == "TALB")
                 assignIfEmpty(meta.album, decodeId3Text(payload, version));
+            else if (id == "TRCK")
+                assignIfZero(meta.track, parsePositiveNumber(decodeId3Text(payload, version)));
+            else if (id == "TPOS")
+                assignIfZero(meta.disc, parsePositiveNumber(decodeId3Text(payload, version)));
+            else if (id == "TYER" || id == "TDRC")
+                assignIfZero(meta.year, parseYear(decodeId3Text(payload, version)));
             pos += 10 + frameSize;
         }
     } else if (version == 2) {
@@ -129,6 +168,12 @@ static void readId3v2(QFile &file, TrackMeta &meta) {
                 assignIfEmpty(meta.artist, decodeId3Text(payload, version));
             else if (id == "TAL")
                 assignIfEmpty(meta.album, decodeId3Text(payload, version));
+            else if (id == "TRK")
+                assignIfZero(meta.track, parsePositiveNumber(decodeId3Text(payload, version)));
+            else if (id == "TPA")
+                assignIfZero(meta.disc, parsePositiveNumber(decodeId3Text(payload, version)));
+            else if (id == "TYE")
+                assignIfZero(meta.year, parseYear(decodeId3Text(payload, version)));
             pos += 6 + frameSize;
         }
     }
@@ -150,6 +195,9 @@ static void readId3v1(QFile &file, TrackMeta &meta) {
     assignIfEmpty(meta.title, field(3, 30));
     assignIfEmpty(meta.artist, field(33, 30));
     assignIfEmpty(meta.album, field(63, 30));
+    assignIfZero(meta.year, parseYear(field(93, 4)));
+    if (tag.at(125) == '\0' && static_cast<unsigned char>(tag.at(126)) > 0)
+        assignIfZero(meta.track, static_cast<unsigned char>(tag.at(126)));
 }
 
 static void parseVorbisComments(const QByteArray &data, TrackMeta &meta) {
@@ -186,6 +234,12 @@ static void parseVorbisComments(const QByteArray &data, TrackMeta &meta) {
             assignIfEmpty(meta.artist, value);
         else if (key == "ALBUM")
             assignIfEmpty(meta.album, value);
+        else if (key == "TRACKNUMBER" || key == "TRACK")
+            assignIfZero(meta.track, parsePositiveNumber(value));
+        else if (key == "DISCNUMBER" || key == "DISC")
+            assignIfZero(meta.disc, parsePositiveNumber(value));
+        else if (key == "DATE" || key == "YEAR")
+            assignIfZero(meta.year, parseYear(value));
     }
 }
 
@@ -298,6 +352,44 @@ static void readDataAtom(QFile &file, qint64 start, qint64 end, QString &target)
     }
 }
 
+static int readDataNumber(QFile &file, qint64 start, qint64 end) {
+    file.seek(start);
+    while (file.pos() + 8 <= end) {
+        const qint64 pos = file.pos();
+        const QByteArray h = file.read(8);
+        if (h.size() < 8)
+            return 0;
+        quint64 size = qFromBigEndian<quint32>(h.constData());
+        const QByteArray type = h.mid(4, 4);
+        if (size == 1) {
+            const QByteArray ext = file.read(8);
+            if (ext.size() < 8)
+                return 0;
+            size = qFromBigEndian<quint64>(ext.constData());
+        } else if (size == 0) {
+            size = quint64(end - pos);
+        }
+        if (size < 8)
+            return 0;
+        const qint64 body = pos + qint64(size);
+        if (type == "data" && file.pos() + 8 <= end) {
+            const QByteArray header = file.read(8);
+            if (header.size() >= 8) {
+                // The iTunes pair layout is: 2 reserved bytes, number, total.
+                const QByteArray value =
+                    file.read(std::max<qint64>(0, body - file.pos()));
+                if (value.size() >= 4)
+                    return int(qFromBigEndian<quint16>(value.constData() + 2));
+            }
+            return 0;
+        }
+        file.seek(body);
+        if (body <= pos)
+            return 0;
+    }
+    return 0;
+}
+
 static void parseIlst(QFile &file, qint64 start, qint64 end, TrackMeta &meta) {
     file.seek(start);
     while (file.pos() + 8 <= end) {
@@ -325,6 +417,14 @@ static void parseIlst(QFile &file, qint64 start, qint64 end, TrackMeta &meta) {
             readDataAtom(file, bodyStart, bodyEnd, meta.artist);
         else if (type == QByteArray("\xA9" "alb"))
             readDataAtom(file, bodyStart, bodyEnd, meta.album);
+        else if (type == QByteArray("\xA9" "day")) {
+            QString date;
+            readDataAtom(file, bodyStart, bodyEnd, date);
+            assignIfZero(meta.year, parseYear(date));
+        } else if (type == "trkn")
+            assignIfZero(meta.track, readDataNumber(file, bodyStart, bodyEnd));
+        else if (type == "disk")
+            assignIfZero(meta.disc, readDataNumber(file, bodyStart, bodyEnd));
         file.seek(bodyEnd);
     }
 }
@@ -403,6 +503,12 @@ static void readRiffWav(QFile &file, TrackMeta &meta) {
                         assignIfEmpty(meta.artist, readChunkString(subLen));
                     else if (subId == "IPRD")
                         assignIfEmpty(meta.album, readChunkString(subLen));
+                    else if (subId == "ITRK")
+                        assignIfZero(meta.track, parsePositiveNumber(readChunkString(subLen)));
+                    else if (subId == "ICRD")
+                        assignIfZero(meta.year, parseYear(readChunkString(subLen)));
+                    else if (subId == "IPRT")
+                        assignIfZero(meta.track, parsePositiveNumber(readChunkString(subLen)));
                     file.seek(subNext);
                 }
             }

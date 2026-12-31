@@ -56,9 +56,12 @@
 #include <QMessageBox>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCollator>
+#include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFormLayout>
+#include <QGridLayout>
 #include <QLineEdit>
 #include <QLabel>
 #include <QFontMetrics>
@@ -109,7 +112,7 @@
 #endif
 
 #ifndef HIPPO_VERSION
-#define HIPPO_VERSION "1.1.8"
+#define HIPPO_VERSION "1.1.9"
 #endif
 
 const QColor grey("#aaaaaa"), blue("#6688bb"), black("#000000"), white("#ffffff");
@@ -248,7 +251,17 @@ enum class SearchMode {
     YouTubePlaylists,
     YouTubePlaylistTracks
 };
-enum class SortMode { Filename, Folder, Album };
+enum class SortKey {
+    None,
+    Filename,
+    Folder,
+    FolderDate,
+    Album,
+    AlbumYear,
+    Artist,
+    Modified,
+    FolderTrack
+};
 struct RadioTheme {
     QString key, type, id, name, path, url;
     int stations = 0;
@@ -3116,6 +3129,11 @@ class Hippo : public Window {
     QStringList albumMetadataNeeded;
     QSet<QString> albumMetadataInFlight;
     bool albumSortWaiting = false;
+    SortKey pendingSortKey = SortKey::Filename;
+    bool pendingSortDescending = false;
+    SortKey currentSortKey = SortKey::FolderTrack;
+    bool currentSortDescending = false;
+    bool defaultOrderPending = false;
     QHash<QString, TrackMeta> playlistMetadata;
     QHash<QString, TrackMeta> archiveMetadata;
     QSet<QString> archiveRequests;
@@ -3303,7 +3321,8 @@ class Hippo : public Window {
     }
 
     static QString formatSample(const ListFormat &format) {
-        return format.label({"Starlight", "Echo", "Orbit"}, "/Music/Orbit/01.mod", "01.mod");
+        return format.label({"Starlight", "Echo", "Orbit", 4, 1, 2024}, "/Music/Orbit/01.mod",
+                            "01.mod");
     }
     void editListFormat() {
         QDialog dialog(this);
@@ -3312,16 +3331,19 @@ class Hippo : public Window {
         auto *combo = new QComboBox(&dialog);
         combo->setEditable(true);
         combo->addItems({ListFormat::standard(), "{title}", "{artist} - {title}",
-                         "{title} [{artist}] ({album})", "{artist} - {title} ({album})", "{filename}"});
+                         "{title} [{artist}] ({album})", "{artist} - {title} ({album})",
+                         "{track}. {title} [{artist}]", "{filename}"});
         auto *edit = combo->lineEdit();
         edit->setMaxLength(256);
         edit->setText(listFormat.pattern());
         layout->addWidget(combo);
-        auto *fields = new QHBoxLayout;
+        auto *fields = new QGridLayout;
+        int fieldIndex = 0;
         for (const auto &field : ListFormat::fields()) {
             auto *button = new QPushButton(field, &dialog);
             button->setAutoDefault(false);
-            fields->addWidget(button);
+            fields->addWidget(button, fieldIndex / 4, fieldIndex % 4);
+            ++fieldIndex;
             connect(button, &QPushButton::clicked, &dialog, [edit, field] {
                 edit->insert(field);
                 edit->setFocus();
@@ -3360,6 +3382,12 @@ class Hippo : public Window {
                 meta.artist = source.artist;
             if (meta.album.isEmpty())
                 meta.album = source.album;
+            if (meta.track == 0)
+                meta.track = source.track;
+            if (meta.disc == 0)
+                meta.disc = source.disc;
+            if (meta.year == 0)
+                meta.year = source.year;
         };
         if (const auto it = playlistMetadata.constFind(key);
             it != playlistMetadata.constEnd())
@@ -3370,8 +3398,13 @@ class Hippo : public Window {
         if (const auto it = metadataCache.constFind(key);
             it != metadataCache.constEnd())
             fill(*it);
-        if (!audio.streaming)
-            fill({audio.title.trimmed(), audio.artist.trimmed(), audio.album.trimmed()});
+        if (!audio.streaming) {
+            TrackMeta current;
+            current.title = audio.title.trimmed();
+            current.artist = audio.artist.trimmed();
+            current.album = audio.album.trimmed();
+            fill(current);
+        }
         QStringList parts;
         auto add = [&](QString value) {
             value = value.trimmed();
@@ -3406,7 +3439,10 @@ class Hippo : public Window {
         if (audio.file.isEmpty() || audio.file.startsWith(Modland::base) ||
             (audio.file.startsWith("http") && audio.streaming))
             return;
-        TrackMeta current{audio.title.trimmed(), audio.artist.trimmed(), audio.album.trimmed()};
+        TrackMeta current;
+        current.title = audio.title.trimmed();
+        current.artist = audio.artist.trimmed();
+        current.album = audio.album.trimmed();
         if (current.isEmpty())
             return;
         const auto key = (playing.startsWith(Modland::base) || ytdlp.isYoutubeUrl(playing))
@@ -3439,12 +3475,23 @@ class Hippo : public Window {
     }
 
     static QVariantMap metadataFields(const TrackMeta &meta) {
-        return {{"title", meta.title}, {"artist", meta.artist}, {"album", meta.album}};
+        return {{"title", meta.title},
+                {"artist", meta.artist},
+                {"album", meta.album},
+                {"track", meta.track},
+                {"disc", meta.disc},
+                {"year", meta.year}};
     }
 
     static TrackMeta metadataFromFields(const QVariantMap &fields) {
-        return {fields.value("title").toString(), fields.value("artist").toString(),
-                fields.value("album").toString()};
+        TrackMeta meta;
+        meta.title = fields.value("title").toString();
+        meta.artist = fields.value("artist").toString();
+        meta.album = fields.value("album").toString();
+        meta.track = fields.value("track").toInt();
+        meta.disc = fields.value("disc").toInt();
+        meta.year = fields.value("year").toInt();
+        return meta;
     }
 
     void invalidateFileMetadata(const QStringList &paths) {
@@ -3560,10 +3607,19 @@ class Hippo : public Window {
                 } else {
                     metadataRead.insert(path);
                     const auto previous = metadataCache.value(path);
-                    const TrackMeta merged{
-                        tags->title.isEmpty() ? previous.title : tags->title,
-                        tags->artist.isEmpty() ? previous.artist : tags->artist,
-                        tags->album.isEmpty() ? previous.album : tags->album};
+                    TrackMeta merged = previous;
+                    if (!tags->title.isEmpty())
+                        merged.title = tags->title;
+                    if (!tags->artist.isEmpty())
+                        merged.artist = tags->artist;
+                    if (!tags->album.isEmpty())
+                        merged.album = tags->album;
+                    if (tags->track > 0)
+                        merged.track = tags->track;
+                    if (tags->disc > 0)
+                        merged.disc = tags->disc;
+                    if (tags->year > 0)
+                        merged.year = tags->year;
                     if (!(merged == previous)) {
                         metadataCache.insert(path, merged);
                         if (visibleMetadataPath(path) || (folded && playing == path))
@@ -3573,7 +3629,7 @@ class Hippo : public Window {
                 if (albumSortWaiting && albumMetadataNeeded.isEmpty() &&
                     albumMetadataInFlight.isEmpty()) {
                     albumSortWaiting = false;
-                    applySort(SortMode::Album);
+                    applySort(pendingSortKey, pendingSortDescending);
                 }
                 // A worker is free: fill it immediately with the next visible
                 // row, album request, or background track.
@@ -3582,7 +3638,7 @@ class Hippo : public Window {
             watcher->setFuture(QtConcurrent::run([path] { return readTrackMetadata(path); }));
         }
         if (albumCompleted)
-            applySort(SortMode::Album);
+            applySort(pendingSortKey, pendingSortDescending);
     }
     void toggleListBox() {
         const int compactHeight = qCeil((listY() + 3) * scale);
@@ -3677,9 +3733,35 @@ class Hippo : public Window {
         menu.addSeparator();
         add("Reverse order", canMove && list().size() > 1, [this] { reverseList(); });
         add("Randomize order", canMove && list().size() > 1, [this] { randomizeList(); });
-        add("Sort by filename\tS", canMove, [this] { sortList(SortMode::Filename); });
-        add("Sort by folder", canMove, [this] { sortList(SortMode::Folder); });
-        add("Sort by album metadata", canMove, [this] { sortList(SortMode::Album); });
+        QMenu *sortMenu = menu.addMenu("Sort by");
+        auto addSort = [&](const QString &label, SortKey key, bool descending) {
+            auto *item = sortMenu->addAction(label);
+            item->setEnabled(canMove);
+            item->setCheckable(true);
+            item->setChecked(currentSortKey == key && currentSortDescending == descending);
+            connect(item, &QAction::triggered, this, [this, key, descending] {
+                sortList(key, descending);
+            });
+        };
+        addSort("Folder default (album, disc, track)", SortKey::FolderTrack, false);
+        sortMenu->addSeparator();
+        addSort("Filename A to Z\tS", SortKey::Filename, false);
+        addSort("Filename Z to A", SortKey::Filename, true);
+        sortMenu->addSeparator();
+        addSort("Folder name A to Z", SortKey::Folder, false);
+        addSort("Folder name Z to A", SortKey::Folder, true);
+        addSort("Folder newest to oldest", SortKey::FolderDate, true);
+        addSort("Folder oldest to newest", SortKey::FolderDate, false);
+        sortMenu->addSeparator();
+        addSort("Album A to Z (disc and track order)", SortKey::Album, false);
+        addSort("Album Z to A (disc and track order)", SortKey::Album, true);
+        addSort("Album year newest to oldest", SortKey::AlbumYear, true);
+        addSort("Album year oldest to newest", SortKey::AlbumYear, false);
+        addSort("Artist A to Z", SortKey::Artist, false);
+        addSort("Artist Z to A", SortKey::Artist, true);
+        sortMenu->addSeparator();
+        addSort("File modified newest to oldest", SortKey::Modified, true);
+        addSort("File modified oldest to newest", SortKey::Modified, false);
         if (view == 0)
             add("Refresh playlist metadata", hasList, [this] {
                 invalidateFileMetadata(queue);
@@ -3689,9 +3771,39 @@ class Hippo : public Window {
     }
     const QString dividerPrefix = "#HIPPO-DIVIDER:";
     static QString folderDividerPrefix() { return QStringLiteral("#HIPPO-DIVIDER:@folder:"); }
+    static QString albumDividerPrefix() { return QStringLiteral("#HIPPO-DIVIDER:@album:"); }
+    static QString discDividerPrefix() { return QStringLiteral("#HIPPO-DIVIDER:@disc:"); }
+    static QString yearDividerPrefix() { return QStringLiteral("#HIPPO-DIVIDER:@year:"); }
+    static QString artistDividerPrefix() { return QStringLiteral("#HIPPO-DIVIDER:@artist:"); }
     bool divider(const QString &entry) const { return entry.startsWith(dividerPrefix); }
-    static bool automaticDivider(const QString &entry) { return entry.startsWith(folderDividerPrefix()); }
+    static bool folderDivider(const QString &entry) { return entry.startsWith(folderDividerPrefix()); }
+    static bool albumDivider(const QString &entry) { return entry.startsWith(albumDividerPrefix()); }
+    static bool discDivider(const QString &entry) { return entry.startsWith(discDividerPrefix()); }
+    static bool yearDivider(const QString &entry) { return entry.startsWith(yearDividerPrefix()); }
+    static bool artistDivider(const QString &entry) { return entry.startsWith(artistDividerPrefix()); }
+    static bool automaticDivider(const QString &entry) {
+        return folderDivider(entry) || albumDivider(entry) || discDivider(entry) ||
+               yearDivider(entry) || artistDivider(entry);
+    }
     static QString folderDividerPath(const QString &entry) { return entry.mid(folderDividerPrefix().size()); }
+    void pruneRedundantAlbumDividers(QStringList &entries) const {
+        QString folder;
+        for (qsizetype i = 0; i < entries.size(); ++i) {
+            const auto &entry = entries.at(i);
+            if (folderDivider(entry)) {
+                folder = folderDividerPath(entry);
+            } else if (albumDivider(entry)) {
+                const QString album = entry.mid(albumDividerPrefix().size());
+                if (!folder.isEmpty() &&
+                    QFileInfo(folder).fileName().compare(album, Qt::CaseInsensitive) == 0) {
+                    entries.removeAt(i--);
+                    continue;
+                }
+            } else if (divider(entry) && !automaticDivider(entry)) {
+                folder.clear();
+            }
+        }
+    }
     static QString trackFolder(const QString &entry) {
         return QDir::isAbsolutePath(entry) ? QFileInfo(entry).absolutePath() : QString{};
     }
@@ -3702,6 +3814,133 @@ class Hippo : public Window {
             parts.removeFirst();
         return parts.isEmpty() ? path : parts.mid(qMax<qsizetype>(0, parts.size() - depth)).join(" / ");
     }
+    using PlaylistPart = QPair<QString, QStringList>;
+    QSet<QString> collectFolderTracks(const QStringList &entries) const {
+        QSet<QString> tracks = hiddenFolderTracks;
+        bool inFolder = false;
+        for (const auto &entry : entries) {
+            if (folderDivider(entry)) {
+                inFolder = true;
+                continue;
+            }
+            if (!divider(entry)) {
+                if (inFolder)
+                    tracks.insert(entry);
+            } else if (!automaticDivider(entry)) {
+                inFolder = false;
+            }
+        }
+        return tracks;
+    }
+    QList<PlaylistPart> splitManualParts(const QStringList &entries) const {
+        QList<PlaylistPart> parts;
+        PlaylistPart current{QString{}, {}};
+        for (const auto &entry : entries) {
+            if (divider(entry)) {
+                if (automaticDivider(entry))
+                    continue;
+                parts.append(current);
+                current = {entry, {}};
+            } else {
+                current.second << entry;
+            }
+        }
+        parts.append(current);
+        return parts;
+    }
+    QStringList buildOrganizedEntries(const QList<PlaylistPart> &parts,
+                                      const QSet<QString> &folderTracks,
+                                      SortKey dividerKey) const {
+        const bool albumLayout = dividerKey == SortKey::Album || dividerKey == SortKey::AlbumYear ||
+                                 dividerKey == SortKey::FolderTrack;
+        const bool yearLayout = dividerKey == SortKey::AlbumYear || dividerKey == SortKey::Modified;
+        const bool artistLayout = dividerKey == SortKey::Artist;
+        QHash<QString, TrackMeta> metas;
+        QHash<QString, QSet<int>> albumDiscs;
+        for (const auto &part : parts) {
+            for (const auto &track : part.second) {
+                const TrackMeta meta = mergedMetadata(track);
+                metas.insert(track, meta);
+                if (!meta.album.trimmed().isEmpty() && meta.disc > 0)
+                    albumDiscs[meta.album.trimmed().toCaseFolded()].insert(meta.disc);
+            }
+        }
+        QStringList entries;
+        for (const auto &part : parts) {
+            if (!part.first.isEmpty())
+                entries << part.first;
+            QString lastFolder, lastAlbum, lastArtist;
+            int lastDisc = -1;
+            int lastYear = -1;
+            for (const auto &track : part.second) {
+                const TrackMeta meta = metas.value(track);
+                const QString folder = trackFolder(track);
+                const bool hasFolderDivider =
+                    folderDividersShown && folderTracks.contains(track) && !folder.isEmpty();
+                if (hasFolderDivider && folder != lastFolder) {
+                    entries << folderDividerPrefix() + folder;
+                    lastFolder = folder;
+                }
+                if (yearLayout) {
+                    int year = 0;
+                    if (dividerKey == SortKey::AlbumYear) {
+                        year = meta.year;
+                    } else {
+                        const QDateTime modified = QFileInfo(track).lastModified();
+                        if (modified.isValid())
+                            year = modified.date().year();
+                    }
+                    if (year > 0 && year != lastYear) {
+                        entries << yearDividerPrefix() + QString::number(year);
+                        lastYear = year;
+                    } else if (year == 0) {
+                        lastYear = 0;
+                    }
+                }
+                if (artistLayout) {
+                    QString artist = meta.artist.trimmed();
+                    if (artist.isEmpty())
+                        artist = QStringLiteral("Unknown artist");
+                    if (artist != lastArtist) {
+                        entries << artistDividerPrefix() + artist;
+                        lastArtist = artist;
+                        lastAlbum.clear();
+                        lastDisc = -1;
+                    }
+                }
+                if (albumLayout) {
+                    const QString album = meta.album.trimmed();
+                    if (!album.isEmpty()) {
+                        if (album != lastAlbum) {
+                            lastAlbum = album;
+                            lastDisc = -1;
+                            const QString folderLabel =
+                                hasFolderDivider
+                                    ? folderDividerLabel(folder, qMax(1, folderDividerDepth))
+                                    : QString{};
+                            const QString folderName = QFileInfo(folder).fileName();
+                            if (folderLabel.isEmpty() ||
+                                (album.compare(folderLabel, Qt::CaseInsensitive) != 0 &&
+                                 album.compare(folderName, Qt::CaseInsensitive) != 0))
+                                entries << albumDividerPrefix() + album;
+                        }
+                        const int discCount =
+                            albumDiscs.value(album.toCaseFolded()).size();
+                        if (meta.disc > 0 && discCount > 1 && meta.disc != lastDisc) {
+                            entries << discDividerPrefix() +
+                                           QString("Disc %1").arg(meta.disc);
+                            lastDisc = meta.disc;
+                        }
+                    } else {
+                        lastAlbum.clear();
+                        lastDisc = -1;
+                    }
+                }
+                entries << track;
+            }
+        }
+        return entries;
+    }
     void applyFolderDividerVisibility(QList<int> *previousRows = nullptr) {
         const bool show = folderDividerDepth > 0;
         if (show == folderDividersShown || scanCount != 0)
@@ -3711,23 +3950,51 @@ class Hippo : public Window {
         QList<int> rowMap;
         entries.reserve(queue.size());
         rowMap.reserve(queue.size());
-        QString folder;
-        for (const auto &entry : std::as_const(queue)) {
-            if (!show && automaticDivider(entry)) {
-                folder = folderDividerPath(entry);
+        QString folder, pendingFolder;
+        for (qsizetype i = 0; i < queue.size(); ++i) {
+            const auto &entry = queue.at(i);
+            if (folderDivider(entry)) {
+                if (!show)
+                    pendingFolder = folderDividerPath(entry);
                 rowMap << -1;
                 continue;
             }
             if (!show) {
-                if (!folder.isEmpty() && trackFolder(entry) == folder)
-                    hiddenFolderTracks.insert(entry);
-                else
-                    folder.clear();
-            } else {
-                const QString next = hiddenFolderTracks.contains(entry) ? trackFolder(entry) : QString{};
+                if (!divider(entry)) {
+                    if (!pendingFolder.isEmpty()) {
+                        if (trackFolder(entry) == pendingFolder)
+                            hiddenFolderTracks.insert(entry);
+                        pendingFolder.clear();
+                    }
+                } else if (!automaticDivider(entry)) {
+                    pendingFolder.clear();
+                }
+                rowMap << int(entries.size());
+                entries << entry;
+                continue;
+            }
+            if (!divider(entry)) {
+                const QString next =
+                    hiddenFolderTracks.contains(entry) ? trackFolder(entry) : QString{};
                 if (!next.isEmpty() && next != folder)
                     entries << folderDividerPrefix() + next;
                 folder = next;
+            } else if (automaticDivider(entry)) {
+                // Keep a folder heading ahead of album/disc/year headings.
+                qsizetype k = i + 1;
+                while (k < queue.size() && divider(queue.at(k)) && automaticDivider(queue.at(k)))
+                    ++k;
+                if (k < queue.size() && !divider(queue.at(k))) {
+                    const QString next = hiddenFolderTracks.contains(queue.at(k))
+                                             ? trackFolder(queue.at(k))
+                                             : QString{};
+                    if (!next.isEmpty() && next != folder) {
+                        entries << folderDividerPrefix() + next;
+                        folder = next;
+                    }
+                }
+            } else {
+                folder.clear();
             }
             rowMap << int(entries.size());
             entries << entry;
@@ -3849,8 +4116,12 @@ class Hippo : public Window {
         return dividerPrefixForColor(color) + label;
     }
     int dividerColor(const QString &entry) const {
-        if (automaticDivider(entry))
+        if (folderDivider(entry) || albumDivider(entry) || discDivider(entry))
             return folderDividerColor;
+        if (artistDivider(entry))
+            return 1;
+        if (yearDivider(entry))
+            return 2;
         if (!divider(entry))
             return 0;
         const QString rest = entry.mid(dividerPrefix.size());
@@ -3869,8 +4140,16 @@ class Hippo : public Window {
         return 0;
     }
     QString dividerLabel(const QString &entry) const {
-        if (automaticDivider(entry))
+        if (folderDivider(entry))
             return folderDividerLabel(folderDividerPath(entry), qMax(1, folderDividerDepth));
+        if (albumDivider(entry))
+            return entry.mid(albumDividerPrefix().size());
+        if (discDivider(entry))
+            return entry.mid(discDividerPrefix().size());
+        if (yearDivider(entry))
+            return entry.mid(yearDividerPrefix().size());
+        if (artistDivider(entry))
+            return entry.mid(artistDividerPrefix().size());
         if (!divider(entry))
             return entry;
         const QString rest = entry.mid(dividerPrefix.size());
@@ -4021,6 +4300,7 @@ class Hippo : public Window {
         toggleRow(selected);
     }
     void browse(QString path) {
+        registerHvscRoot(path);
         directory = QDir(path).absolutePath();
         browser.clear();
         QDir dir(directory);
@@ -4232,6 +4512,20 @@ class Hippo : public Window {
                 unique.append(source);
             } else if (unique[it.value()].origin.isEmpty() && !source.origin.isEmpty()) {
                 unique[it.value()].origin = source.origin;
+            }
+        }
+        if (unique.size() == 1 && unique.first().origin.isEmpty() &&
+            QFileInfo(unique.first().source).isDir()) {
+            const QString root = validHvscRoot(unique.first().source);
+            if (!root.isEmpty()) {
+                registerHvscRoot(root);
+                if (replace) {
+                    cancelScans();
+                    clearQueue();
+                }
+                resetSearchView();
+                openHvscDirectory(hvscRoot, false);
+                return;
             }
         }
         if (replace)
@@ -4484,6 +4778,7 @@ class Hippo : public Window {
         reader->start();
     }
     void moveRows(const QList<int> &rowsIn, int insertAt, int cursorInBlock = 0) {
+        defaultOrderPending = false;
         auto &entries = list();
         QList<int> rows;
         for (int i : rowsIn)
@@ -4521,6 +4816,7 @@ class Hippo : public Window {
     void nudgeSelection(int delta) {
         if (view == 2 || list().isEmpty())
             return;
+        defaultOrderPending = false;
         auto rows = actionRows();
         if (rows.isEmpty())
             return;
@@ -4563,6 +4859,7 @@ class Hippo : public Window {
         update();
     }
     void deleteSelection() {
+        defaultOrderPending = false;
         auto &entries = list();
         QList<int> rows = actionRows();
         if (view == 3) {
@@ -4618,6 +4915,7 @@ class Hippo : public Window {
     void clearQueue() {
         cancelScans();
         stop();
+        defaultOrderPending = false;
         queue.clear();
         hiddenFolderTracks.clear();
         selection.clear();
@@ -4634,6 +4932,12 @@ class Hippo : public Window {
                 meta.artist = source.artist;
             if (meta.album.isEmpty())
                 meta.album = source.album;
+            if (meta.track == 0)
+                meta.track = source.track;
+            if (meta.disc == 0)
+                meta.disc = source.disc;
+            if (meta.year == 0)
+                meta.year = source.year;
         };
         if (const auto it = playlistMetadata.constFind(entry);
             it != playlistMetadata.constEnd())
@@ -4645,45 +4949,157 @@ class Hippo : public Window {
             fill(*it);
         return meta;
     }
-    void applySort(SortMode mode) {
+    void applySort(SortKey key, bool descending) {
         if (view == 2 || list().isEmpty())
             return;
         auto &entries = list();
         const QString cursorPath = entries.value(selected);
+        QStringList selectedPaths;
+        for (int row : selection)
+            if (row >= 0 && row < entries.size())
+                selectedPaths << entries.at(row);
+        QList<PlaylistPart> parts = splitManualParts(entries);
+        const QSet<QString> folderTracks = collectFolderTracks(entries);
+        QHash<QString, TrackMeta> metas;
+        QHash<QString, qint64> mtimes, folderTimes;
+        for (const auto &part : parts) {
+            for (const auto &track : part.second) {
+                const TrackMeta meta = mergedMetadata(track);
+                metas.insert(track, meta);
+                const qint64 modified = QFileInfo(track).lastModified().toMSecsSinceEpoch();
+                mtimes.insert(track, modified);
+                const QString folder = folderKey(track);
+                auto it = folderTimes.find(folder);
+                if (it == folderTimes.end())
+                    folderTimes.insert(folder, modified);
+                else if (modified > it.value())
+                    it.value() = modified;
+            }
+        }
+        auto compareText = [&](const QString &a, const QString &b, bool reverse) {
+            const int order = a.compare(b, Qt::CaseInsensitive);
+            if (order == 0)
+                return 0;
+            return (order < 0) != reverse ? -1 : 1;
+        };
+        auto compareTrack = [](int a, int b) {
+            if (a == b)
+                return 0;
+            if (a == 0)
+                return 1;
+            if (b == 0)
+                return -1;
+            return a < b ? -1 : 1;
+        };
         std::function<bool(const QString &, const QString &)> less;
-        if (mode == SortMode::Folder) {
-            less = byFolderThenName;
-        } else if (mode == SortMode::Album) {
-            less = [this](const QString &a, const QString &b) {
-                const TrackMeta ma = mergedMetadata(a), mb = mergedMetadata(b);
-                const QString aa = ma.album.trimmed().isEmpty() ? folderKey(a)
-                                                                 : ma.album.trimmed();
-                const QString ab = mb.album.trimmed().isEmpty() ? folderKey(b)
-                                                                 : mb.album.trimmed();
-                int order = aa.compare(ab, Qt::CaseInsensitive);
-                if (order != 0)
-                    return order < 0;
-                order = ma.artist.trimmed().compare(mb.artist.trimmed(), Qt::CaseInsensitive);
+        if (key == SortKey::Folder) {
+            less = [&](const QString &a, const QString &b) {
+                const int order =
+                    compareText(folderKey(a), folderKey(b), descending);
                 if (order != 0)
                     return order < 0;
                 return byName(a, b);
             };
+        } else if (key == SortKey::FolderDate) {
+            less = [&](const QString &a, const QString &b) {
+                const qint64 ta = folderTimes.value(folderKey(a));
+                const qint64 tb = folderTimes.value(folderKey(b));
+                if (ta != tb)
+                    return descending ? ta > tb : ta < tb;
+                const int order =
+                    compareText(folderKey(a), folderKey(b), false);
+                if (order != 0)
+                    return order < 0;
+                return byName(a, b);
+            };
+        } else if (key == SortKey::FolderTrack) {
+            less = [&](const QString &a, const QString &b) {
+                int order = compareText(folderKey(a), folderKey(b), false);
+                if (order != 0)
+                    return order < 0;
+                const TrackMeta ma = metas.value(a), mb = metas.value(b);
+                const QString aa =
+                    ma.album.trimmed().isEmpty() ? folderKey(a) : ma.album.trimmed();
+                const QString ab =
+                    mb.album.trimmed().isEmpty() ? folderKey(b) : mb.album.trimmed();
+                order = compareText(aa, ab, false);
+                if (order != 0)
+                    return order < 0;
+                if (ma.disc != mb.disc)
+                    return ma.disc < mb.disc;
+                order = compareTrack(ma.track, mb.track);
+                if (order != 0)
+                    return order < 0;
+                return byName(a, b);
+            };
+        } else if (key == SortKey::Album || key == SortKey::AlbumYear ||
+                   key == SortKey::Artist) {
+            less = [&, key, descending](const QString &a, const QString &b) {
+                const TrackMeta ma = metas.value(a), mb = metas.value(b);
+                const QString aa =
+                    ma.album.trimmed().isEmpty() ? folderKey(a) : ma.album.trimmed();
+                const QString ab =
+                    mb.album.trimmed().isEmpty() ? folderKey(b) : mb.album.trimmed();
+                int order = 0;
+                if (key == SortKey::Artist) {
+                    order = compareText(ma.artist.trimmed(), mb.artist.trimmed(), descending);
+                    if (order != 0)
+                        return order < 0;
+                }
+                if (key == SortKey::AlbumYear) {
+                    const int ya = ma.year, yb = mb.year;
+                    if (ya != yb) {
+                        if (ya == 0)
+                            return false;
+                        if (yb == 0)
+                            return true;
+                        return descending ? ya > yb : ya < yb;
+                    }
+                }
+                if (key != SortKey::Artist) {
+                    order = compareText(aa, ab, descending);
+                    if (order != 0)
+                        return order < 0;
+                } else {
+                    order = compareText(aa, ab, false);
+                    if (order != 0)
+                        return order < 0;
+                }
+                if (ma.disc != mb.disc)
+                    return ma.disc < mb.disc;
+                order = compareTrack(ma.track, mb.track);
+                if (order != 0)
+                    return order < 0;
+                return byName(a, b);
+            };
+        } else if (key == SortKey::Modified) {
+            less = [&, descending](const QString &a, const QString &b) {
+                const qint64 ta = mtimes.value(a), tb = mtimes.value(b);
+                if (ta != tb)
+                    return descending ? ta > tb : ta < tb;
+                return byName(a, b);
+            };
         } else {
-            less = byName;
+            less = [&, descending](const QString &a, const QString &b) {
+                return descending ? byName(b, a) : byName(a, b);
+            };
         }
-        int first = 0;
-        for (int j = 0; j <= entries.size(); ++j) {
-            if (j < entries.size() && !divider(entries[j]))
-                continue;
-            std::sort(entries.begin() + first, entries.begin() + j, less);
-            first = j + 1;
-        }
+        for (auto &part : parts)
+            std::sort(part.second.begin(), part.second.end(), less);
+        QStringList result = buildOrganizedEntries(parts, folderTracks, key);
+        entries = result;
         markedRows.clear();
-        int cursor = entries.indexOf(cursorPath);
+        int cursor = cursorPath.isEmpty() ? -1 : entries.indexOf(cursorPath);
         if (cursor < 0)
-            cursor = qBound(0, selected, int(entries.size()) - 1);
+            cursor = qBound(0, selected, std::max(0, int(entries.size()) - 1));
         selection.clear();
-        selection.insert(cursor);
+        for (const auto &path : selectedPaths) {
+            const int row = entries.indexOf(path);
+            if (row >= 0)
+                selection.insert(row);
+        }
+        if (selection.isEmpty() && !entries.isEmpty())
+            selection.insert(cursor);
         selected = selectionAnchor = cursor;
         ensureCursorVisible();
         update();
@@ -4693,76 +5109,121 @@ class Hippo : public Window {
         albumMetadataInFlight.clear();
         albumSortWaiting = false;
     }
-    void sortList(SortMode mode = SortMode::Filename) {
+    static bool tagSort(SortKey key) {
+        return key == SortKey::Album || key == SortKey::AlbumYear || key == SortKey::Artist ||
+               key == SortKey::FolderTrack;
+    }
+    void maybeApplyDefaultOrder() {
+        if (!defaultOrderPending)
+            return;
+        if (view != 0 || scanCount != 0 || metadataFetching || !metadataInFlight.isEmpty() ||
+            !albumMetadataNeeded.isEmpty() || albumSortWaiting)
+            return;
+        if (std::any_of(queue.begin(), queue.end(),
+                        [this](const QString &entry) { return needsMetadata(entry); }))
+            return;
+        if (queue.isEmpty()) {
+            defaultOrderPending = false;
+            return;
+        }
+        defaultOrderPending = false;
+        currentSortKey = SortKey::FolderTrack;
+        currentSortDescending = false;
+        applySort(SortKey::FolderTrack, false);
+    }
+    void sortList(SortKey key = SortKey::Filename, bool descending = false) {
         if (view == 2 || list().isEmpty())
             return;
+        defaultOrderPending = false;
+        currentSortKey = key;
+        currentSortDescending = descending;
         cancelAlbumSort();
-        if (mode != SortMode::Album) {
-            applySort(mode);
+        if (!tagSort(key)) {
+            applySort(key, descending);
             return;
         }
         QSet<QString> seen;
-        for (const auto &entry : list())
-            if (needsMetadata(entry) && !seen.contains(entry) && mergedMetadata(entry).album.isEmpty()) {
-                seen.insert(entry);
+        for (const auto &entry : list()) {
+            if (!QDir::isAbsolutePath(entry) || seen.contains(entry) ||
+                metadataRead.contains(entry) || metadataUnavailable.contains(entry) ||
+                metadataResolving.contains(entry))
+                continue;
+            seen.insert(entry);
+            if (metadataInFlight.contains(entry))
+                albumMetadataInFlight.insert(entry);
+            else
                 albumMetadataNeeded << entry;
-            }
+        }
         if (albumMetadataNeeded.isEmpty()) {
-            applySort(SortMode::Album);
+            applySort(key, descending);
             return;
         }
+        pendingSortKey = key;
+        pendingSortDescending = descending;
         albumSortWaiting = true;
         metadataFetching = true;
         requestMetadata();
         update();
     }
+    void applyTrackOrder(const QList<PlaylistPart> &parts, const QSet<QString> &folderTracks,
+                         const QString &cursorPath, const QStringList &selectedPaths) {
+        auto &entries = list();
+        entries = buildOrganizedEntries(parts, folderTracks, SortKey::None);
+        markedRows.clear();
+        int cursor = cursorPath.isEmpty() ? -1 : entries.indexOf(cursorPath);
+        if (cursor < 0)
+            cursor = qBound(0, selected, std::max(0, int(entries.size()) - 1));
+        selection.clear();
+        for (const auto &path : selectedPaths) {
+            const int row = entries.indexOf(path);
+            if (row >= 0)
+                selection.insert(row);
+        }
+        if (selection.isEmpty() && !entries.isEmpty())
+            selection.insert(cursor);
+        selected = selectionAnchor = cursor;
+        ensureCursorVisible();
+        update();
+    }
     void reverseList() {
         if (view == 2 || list().isEmpty())
             return;
+        defaultOrderPending = false;
         auto &entries = list();
-        const int n = entries.size();
-        std::reverse(entries.begin(), entries.end());
-        QSet<int> reversedSelection;
-        for (int i : selection)
-            if (i >= 0 && i < n)
-                reversedSelection.insert(n - 1 - i);
-        selection = reversedSelection;
-        selected = qBound(0, n - 1 - selected, n - 1);
-        selectionAnchor = qBound(0, n - 1 - selectionAnchor, n - 1);
-        markedRows.clear();
-        ensureCursorVisible();
-        update();
+        const QString cursorPath = entries.value(selected);
+        QStringList selectedPaths;
+        for (int row : selection)
+            if (row >= 0 && row < entries.size())
+                selectedPaths << entries.at(row);
+        const QSet<QString> folderTracks = collectFolderTracks(entries);
+        QList<PlaylistPart> parts = splitManualParts(entries);
+        for (auto &part : parts)
+            std::reverse(part.second.begin(), part.second.end());
+        applyTrackOrder(parts, folderTracks, cursorPath, selectedPaths);
     }
     void randomizeList() {
         if (view == 2 || list().isEmpty())
             return;
+        defaultOrderPending = false;
         auto &entries = list();
-        const int n = entries.size();
-        std::vector<int> order(n);
-        for (int i = 0; i < n; ++i)
-            order[i] = i;
-        for (int i = n - 1; i > 0; --i)
-            std::swap(order[i], order[QRandomGenerator::global()->bounded(i + 1)]);
-        const QStringList old = entries;
-        for (int i = 0; i < n; ++i)
-            entries[i] = old.at(order[i]);
-        std::vector<int> inverse(n);
-        for (int i = 0; i < n; ++i)
-            inverse[order[i]] = i;
-        QSet<int> newSelection;
-        for (int i : selection)
-            if (i >= 0 && i < n)
-                newSelection.insert(inverse[i]);
-        selection = newSelection;
-        selected = qBound(0, inverse[qBound(0, selected, n - 1)], n - 1);
-        selectionAnchor = qBound(0, inverse[qBound(0, selectionAnchor, n - 1)], n - 1);
-        markedRows.clear();
-        ensureCursorVisible();
-        update();
+        const QString cursorPath = entries.value(selected);
+        QStringList selectedPaths;
+        for (int row : selection)
+            if (row >= 0 && row < entries.size())
+                selectedPaths << entries.at(row);
+        const QSet<QString> folderTracks = collectFolderTracks(entries);
+        QList<PlaylistPart> parts = splitManualParts(entries);
+        for (auto &part : parts) {
+            for (qsizetype i = part.second.size() - 1; i > 0; --i)
+                std::swap(part.second[i],
+                          part.second[QRandomGenerator::global()->bounded(int(i + 1))]);
+        }
+        applyTrackOrder(parts, folderTracks, cursorPath, selectedPaths);
     }
     void removeDuplicates() {
         if (view == 2 || list().isEmpty())
             return;
+        defaultOrderPending = false;
         auto &entries = list();
         const int oldCount = entries.size();
         QSet<QString> seen;
@@ -6224,21 +6685,32 @@ class Hippo : public Window {
             return dir.absolutePath();
         return {};
     }
+    bool registerHvscRoot(const QString &path) {
+        const QString root = validHvscRoot(path);
+        if (root.isEmpty())
+            return false;
+        if (hvscRoot != root) {
+            hvscRoot = root;
+            hvscSongLengths.clear();
+            hvscLengthsLoaded = false;
+            hvscStil.clear();
+            hvscStilLoaded = false;
+        }
+        settings.setValue("hvscRoot", hvscRoot);
+        settings.sync();
+        return true;
+    }
     bool ensureHvscRoot() {
-        hvscRoot = validHvscRoot(hvscRoot);
-        if (!hvscRoot.isEmpty())
+        if (registerHvscRoot(hvscRoot))
             return true;
         const QString picked = QFileDialog::getExistingDirectory(
             this, "Locate HVSC folder (HVSC or C64Music)", directory);
         if (picked.isEmpty())
             return false;
-        hvscRoot = validHvscRoot(picked);
-        if (hvscRoot.isEmpty()) {
+        if (!registerHvscRoot(picked)) {
             QMessageBox::warning(this, "HVSC", "That folder does not look like an HVSC collection.");
             return false;
         }
-        settings.setValue("hvscRoot", hvscRoot);
-        settings.sync();
         return true;
     }
     void loadHvscSongLengths() {
@@ -6296,13 +6768,13 @@ class Hippo : public Window {
         }
         if (recordHistory)
             pushSearchHistory();
-        setSearchResults(items, SearchMode::Hvsc,
-                         "HVSC: " + QDir(hvscRoot).relativeFilePath(path));
+        const QString relative = QDir(hvscRoot).relativeFilePath(path);
+        const QString label =
+            relative.isEmpty() || relative == "." ? QFileInfo(hvscRoot).fileName() : relative;
+        setSearchResults(items, SearchMode::Hvsc, "HVSC: " + label);
     }
     void openHvscRoot() {
-        pushSearchHistory();
-        setSearchResults({"hvsc-cat:composers", "hvsc-cat:games", "hvsc-cat:demos"},
-                         SearchMode::Hvsc, "HVSC: choose a category or search by name");
+        openHvscDirectory(hvscRoot, false);
     }
     void searchHvsc(const QString &query) {
         resetSearchView();
@@ -6500,7 +6972,13 @@ class Hippo : public Window {
         return exts.contains(ext) || isModule(f);
     }
     static bool byName(const QString &a, const QString &b) {
-        const int order = nameOf(a).compare(nameOf(b), Qt::CaseInsensitive);
+        static const QCollator collator = [] {
+            QCollator c;
+            c.setNumericMode(true);
+            c.setCaseSensitivity(Qt::CaseInsensitive);
+            return c;
+        }();
+        const int order = collator.compare(nameOf(a), nameOf(b));
         return order == 0 ? a < b : order < 0;
     }
     static QString folderKey(const QString &entry) {
@@ -6669,7 +7147,7 @@ class Hippo : public Window {
             visit(QDir(rootPath));
         };
         auto appendDivider = [&](const QString &entry) {
-            if (!folderDividersShown && automaticDivider(entry))
+            if (!folderDividersShown && folderDivider(entry))
                 importedFolder = folderDividerPath(entry);
             else {
                 items << entry;
@@ -6797,6 +7275,10 @@ class Hippo : public Window {
     void insertPlaylistItems(QStringList items, const QHash<QString, TrackMeta> &imported,
                              const QSet<QString> &importedFolderTracks, bool replace, bool start,
                              bool insert, int insertAt, bool preserveView) {
+        const bool folderGrouped =
+            !importedFolderTracks.isEmpty() ||
+            std::any_of(items.begin(), items.end(),
+                        [](const QString &item) { return folderDivider(item); });
         QString preservedCursor;
         QString preservedTop;
         QStringList preservedSelection;
@@ -6876,6 +7358,9 @@ class Hippo : public Window {
                 return item.startsWith("http://") || item.startsWith("https://");
             }))
             requestArchiveMetadata();
+        if (folderGrouped)
+            defaultOrderPending = true;
+        maybeApplyDefaultOrder();
     }
     QStringList pickPaths(const QString &caption, const QStringList &filters = {}) {
         QString viewedDirectory;
@@ -8585,6 +9070,13 @@ class Hippo : public Window {
             settings.value("modlandFormats", int(Modland::AllFormats)).toInt() & Modland::AllFormats;
         folderDividerColor = qBound(0, settings.value("folderDividerColor", 0).toInt(), 3);
         folderDividerDepth = qBound(0, settings.value("folderDividerDepth", 2).toInt(), 3);
+        int savedSortKey = settings.value("sortKey", int(SortKey::FolderTrack)).toInt();
+        if (settings.value("sortVersion", 0).toInt() < 1 &&
+            savedSortKey == int(SortKey::Filename))
+            savedSortKey = int(SortKey::FolderTrack);
+        currentSortKey = static_cast<SortKey>(
+            qBound(1, savedSortKey, int(SortKey::FolderTrack)));
+        currentSortDescending = settings.value("sortDescending", false).toBool();
         const auto hiddenTracks = settings.value("hiddenFolderTracks").toStringList();
         hiddenFolderTracks = QSet<QString>(hiddenTracks.begin(), hiddenTracks.end());
         listFormat = ListFormat(settings.value("listFormat").toString());
@@ -8613,6 +9105,7 @@ class Hippo : public Window {
             if (!it.key().isEmpty() && !it.value().toString().isEmpty())
                 remoteOrigins.insert(it.key(), it.value().toString());
         restoreImportCheckpoint();
+        pruneRedundantAlbumDividers(queue);
         if (!restoredImportDividers)
             folderDividersShown = hiddenFolderTracks.isEmpty();
         scanCount = std::count_if(folderImports.cbegin(), folderImports.cend(),
@@ -8625,15 +9118,23 @@ class Hippo : public Window {
             if (!it.key().isEmpty() && !meta.isEmpty())
                 playlistMetadata.insert(it.key(), meta);
         }
+        const bool metadataFormatCurrent = settings.value("fileMetadataVersion", 1).toInt() >= 2;
         const auto savedFileMeta = settings.value("fileMetadata").toMap();
         for (auto it = savedFileMeta.constBegin(); it != savedFileMeta.constEnd(); ++it) {
             const auto fields = it.value().toMap();
             const auto meta = metadataFromFields(fields);
             if (!meta.isEmpty())
                 metadataCache.insert(it.key(), meta);
-            if (fields.value("read").toBool())
+            if (fields.value("read").toBool() && metadataFormatCurrent)
                 metadataRead.insert(it.key());
         }
+        bool hasFolderGroups = !hiddenFolderTracks.isEmpty();
+        if (!hasFolderGroups)
+            hasFolderGroups = std::any_of(queue.begin(), queue.end(),
+                                          [](const QString &entry) { return folderDivider(entry); });
+        if (currentSortKey == SortKey::FolderTrack && hasFolderGroups &&
+            settings.value("defaultFolderOrderVersion", 0).toInt() < 1)
+            defaultOrderPending = true;
         // The old geometry included a permanently visible seek bar and oversized default.
         const auto factor = settings.value("compact/scale", 1).toDouble();
         resizeAll(std::find(scales.begin(), scales.end(), factor) != scales.end() ? factor : 1);
@@ -8728,6 +9229,7 @@ class Hippo : public Window {
             }
             syncAudioMetadata();
             requestMetadata();
+            maybeApplyDefaultOrder();
             if (exposed()) {
                 QString counter = clockText(audio.position);
                 if (!audio.file.isEmpty() && !audio.streaming)
@@ -8897,6 +9399,11 @@ class Hippo : public Window {
         settings.setValue("modlandFormats", modlandFormats);
         settings.setValue("folderDividerColor", folderDividerColor);
         settings.setValue("folderDividerDepth", folderDividerDepth);
+        settings.setValue("sortKey", int(currentSortKey));
+        settings.setValue("sortDescending", currentSortDescending);
+        settings.setValue("sortVersion", 1);
+        settings.setValue("defaultFolderOrderVersion", 1);
+        settings.setValue("fileMetadataVersion", 2);
         QStringList hiddenTracks;
         if (restore)
             for (const auto &entry : std::as_const(queue))
