@@ -3200,6 +3200,7 @@ class Hippo : public Window {
     int modlandFormats = Modland::AllFormats;
     int folderDividerColor = 0;
     int folderDividerDepth = 2;
+    int albumDividerSource = 0;
     bool folderDividersShown = true;
     bool restoredImportDividers = false;
     bool metadataFetching = false;
@@ -3787,17 +3788,39 @@ class Hippo : public Window {
     }
     static QString folderDividerPath(const QString &entry) { return entry.mid(folderDividerPrefix().size()); }
     void pruneRedundantAlbumDividers(QStringList &entries) const {
+        if (albumDividerSource != 0)
+            return;
+        QSet<QString> foldersWithDivider;
+        QHash<QString, QSet<QString>> folderAlbums;
         QString folder;
+        for (const auto &entry : entries) {
+            if (folderDivider(entry)) {
+                folder = folderDividerPath(entry);
+                foldersWithDivider.insert(folder);
+            } else if (!divider(entry)) {
+                const QString trackDir = trackFolder(entry);
+                const QString album = mergedMetadata(entry).album.trimmed();
+                if (!trackDir.isEmpty() && !album.isEmpty())
+                    folderAlbums[trackDir.toCaseFolded()].insert(album.toCaseFolded());
+            } else if (!automaticDivider(entry)) {
+                folder.clear();
+            }
+        }
+        folder.clear();
         for (qsizetype i = 0; i < entries.size(); ++i) {
             const auto &entry = entries.at(i);
             if (folderDivider(entry)) {
                 folder = folderDividerPath(entry);
             } else if (albumDivider(entry)) {
                 const QString album = entry.mid(albumDividerPrefix().size());
-                if (!folder.isEmpty() &&
-                    QFileInfo(folder).fileName().compare(album, Qt::CaseInsensitive) == 0) {
-                    entries.removeAt(i--);
-                    continue;
+                if (!folder.isEmpty() && foldersWithDivider.contains(folder)) {
+                    const auto albums = folderAlbums.value(folder.toCaseFolded());
+                    const bool matchesFolder =
+                        QFileInfo(folder).fileName().compare(album, Qt::CaseInsensitive) == 0;
+                    if (albums.size() <= 1 || matchesFolder) {
+                        entries.removeAt(i--);
+                        continue;
+                    }
                 }
             } else if (divider(entry) && !automaticDivider(entry)) {
                 folder.clear();
@@ -3857,12 +3880,19 @@ class Hippo : public Window {
         const bool artistLayout = dividerKey == SortKey::Artist;
         QHash<QString, TrackMeta> metas;
         QHash<QString, QSet<int>> albumDiscs;
+        QHash<QString, QSet<QString>> folderAlbums;
         for (const auto &part : parts) {
             for (const auto &track : part.second) {
                 const TrackMeta meta = mergedMetadata(track);
                 metas.insert(track, meta);
-                if (!meta.album.trimmed().isEmpty() && meta.disc > 0)
-                    albumDiscs[meta.album.trimmed().toCaseFolded()].insert(meta.disc);
+                const QString album = meta.album.trimmed();
+                if (!album.isEmpty()) {
+                    if (meta.disc > 0)
+                        albumDiscs[album.toCaseFolded()].insert(meta.disc);
+                    const QString folder = trackFolder(track);
+                    if (!folder.isEmpty())
+                        folderAlbums[folder.toCaseFolded()].insert(album.toCaseFolded());
+                }
             }
         }
         QStringList entries;
@@ -3875,9 +3905,14 @@ class Hippo : public Window {
             for (const auto &track : part.second) {
                 const TrackMeta meta = metas.value(track);
                 const QString folder = trackFolder(track);
+                const QString album = meta.album.trimmed();
                 const bool hasFolderDivider =
                     folderDividersShown && folderTracks.contains(track) && !folder.isEmpty();
-                if (hasFolderDivider && folder != lastFolder) {
+                const bool metadataAlbum = albumLayout && !album.isEmpty();
+                bool emitFolderDivider = hasFolderDivider && folder != lastFolder;
+                if (albumDividerSource == 1 && metadataAlbum)
+                    emitFolderDivider = false;
+                if (emitFolderDivider) {
                     entries << folderDividerPrefix() + folder;
                     lastFolder = folder;
                 }
@@ -3886,9 +3921,9 @@ class Hippo : public Window {
                     if (dividerKey == SortKey::AlbumYear) {
                         year = meta.year;
                     } else {
-                        const QDateTime modified = QFileInfo(track).lastModified();
-                        if (modified.isValid())
-                            year = modified.date().year();
+                        const qint64 modified = safeModifiedMs(track);
+                        if (modified > 0)
+                            year = QDateTime::fromMSecsSinceEpoch(modified).date().year();
                     }
                     if (year > 0 && year != lastYear) {
                         entries << yearDividerPrefix() + QString::number(year);
@@ -3909,19 +3944,20 @@ class Hippo : public Window {
                     }
                 }
                 if (albumLayout) {
-                    const QString album = meta.album.trimmed();
                     if (!album.isEmpty()) {
                         if (album != lastAlbum) {
                             lastAlbum = album;
                             lastDisc = -1;
-                            const QString folderLabel =
-                                hasFolderDivider
-                                    ? folderDividerLabel(folder, qMax(1, folderDividerDepth))
-                                    : QString{};
-                            const QString folderName = QFileInfo(folder).fileName();
-                            if (folderLabel.isEmpty() ||
-                                (album.compare(folderLabel, Qt::CaseInsensitive) != 0 &&
-                                 album.compare(folderName, Qt::CaseInsensitive) != 0))
+                            bool emitAlbum = true;
+                            if (albumDividerSource == 0 && hasFolderDivider) {
+                                const bool mixedFolder =
+                                    folderAlbums.value(folder.toCaseFolded()).size() > 1;
+                                // The folder heading is already the album heading for
+                                // single-album folders; metadata headings remain for
+                                // folders that contain several albums.
+                                emitAlbum = mixedFolder;
+                            }
+                            if (emitAlbum)
                                 entries << albumDividerPrefix() + album;
                         }
                         const int discCount =
@@ -4949,6 +4985,21 @@ class Hippo : public Window {
             fill(*it);
         return meta;
     }
+    bool knownRemotePath(const QString &path) const {
+        if (remoteOrigins.contains(path))
+            return true;
+        const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+        if (!runtime.isEmpty() &&
+            (path.startsWith(runtime + "/kio-fuse") || path.startsWith(runtime + "/gvfs/")))
+            return true;
+        return path.startsWith(QDir::homePath() + "/.gvfs/");
+    }
+    qint64 safeModifiedMs(const QString &path) const {
+        // Statting a stale network mount on the GUI thread can block the whole UI.
+        if (knownRemotePath(path))
+            return 0;
+        return QFileInfo(path).lastModified().toMSecsSinceEpoch();
+    }
     void applySort(SortKey key, bool descending) {
         if (view == 2 || list().isEmpty())
             return;
@@ -4962,11 +5013,14 @@ class Hippo : public Window {
         const QSet<QString> folderTracks = collectFolderTracks(entries);
         QHash<QString, TrackMeta> metas;
         QHash<QString, qint64> mtimes, folderTimes;
+        const bool needsTimes = key == SortKey::FolderDate || key == SortKey::Modified;
         for (const auto &part : parts) {
             for (const auto &track : part.second) {
                 const TrackMeta meta = mergedMetadata(track);
                 metas.insert(track, meta);
-                const qint64 modified = QFileInfo(track).lastModified().toMSecsSinceEpoch();
+                if (!needsTimes)
+                    continue;
+                const qint64 modified = safeModifiedMs(track);
                 mtimes.insert(track, modified);
                 const QString folder = folderKey(track);
                 auto it = folderTimes.find(folder);
@@ -8731,6 +8785,8 @@ class Hippo : public Window {
                              [this, depth](bool) {
                                  folderDividerDepth = depth;
                                  applyFolderDividerVisibility();
+                                 if (view == 0 && !queue.isEmpty())
+                                     sortList(currentSortKey, currentSortDescending);
                                  update();
                              }, folderDividerDepth == depth);
             if (canUndoDividerConversion()) {
@@ -8749,6 +8805,23 @@ class Hippo : public Window {
             prefs.gadget(p, {9, y0 + 81, 246, 14}, ("Format: " + listFormat.pattern()).left(29),
                          "Edit playlist row format", [this](bool) { editListFormat(); });
             text(p, 9, y0 + 102, formatSample(listFormat).left(30));
+            text(p, 9, y0 + 113, "Album divider names");
+            const QString albumSources[] = {"Folder names", "Album tags"};
+            for (int i = 0; i < 2; ++i)
+                prefs.gadget(
+                    p, {i == 0 ? 9 : 132, y0 + 125, i == 0 ? 120 : 123, 14},
+                    albumSources[i],
+                    i == 0 ? "Use folder names for album headings, falling back to album tags "
+                             "for folders containing several albums"
+                           : "Use embedded album tags for album headings and hide matching "
+                             "folder headings",
+                    [this, i](bool) {
+                        albumDividerSource = i;
+                        if (view == 0 && !queue.isEmpty())
+                            sortList(currentSortKey, currentSortDescending);
+                        update();
+                    },
+                    albumDividerSource == i);
         } else if (prefsTab == 4) {
             const QStringList engines{"Built-in", "projectM"};
             const QStringList effects = visualizerEffectNames();
@@ -9070,6 +9143,7 @@ class Hippo : public Window {
             settings.value("modlandFormats", int(Modland::AllFormats)).toInt() & Modland::AllFormats;
         folderDividerColor = qBound(0, settings.value("folderDividerColor", 0).toInt(), 3);
         folderDividerDepth = qBound(0, settings.value("folderDividerDepth", 2).toInt(), 3);
+        albumDividerSource = qBound(0, settings.value("albumDividerSource", 0).toInt(), 1);
         int savedSortKey = settings.value("sortKey", int(SortKey::FolderTrack)).toInt();
         if (settings.value("sortVersion", 0).toInt() < 1 &&
             savedSortKey == int(SortKey::Filename))
@@ -9105,7 +9179,6 @@ class Hippo : public Window {
             if (!it.key().isEmpty() && !it.value().toString().isEmpty())
                 remoteOrigins.insert(it.key(), it.value().toString());
         restoreImportCheckpoint();
-        pruneRedundantAlbumDividers(queue);
         if (!restoredImportDividers)
             folderDividersShown = hiddenFolderTracks.isEmpty();
         scanCount = std::count_if(folderImports.cbegin(), folderImports.cend(),
@@ -9128,6 +9201,7 @@ class Hippo : public Window {
             if (fields.value("read").toBool() && metadataFormatCurrent)
                 metadataRead.insert(it.key());
         }
+        pruneRedundantAlbumDividers(queue);
         bool hasFolderGroups = !hiddenFolderTracks.isEmpty();
         if (!hasFolderGroups)
             hasFolderGroups = std::any_of(queue.begin(), queue.end(),
@@ -9399,6 +9473,7 @@ class Hippo : public Window {
         settings.setValue("modlandFormats", modlandFormats);
         settings.setValue("folderDividerColor", folderDividerColor);
         settings.setValue("folderDividerDepth", folderDividerDepth);
+        settings.setValue("albumDividerSource", albumDividerSource);
         settings.setValue("sortKey", int(currentSortKey));
         settings.setValue("sortDescending", currentSortDescending);
         settings.setValue("sortVersion", 1);
