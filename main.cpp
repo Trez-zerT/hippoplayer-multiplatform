@@ -8789,27 +8789,39 @@ class Hippo : public Window {
                                      sortList(currentSortKey, currentSortDescending);
                                  update();
                              }, folderDividerDepth == depth);
+            int row = y0 + 60;
+            bool conversionShown = false;
             if (canUndoDividerConversion()) {
-                prefs.gadget(p, {9, y0 + 60, 246, 14}, "Undo divider conversion",
+                prefs.gadget(p, {9, row, 246, 14}, "Undo divider conversion",
                              "Restore the previous headings",
                              [this](bool) { undoDividerConversion(); });
-            } else if (scanCount) {
-                text(p, 9, y0 + 63, "Folder scan in progress");
-            } else if (const auto count = matchingLegacyDividers().size(); count > 0) {
-                prefs.gadget(p, {9, y0 + 60, 246, 14}, QString("Apply to %1 divider(s)").arg(count),
-                             "Apply to all older headings that exactly match their folder",
-                             [this](bool) { applyLegacyFolderDividers(); });
-            } else {
-                text(p, 9, y0 + 63, "No older folder dividers");
+                conversionShown = true;
+            } else if (!scanCount) {
+                const auto count = matchingLegacyDividers().size();
+                if (count > 0) {
+                    prefs.gadget(p, {9, row, 246, 14},
+                                 QString("Apply to %1 divider(s)").arg(count),
+                                 "Apply to all older headings that exactly match their folder",
+                                 [this](bool) { applyLegacyFolderDividers(); });
+                    conversionShown = true;
+                }
             }
-            prefs.gadget(p, {9, y0 + 81, 246, 14}, ("Format: " + listFormat.pattern()).left(29),
+            if (conversionShown)
+                row += 16;
+            prefs.gadget(p, {9, row, 246, 14}, ("Format: " + listFormat.pattern()).left(29),
                          "Edit playlist row format", [this](bool) { editListFormat(); });
-            text(p, 9, y0 + 102, formatSample(listFormat).left(30));
-            text(p, 9, y0 + 113, "Album divider names");
+            row += 19;
+            const QRect preview{9, row, 246, 18};
+            p.fillRect(preview, black);
+            p.fillRect(preview.adjusted(1, 1, -1, -1), white);
+            p.fillRect(preview.adjusted(2, 2, -2, -2), grey);
+            text(p, preview.x() + 5, preview.y() + 5, formatSample(listFormat).left(29));
+            row += 23;
+            text(p, 9, row, "Album divider names");
             const QString albumSources[] = {"Folder names", "Album tags"};
             for (int i = 0; i < 2; ++i)
                 prefs.gadget(
-                    p, {i == 0 ? 9 : 132, y0 + 125, i == 0 ? 120 : 123, 14},
+                    p, {i == 0 ? 9 : 132, row + 11, i == 0 ? 120 : 123, 14},
                     albumSources[i],
                     i == 0 ? "Use folder names for album headings, falling back to album tags "
                              "for folders containing several albums"
