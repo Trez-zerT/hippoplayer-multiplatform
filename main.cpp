@@ -8986,6 +8986,16 @@ class Hippo : public Window {
                 refreshUpdateUi();
                 return;
             }
+            if (info.version.isEmpty()) {
+                updatePhase = UpdatePhase::Idle;
+                updateInfo = {};
+                updateAsset = {};
+                updateDownloadPath.clear();
+                updateStatus = "No update information published yet";
+                refreshUpdateUi();
+                update();
+                return;
+            }
             if (!Updater::versionNewer(info.version, HIPPO_VERSION)) {
                 updatePhase = UpdatePhase::Idle;
                 updateInfo = {};
@@ -9396,8 +9406,11 @@ class Hippo : public Window {
                 statusLines = wrapUpdateText(updateStatus, 30);
             else
                 statusLines << "Not checked yet";
-            for (int i = 0; i < statusLines.size() && i < 3; ++i)
+            for (int i = 0; i < statusLines.size() && i < 4; ++i)
                 text(p, 9, y0 + 55 + i * 9, statusLines.at(i).left(30));
+            const bool hasUpdate =
+                !updateInfo.version.isEmpty() && updatePhase != UpdatePhase::Checking &&
+                updatePhase != UpdatePhase::Idle;
             if (isMacUpdate()) {
                 prefs.gadget(p, {9, y0 + 86, 246, 14}, "Copy Terminal fix command",
                              "Copy xattr and open command to launch the updated app from Applications",
@@ -9405,15 +9418,18 @@ class Hippo : public Window {
                 const QStringList commandLines = wrapUpdateText(macFixCommand(), 30);
                 for (int i = 0; i < commandLines.size() && i < 4; ++i)
                     text(p, 9, y0 + 104 + i * 8, commandLines.at(i).left(30));
-            } else if (isWindowsPortableUpdate()) {
+            } else if (hasUpdate && isWindowsPortableUpdate()) {
                 text(p, 9, y0 + 91, "Portable copy: download only;");
                 text(p, 9, y0 + 101, "your current folder is not changed.");
-            } else if (isWindowsInstalledUpdate()) {
+            } else if (hasUpdate && isWindowsInstalledUpdate()) {
                 text(p, 9, y0 + 91, "Installed copy: restart after update.");
                 text(p, 9, y0 + 101, "Unsigned builds may show a UAC prompt.");
-            } else {
+            } else if (hasUpdate) {
                 text(p, 9, y0 + 91, "Manual AppImage installs can open");
                 text(p, 9, y0 + 101, "the release page to download.");
+            } else {
+                text(p, 9, y0 + 91, "Checks GitHub Releases for newer");
+                text(p, 9, y0 + 101, "versions in the background.");
             }
         }
 

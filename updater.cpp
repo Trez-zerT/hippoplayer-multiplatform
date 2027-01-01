@@ -234,7 +234,18 @@ void Updater::check(const QString &manifestUrl,
         if (checkReply == reply)
             checkReply.clear();
         if (reply->error() != QNetworkReply::NoError) {
-            done(false, {}, reply->errorString());
+            const int status =
+                reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (status == 404 || reply->error() == QNetworkReply::ContentNotFoundError) {
+                // The latest release may predate update-manifest.json, or no
+                // release may be published yet. That is not a failed update check.
+                done(true, {}, {});
+                return;
+            }
+            const QString error = status >= 400
+                                      ? QStringLiteral("GitHub returned HTTP %1").arg(status)
+                                      : reply->errorString();
+            done(false, {}, error);
             return;
         }
         QJsonParseError parseError{};

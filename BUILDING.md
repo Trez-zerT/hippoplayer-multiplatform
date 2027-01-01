@@ -100,6 +100,8 @@ Manual `workflow_dispatch` runs upload the packages as workflow artifacts withou
 
 The workflow caches compiled macOS support libraries, Linux/macOS projectM builds and preset packs, and the Windows preset pack. `ccache` reuses compiler output for Furnace and HippoPlayer on Linux and macOS. The macOS jobs download a pinned, checksum-verified universal ccache binary rather than building it through Homebrew. Windows builds directly with MSYS2 GCC. A manual `workflow_dispatch` run on `main` can warm the caches for later release tags. To check whether caching helped, compare the configure/build durations and cache steps for each platform; queue time is separate.
 
+Windows packages are unsigned by default and trigger a SmartScreen warning on first download. To sign them, configure the repository secrets `WINDOWS_SIGNING_PFX_BASE64` (base64-encoded PFX certificate) and `WINDOWS_SIGNING_PFX_PASSWORD`. The Windows workflow decodes the certificate and signs the app, launcher and installer with Authenticode and a timestamp when those secrets are present.
+
 Release notes are stored per version in `packaging/release-notes.md` (newest first). Before tagging a release, bump the version in `CMakeLists.txt`, `main.cpp`, `streaminfo.cpp` and the tag example in `BUILDING.md`, add a `## What's new in <version>` section containing only that release's changes, and push the tag:
 ```sh
 git tag -a v1.2.0 -m 'HippoPlayer 1.2.0'

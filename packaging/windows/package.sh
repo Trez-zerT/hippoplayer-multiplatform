@@ -131,6 +131,9 @@ runtime assets in resources/ and licenses in licenses/.
 Your music, playlists and settings are not stored inside this folder.
 EOF
 
+# Optional Authenticode signing before the ZIP and installer are created.
+bash "$ROOT/packaging/windows/sign.sh" "$APP/HippoPlayer.exe" "$DIST/HippoPlayer.exe"
+
 timeout 20 "$APP/HippoPlayer.exe" --version
 timeout 20 "$DIST/HippoPlayer.exe" --version
 # Exercise the real root launcher and a full Qt window startup on the build agent.

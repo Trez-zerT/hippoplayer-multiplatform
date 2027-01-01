@@ -58,4 +58,5 @@ if [ ! -f "$OUTPUT" ]; then
     echo "Installer was not created: $OUTPUT" >&2
     exit 1
 fi
+bash "$ROOT/packaging/windows/sign.sh" "$OUTPUT"
 echo "Created $OUTPUT"

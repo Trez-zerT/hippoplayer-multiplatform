@@ -259,6 +259,9 @@ jobs:
   windows:
     if: github.event_name == 'push' || inputs.targets == 'all' || inputs.targets == 'windows'
     runs-on: windows-2022
+    env:
+      WINDOWS_SIGNING_PFX_BASE64: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
+      WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
     defaults:
       run:
         shell: msys2 {0}
@@ -298,6 +301,14 @@ jobs:
       - name: Fetch projectM presets
         if: steps.presets-cache.outputs.cache-hit != 'true'
         run: bash packaging/projectm/fetch-presets.sh "$PWD/build/projectm-data" "$PWD/build/projectm-work"
+      - name: Configure optional Windows signing
+        if: env.WINDOWS_SIGNING_PFX_BASE64 != ''
+        shell: pwsh
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP "hippo-signing.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_SIGNING_PFX_BASE64))
+          "WINDOWS_SIGN_CERT_PFX=$($pfx -replace '\','/')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "WINDOWS_SIGN_CERT_PASSWORD=$env:WINDOWS_SIGNING_PFX_PASSWORD" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Configure and build
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -388,6 +399,13 @@ jobs:
             --version "${GITHUB_REF_NAME#v}" \
             --notes-file release-notes-body.md \
             --output release/update-manifest.json
+      - name: Generate checksums
+        run: |
+          (
+            cd release
+            find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' | sort |
+              while IFS= read -r file; do sha256sum "$file"; done
+          ) > release/SHA256SUMS.txt
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
