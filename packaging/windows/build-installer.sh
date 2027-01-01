@@ -46,7 +46,8 @@ native_path() {
 }
 
 rm -f "$OUTPUT"
-"$ISCC" \
+# Prevent MSYS2 from converting Inno's /D... compiler switches into paths.
+MSYS2_ARG_CONV_EXCL="*" "$ISCC" \
     "/DMyAppVersion=$VERSION" \
     "/DSourceDir=$(native_path "$DIST")" \
     "/DOutputDir=$(native_path "$BUILD_DIR")" \
