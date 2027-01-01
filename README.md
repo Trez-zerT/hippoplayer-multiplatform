@@ -54,4 +54,4 @@ Drop files or folders onto the player. Double-click a track to play it. Press **
 
 See the [user guide](GUIDE.md) for more ways to use HippoPlayer.
 
-HippoPlayer is licensed under **GPL-2.0-or-later**; see [COPYING](COPYING) for the license and [NOTICE.md](NOTICE.md) for copyright and third-party notices.
+Hippoplayer-multiplatform is licensed under **GPL-2.0-or-later**; see [COPYING](COPYING) for the license and [NOTICE.md](NOTICE.md) for copyright and third-party notices.
