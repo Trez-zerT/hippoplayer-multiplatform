@@ -236,6 +236,13 @@ jobs:
             exit 0
           fi
           sudo installer -allowUntrusted -pkg "$pkg" -target /
+          for attempt in $(seq 1 30); do
+            if [ -x /Applications/HippoPlayer.app/Contents/MacOS/HippoPlayer ]; then
+              break
+            fi
+            sleep 1
+          done
+          test -x /Applications/HippoPlayer.app/Contents/MacOS/HippoPlayer
           /Applications/HippoPlayer.app/Contents/MacOS/HippoPlayer --version
           sudo rm -rf /Applications/HippoPlayer.app
       - name: Upload macOS packages

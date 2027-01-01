@@ -9418,18 +9418,19 @@ class Hippo : public Window {
                 const QStringList commandLines = wrapUpdateText(macFixCommand(), 30);
                 for (int i = 0; i < commandLines.size() && i < 4; ++i)
                     text(p, 9, y0 + 104 + i * 8, commandLines.at(i).left(30));
-            } else if (hasUpdate && isWindowsPortableUpdate()) {
-                text(p, 9, y0 + 91, "Portable copy: download only;");
-                text(p, 9, y0 + 101, "your current folder is not changed.");
-            } else if (hasUpdate && isWindowsInstalledUpdate()) {
-                text(p, 9, y0 + 91, "Installed copy: restart after update.");
-                text(p, 9, y0 + 101, "Unsigned builds may show a UAC prompt.");
-            } else if (hasUpdate) {
-                text(p, 9, y0 + 91, "Manual AppImage installs can open");
-                text(p, 9, y0 + 101, "the release page to download.");
             } else {
-                text(p, 9, y0 + 91, "Checks GitHub Releases for newer");
-                text(p, 9, y0 + 101, "versions in the background.");
+                QString helpText;
+                if (hasUpdate && isWindowsPortableUpdate())
+                    helpText = "Portable copy: download only; your current folder is not changed.";
+                else if (hasUpdate && isWindowsInstalledUpdate())
+                    helpText = "Installed copy: restart after update. Unsigned builds may show a UAC prompt.";
+                else if (hasUpdate)
+                    helpText = "Manual AppImage installs can open the release page to download.";
+                else
+                    helpText = "Checks GitHub Releases for newer versions in the background.";
+                const QStringList helpLines = wrapUpdateText(helpText, 29);
+                for (int i = 0; i < helpLines.size() && i < 4; ++i)
+                    text(p, 9, y0 + 91 + i * 9, helpLines.at(i).left(29));
             }
         }
 
