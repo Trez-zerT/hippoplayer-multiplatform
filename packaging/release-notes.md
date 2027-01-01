@@ -4,7 +4,6 @@
 - **macOS installer and update notifications:** macOS now ships an unsigned PKG installer alongside the DMG, which asks for administrator authentication and clears the quarantine flag from the installed app. Update checking is optional and enabled by default on all platforms; when an update is available, a non-blocking notice appears with download/open actions, and macOS also offers a copy-ready `xattr` command for DMG installs.
 - **Linux update notifications:** manual AppImage installs can show an optional update notification with a link to the latest GitHub release; Gear Lever users can keep updating through Gear Lever.
 - **Windows fixes:** projectM now runs as a standalone top-level OpenGL window instead of an embedded child window, fixing the freeze on Windows; the Windows window/taskbar icon now uses the correct proportions; and the search view shows playback position and subsong information once a search result starts playing instead of leaving the match count in the status line.
-- **Update feedback and signing:** update checks treat an unpublished release manifest as normal (showing a clear status instead of a transfer error), and the release workflow supports optional Authenticode signing through repository secrets. Release assets also include `SHA256SUMS.txt`.
 
 ## What's new in 1.1.9
 
