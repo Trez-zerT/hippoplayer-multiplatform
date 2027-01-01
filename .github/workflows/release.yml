@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       targets:
-        description: Test all platforms, retry Apple Silicon, or build an ARM64 DMG on Intel
+        description: Test all platforms, build Windows only, retry Apple Silicon, or build an ARM64 DMG on Intel
         type: choice
-        options: [all, arm64-macos-26, arm64-cross]
+        options: [all, windows, arm64-macos-26, arm64-cross]
         default: all
 
 permissions:
@@ -148,6 +148,7 @@ jobs:
           path: build/graphics/
 
   macos:
+    if: github.event_name == 'push' || inputs.targets == 'all' || inputs.targets == 'arm64-macos-26' || inputs.targets == 'arm64-cross'
     strategy:
       fail-fast: false
       matrix:
@@ -243,7 +244,7 @@ jobs:
           path: build/graphics/
 
   windows:
-    if: github.event_name == 'push' || inputs.targets == 'all'
+    if: github.event_name == 'push' || inputs.targets == 'all' || inputs.targets == 'windows'
     runs-on: windows-2022
     defaults:
       run:

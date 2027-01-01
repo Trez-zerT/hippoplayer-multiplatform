@@ -106,7 +106,7 @@ static QString projectMSmokeCase(QApplication &app, const QString &preset, const
     bool failed = false;
     ProjectMVisualizerWindow window(settings, app.primaryScreen(), pcm, [] { return QString(); },
                                     [] {}, {}, [&] { failed = true; });
-    window.setAttribute(Qt::WA_DeleteOnClose, false);
+    window.setDeleteOnClose(false);
     window.showFullScreen();
     QElapsedTimer clock;
     clock.start();

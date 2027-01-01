@@ -2430,228 +2430,171 @@ class VisualizerWindow : public QWidget {
 #include <QSurfaceFormat>
 #include "projectm_renderer.h"
 
-class ProjectMGlVisualizerWindow : public QWidget {
-    class GlWidget : public QOpenGLWindow {
-      public:
-        std::function<void(QKeyEvent *)> keyHandler;
-      private:
-        ProjectMRenderer renderer;
-        QSurfaceFormat requested;
-        QMetaObject::Connection cleanup;
-        std::function<QByteArray()> takePcm;
-        std::function<QString()> nowPlaying;
-        std::function<void(QString)> presetRemembered;
-        QString preferredPreset;
-        int presetInterval = 15;
-        int overlayMode = 0;
-        TrackOverlay trackOverlay;
-        QString noticeText;
-        QElapsedTimer noticeClock;
-        std::function<void()> failureHandler;
-        bool failureNotified = false;
-
-      public:
-        void toggleTrack() { trackOverlay.toggle(overlayMode); }
-        explicit GlWidget(QWidget *parent, std::function<QByteArray()> pcm,
-                          QString preferred, int interval, int overlay,
-                          std::function<QString()> label,
-                          std::function<void(QString)> remember)
-            : QOpenGLWindow(QOpenGLWindow::NoPartialUpdate), takePcm(std::move(pcm)),
-              nowPlaying(std::move(label)), presetRemembered(std::move(remember)),
-              preferredPreset(std::move(preferred)), presetInterval(std::max(1, interval)),
-              overlayMode(overlay) {
-            Q_UNUSED(parent);
-            QSurfaceFormat fmt;
-            fmt.setRenderableType(QSurfaceFormat::OpenGL);
-            fmt.setProfile(QSurfaceFormat::CoreProfile);
-#ifdef Q_OS_MACOS
-            fmt.setVersion(4, 1);
-#else
-            fmt.setVersion(3, 3);
-#endif
-            fmt.setDepthBufferSize(24);
-            fmt.setStencilBufferSize(8);
-            fmt.setSwapBehavior(QSurfaceFormat::DoubleBuffer);
-            requested = fmt;
-            setFormat(fmt);
-        }
-        void releaseRenderer() {
-            disconnect(cleanup);
-            if (!renderer.active())
-                return;
-            if (context() && context()->isValid())
-                makeCurrent();
-            renderer.release();
-            if (context() && QOpenGLContext::currentContext() == context())
-                doneCurrent();
-        }
-        ~GlWidget() override { releaseRenderer(); }
-        bool projectMReady() const { return renderer.ready && !failureNotified; }
-        void setFailureHandler(std::function<void()> handler) {
-            failureHandler = std::move(handler);
-        }
-        void notifyFailure() {
-            if (failureNotified)
-                return;
-            failureNotified = true;
-            projectMLog("Window initialization or rendering failed");
-            auto handler = failureHandler;
-            if (handler)
-                QTimer::singleShot(0, this, [handler] { handler(); });
-        }
-        void showNotice(const QString &text) {
-            noticeText = text;
-            noticeClock.restart();
-        }
-        void togglePresetLock() {
-            renderer.toggleLock(presetRemembered);
-            showNotice(renderer.locked ? "Locked: " + presetName()
-                                       : QStringLiteral("Unlocked: automatic cycling"));
-        }
-        bool isPresetLocked() const { return renderer.locked; }
-        QString presetName() const { return renderer.name(); }
-        void loadPresetIndex(int index) { renderer.select(index); }
-        void nextPreset(int delta) { renderer.next(delta); }
-        void initializeGL() override {
-            cleanup = connect(context(), &QOpenGLContext::aboutToBeDestroyed,
-                              this, &GlWidget::releaseRenderer, Qt::DirectConnection);
-            if (!renderer.initialize(context(), requested, size() * devicePixelRatio(),
-                                     projectMPresetCandidates(), preferredPreset, 60))
-                notifyFailure();
-        }
-        void resizeGL(int, int) override {}
-        void keyPressEvent(QKeyEvent *e) override {
-            if (keyHandler)
-                keyHandler(e);
-            else
-                QOpenGLWindow::keyPressEvent(e);
-        }
-        void paintGL() override {
-            if (failureNotified || !renderer.active())
-                return;
-            // Qt supplies the actual device-pixel viewport, including fractional scaling.
-            GLint viewport[4] = {};
-            glGetIntegerv(GL_VIEWPORT, viewport);
-            const QSize pixels(viewport[2], viewport[3]);
-            if (pixels.isEmpty())
-                return;
-            if (!renderer.render(defaultFramebufferObject(), size(), pixels, presetInterval,
-                                 presetRemembered, takePcm())) {
-                notifyFailure();
-                return;
-            }
-            const QString text = nowPlaying ? nowPlaying() : QString();
-            trackOverlay.refresh(text, overlayMode);
-            if (trackOverlay.visible(overlayMode)) {
-                QPainter painter(this);
-                trackOverlay.draw(painter, overlayMode, width(), height());
-            }
-            if (!noticeText.isEmpty() && noticeClock.isValid() && noticeClock.elapsed() < 2400) {
-                const qint64 elapsed = noticeClock.elapsed();
-                double alpha = 1.0;
-                if (elapsed > 2100)
-                    alpha = qMax(0.0, 1.0 - (elapsed - 2100) / 300.0);
-                if (alpha > 0.01) {
-                    QPainter painter(this);
-                    QFont font("monospace");
-                    font.setPixelSize(qMax(16, height() / 30));
-                    font.setBold(true);
-                    painter.setFont(font);
-                    const QFontMetrics fm(font);
-                    const int margin = qMax(16, height() / 30);
-                    const QString shown =
-                        fm.elidedText(noticeText, Qt::ElideRight, width() - margin * 4);
-                    const QRect textRect = fm.boundingRect(shown);
-                    const QRect box(margin, margin, textRect.width() + margin * 2,
-                                    textRect.height() + margin);
-                    painter.fillRect(box, QColor(0, 0, 0, int(170 * alpha)));
-                    painter.setPen(QColor(255, 255, 255, int(240 * alpha)));
-                    painter.drawText(box.adjusted(margin, 0, -margin, 0),
-                                     Qt::AlignVCenter | Qt::AlignLeft, shown);
-                }
-            }
-        }
-    };
-    VisualizerSettings config;
-    GlWidget *gl = nullptr;
-    QWidget *glContainer = nullptr;
-    QTimer timer;
+class ProjectMGlVisualizerWindow : public QOpenGLWindow {
+    ProjectMRenderer renderer;
+    QSurfaceFormat requested;
+    QMetaObject::Connection cleanup;
+    std::function<QByteArray()> takePcm;
+    std::function<QString()> nowPlaying;
     std::function<void()> togglePause;
     std::function<void(QString)> presetRemembered;
     std::function<void()> unavailable;
+    QString preferredPreset;
+    int presetInterval = 15;
+    int overlayMode = 0;
+    bool deleteOnClose = true;
+    TrackOverlay trackOverlay;
+    QString noticeText;
+    QElapsedTimer noticeClock;
+    bool failureNotified = false;
+    QTimer timer;
     VisualizerCursor cursor;
 
   public:
     ProjectMGlVisualizerWindow(VisualizerSettings settings, QScreen *screen,
-                             std::function<QByteArray()> pcm, std::function<QString()> label,
-                             std::function<void()> pause,
-                             std::function<void(QString)> remember = {},
-                             std::function<void()> fallback = {})
-        : config(settings), togglePause(std::move(pause)),
-          presetRemembered(std::move(remember)), unavailable(std::move(fallback)) {
-        setWindowFlags(Qt::Window | Qt::FramelessWindowHint);
-        setAttribute(Qt::WA_DeleteOnClose, true);
-        setFocusPolicy(Qt::StrongFocus);
-        setWindowTitle("HippoPlayer projectM Visualizer");
+                               std::function<QByteArray()> pcm, std::function<QString()> label,
+                               std::function<void()> pause,
+                               std::function<void(QString)> remember = {},
+                               std::function<void()> fallback = {})
+        : QOpenGLWindow(QOpenGLWindow::NoPartialUpdate),
+          takePcm(std::move(pcm)), nowPlaying(std::move(label)),
+          togglePause(std::move(pause)), presetRemembered(std::move(remember)),
+          unavailable(std::move(fallback)), preferredPreset(settings.preset),
+          presetInterval(std::max(1, settings.interval)), overlayMode(settings.overlay) {
+        QSurfaceFormat fmt;
+        fmt.setRenderableType(QSurfaceFormat::OpenGL);
+        fmt.setProfile(QSurfaceFormat::CoreProfile);
+#ifdef Q_OS_MACOS
+        fmt.setVersion(4, 1);
+#else
+        fmt.setVersion(3, 3);
+#endif
+        fmt.setDepthBufferSize(24);
+        fmt.setStencilBufferSize(8);
+        fmt.setSwapBehavior(QSurfaceFormat::DoubleBuffer);
+        requested = fmt;
+        setFormat(fmt);
+        setFlags(Qt::Window | Qt::FramelessWindowHint);
+        setTitle("HippoPlayer projectM Visualizer");
         setCursor(Qt::BlankCursor);
-        gl = new GlWidget(nullptr, std::move(pcm), config.preset, config.interval,
-                          config.overlay, std::move(label), presetRemembered);
-        gl->setCursor(Qt::BlankCursor);
-        glContainer = QWidget::createWindowContainer(gl, this);
-        glContainer->setFocusPolicy(Qt::NoFocus);
-        glContainer->setAttribute(Qt::WA_TransparentForMouseEvents);
-        glContainer->setCursor(Qt::BlankCursor);
-        gl->keyHandler = [this](QKeyEvent *e) { keyPressEvent(e); };
-        gl->setFailureHandler([this] {
-            if (isVisible() && unavailable)
-                unavailable();
-        });
         qApp->installEventFilter(this);
-        if (screen)
+        if (screen) {
+            setScreen(screen);
             setGeometry(screen->geometry());
+        }
+        timer.setTimerType(Qt::PreciseTimer);
         connect(&timer, &QTimer::timeout, this, [this] {
-            if (!widgetIsExposed(*this))
+            if (!isVisible() || (windowStates() & Qt::WindowMinimized) || !isExposed())
                 return;
-            if (glContainer->geometry() != rect())
-                glContainer->setGeometry(rect());
-            gl->update();
+            update();
         });
         timer.start(16);
     }
-    ~ProjectMGlVisualizerWindow() override { qApp->removeEventFilter(this); }
-    bool projectMReady() const { return gl && gl->projectMReady(); }
-    QString presetName() const { return gl ? gl->presetName() : QString(); }
-    QImage grabFrame() { return gl ? gl->grabFramebuffer() : QImage(); }
-    QImage grabNativeFrame() {
-        return gl && gl->screen() ? gl->screen()->grabWindow(gl->winId()).toImage() : QImage();
-    }
-    void selectPresetIndex(int i) { if (gl) gl->loadPresetIndex(i); }
-    void showEvent(QShowEvent *e) override {
-        QWidget::showEvent(e);
-        showFullScreen();
-        glContainer->setGeometry(rect());
-        glContainer->show();
-        QTimer::singleShot(0, this, [this] {
-            glContainer->setGeometry(rect());
-        });
-        cursor.hide();
-        setFocus();
-        QTimer::singleShot(4000, this, [this] {
-            if (isVisible() && !projectMReady())
-                gl->notifyFailure();
-        });
-    }
-    void closeEvent(QCloseEvent *e) override {
+    ~ProjectMGlVisualizerWindow() override {
         timer.stop();
+        qApp->removeEventFilter(this);
         cursor.restore();
-        QWidget::closeEvent(e);
+        releaseRenderer();
     }
-    void resizeEvent(QResizeEvent *e) override {
-        QWidget::resizeEvent(e);
-        glContainer->setGeometry(rect());
+    void releaseRenderer() {
+        disconnect(cleanup);
+        if (!renderer.active())
+            return;
+        if (context() && context()->isValid())
+            makeCurrent();
+        renderer.release();
+        if (context() && QOpenGLContext::currentContext() == context())
+            doneCurrent();
+    }
+    void setDeleteOnClose(bool enabled) { deleteOnClose = enabled; }
+    bool projectMReady() const { return renderer.ready && !failureNotified; }
+    void notifyFailure() {
+        if (failureNotified)
+            return;
+        failureNotified = true;
+        projectMLog("Window initialization or rendering failed");
+        auto handler = unavailable;
+        if (handler)
+            QTimer::singleShot(0, this, [this, handler] {
+                if (isVisible())
+                    handler();
+            });
+    }
+    void showNotice(const QString &text) {
+        noticeText = text;
+        noticeClock.restart();
+    }
+    void toggleTrack() { trackOverlay.toggle(overlayMode); }
+    void togglePresetLock() {
+        renderer.toggleLock(presetRemembered);
+        showNotice(renderer.locked ? "Locked: " + presetName()
+                                   : QStringLiteral("Unlocked: automatic cycling"));
+    }
+    bool isPresetLocked() const { return renderer.locked; }
+    QString presetName() const { return renderer.name(); }
+    void loadPresetIndex(int index) { renderer.select(index); }
+    void selectPresetIndex(int i) { renderer.select(i); }
+    void nextPreset(int delta) { renderer.next(delta); }
+    QImage grabFrame() { return grabFramebuffer(); }
+    QImage grabNativeFrame() {
+        return screen() ? screen()->grabWindow(winId()).toImage() : QImage();
+    }
+    void initializeGL() override {
+        cleanup = connect(context(), &QOpenGLContext::aboutToBeDestroyed,
+                          this, &ProjectMGlVisualizerWindow::releaseRenderer,
+                          Qt::DirectConnection);
+        if (!renderer.initialize(context(), requested, size() * devicePixelRatio(),
+                                 projectMPresetCandidates(), preferredPreset, 60))
+            notifyFailure();
+    }
+    void resizeGL(int, int) override {}
+    void paintGL() override {
+        if (failureNotified || !renderer.active())
+            return;
+        // Qt supplies the actual device-pixel viewport, including fractional scaling.
+        GLint viewport[4] = {};
+        glGetIntegerv(GL_VIEWPORT, viewport);
+        const QSize pixels(viewport[2], viewport[3]);
+        if (pixels.isEmpty())
+            return;
+        if (!renderer.render(defaultFramebufferObject(), size(), pixels, presetInterval,
+                             presetRemembered, takePcm())) {
+            notifyFailure();
+            return;
+        }
+        const QString text = nowPlaying ? nowPlaying() : QString();
+        trackOverlay.refresh(text, overlayMode);
+        if (trackOverlay.visible(overlayMode)) {
+            QPainter painter(this);
+            trackOverlay.draw(painter, overlayMode, width(), height());
+        }
+        if (!noticeText.isEmpty() && noticeClock.isValid() && noticeClock.elapsed() < 2400) {
+            const qint64 elapsed = noticeClock.elapsed();
+            double alpha = 1.0;
+            if (elapsed > 2100)
+                alpha = qMax(0.0, 1.0 - (elapsed - 2100) / 300.0);
+            if (alpha > 0.01) {
+                QPainter painter(this);
+                QFont font("monospace");
+                font.setPixelSize(qMax(16, height() / 30));
+                font.setBold(true);
+                painter.setFont(font);
+                const QFontMetrics fm(font);
+                const int margin = qMax(16, height() / 30);
+                const QString shown =
+                    fm.elidedText(noticeText, Qt::ElideRight, width() - margin * 4);
+                const QRect textRect = fm.boundingRect(shown);
+                const QRect box(margin, margin, textRect.width() + margin * 2,
+                                textRect.height() + margin);
+                painter.fillRect(box, QColor(0, 0, 0, int(170 * alpha)));
+                painter.setPen(QColor(255, 255, 255, int(240 * alpha)));
+                painter.drawText(box.adjusted(margin, 0, -margin, 0),
+                                 Qt::AlignVCenter | Qt::AlignLeft, shown);
+            }
+        }
     }
     bool handleKey(QKeyEvent *e) {
-        auto cyclePreset = [this](int delta) { gl->nextPreset(delta); };
+        auto cyclePreset = [this](int delta) { renderer.next(delta); };
         if (e->key() == Qt::Key_Escape || e->key() == Qt::Key_5) {
             close();
         } else if (e->key() == Qt::Key_Right) {
@@ -2662,15 +2605,15 @@ class ProjectMGlVisualizerWindow : public QWidget {
             cyclePreset(0);
         } else if (e->key() == Qt::Key_T || e->key() == Qt::Key_A) {
             if (!e->isAutoRepeat())
-                gl->toggleTrack();
+                toggleTrack();
         } else if (e->key() == Qt::Key_I) {
-            const QString name = gl->presetName();
-            gl->showNotice(name.isEmpty() ? QString("Preset: (none)")
-                                          : "Preset: " + name +
-                                                (gl->isPresetLocked() ? " (Locked)" : ""));
+            const QString name = presetName();
+            showNotice(name.isEmpty() ? QString("Preset: (none)")
+                                      : "Preset: " + name +
+                                            (isPresetLocked() ? " (Locked)" : ""));
         } else if (e->key() == Qt::Key_X) {
             if (!e->isAutoRepeat())
-                gl->togglePresetLock();
+                togglePresetLock();
         } else if (e->key() == Qt::Key_Space && togglePause) {
             togglePause();
         } else {
@@ -2680,7 +2623,7 @@ class ProjectMGlVisualizerWindow : public QWidget {
     }
     void keyPressEvent(QKeyEvent *e) override {
         if (!handleKey(e))
-            QWidget::keyPressEvent(e);
+            QOpenGLWindow::keyPressEvent(e);
     }
     bool eventFilter(QObject *watched, QEvent *event) override {
         if (event->type() == QEvent::KeyPress && isVisible()) {
@@ -2688,7 +2631,23 @@ class ProjectMGlVisualizerWindow : public QWidget {
             if (handleKey(key))
                 return true;
         }
-        return QWidget::eventFilter(watched, event);
+        return QOpenGLWindow::eventFilter(watched, event);
+    }
+    void showEvent(QShowEvent *e) override {
+        QOpenGLWindow::showEvent(e);
+        cursor.hide();
+        requestActivate();
+        QTimer::singleShot(4000, this, [this] {
+            if (isVisible() && !projectMReady())
+                notifyFailure();
+        });
+    }
+    void closeEvent(QCloseEvent *e) override {
+        timer.stop();
+        cursor.restore();
+        QOpenGLWindow::closeEvent(e);
+        if (deleteOnClose)
+            deleteLater();
     }
 };
 
@@ -2934,6 +2893,7 @@ class ProjectMOffscreenVisualizerWindow : public QWidget {
         delete glSurface;
         delete glContext;
     }
+    void setDeleteOnClose(bool enabled) { setAttribute(Qt::WA_DeleteOnClose, enabled); }
     bool projectMReady() const { return renderer.ready && !failureNotified; }
     QString presetName() const { return renderer.name(); }
     QImage grabFrame() { return frame; }
@@ -3207,7 +3167,7 @@ class Hippo : public Window {
     QSet<QString> hiddenFolderTracks;
     ListFormat listFormat;
     VisualizerSettings visualizerSettings;
-    QPointer<QWidget> visualizerWindow;
+    QPointer<QObject> visualizerWindow;
     int activeVisualEngine = 0;
     int prefsTab = 0;
     int view = 0, selected = 0, top = 0, mode = 0, infoTop = 0;
@@ -7789,11 +7749,51 @@ class Hippo : public Window {
             return parts.join(" - ");
         return displayLabel(key);
     }
+    QWindow *visualizerWindowHandle() const {
+        if (!visualizerWindow)
+            return nullptr;
+        if (auto *win = qobject_cast<QWindow *>(visualizerWindow.data()))
+            return win;
+        if (auto *widget = qobject_cast<QWidget *>(visualizerWindow.data()))
+            return widget->windowHandle();
+        return nullptr;
+    }
+    bool visualizerVisible() const {
+        if (!visualizerWindow)
+            return false;
+        if (auto *win = qobject_cast<QWindow *>(visualizerWindow.data()))
+            return win->isVisible();
+        if (auto *widget = qobject_cast<QWidget *>(visualizerWindow.data()))
+            return widget->isVisible();
+        return false;
+    }
+    bool visualizerExposed() const {
+        if (auto *widget = qobject_cast<QWidget *>(visualizerWindow.data()))
+            return widgetIsExposed(*widget);
+        if (auto *win = qobject_cast<QWindow *>(visualizerWindow.data()))
+            return win->isVisible() && !(win->windowStates() & Qt::WindowMinimized) &&
+                   win->isExposed();
+        return false;
+    }
+    QScreen *visualizerScreen() const {
+        if (auto *widget = qobject_cast<QWidget *>(visualizerWindow.data()))
+            return widget->screen();
+        if (auto *win = qobject_cast<QWindow *>(visualizerWindow.data()))
+            return win->screen();
+        return nullptr;
+    }
+    void closeVisualizer() {
+        if (auto *widget = qobject_cast<QWidget *>(visualizerWindow.data()))
+            widget->close();
+        else if (auto *win = qobject_cast<QWindow *>(visualizerWindow.data()))
+            win->close();
+    }
     void toggleVisualizer() {
-        if (visualizerWindow) {
-            visualizerWindow->close();
+        if (visualizerWindow && visualizerVisible()) {
+            closeVisualizer();
             return;
         }
+        visualizerWindow = nullptr;
         QScreen *screen = windowHandle() ? windowHandle()->screen() : QGuiApplication::primaryScreen();
         openVisualizer(visualizerSettings.engine, screen);
     }
@@ -7803,10 +7803,10 @@ class Hippo : public Window {
             return;
         const int engine = 1 - activeVisualEngine;
         QTimer::singleShot(0, this, [this, previous, engine] {
-            if (!previous || visualizerWindow != previous || !previous->isVisible())
+            if (!previous || visualizerWindow != previous || !visualizerVisible())
                 return;
-            const QPointer<QScreen> screen = previous->screen();
-            previous->close();
+            const QPointer<QScreen> screen = visualizerScreen();
+            closeVisualizer();
             visualizerWindow = nullptr;
             openVisualizer(engine, screen ? screen.data() : QGuiApplication::primaryScreen());
         });
@@ -7815,7 +7815,7 @@ class Hippo : public Window {
         audio.setVisualizerDemand(true);
         auto openBuiltIn = [this, screen = QPointer<QScreen>(screen)] {
             activeVisualEngine = 0;
-            visualizerWindow = new VisualizerWindow(
+            auto *window = new VisualizerWindow(
                 visualizerSettings, screen ? screen.data() : QGuiApplication::primaryScreen(),
                 [this] { return audio.takeVisualizerPcm(); },
                 [this] { return visualizerLabel(); },
@@ -7824,17 +7824,18 @@ class Hippo : public Window {
                     visualizerSettings.effect = effect;
                     settings.setValue("visualEffect", effect);
                 }, !audio.file.isEmpty() && !audio.paused);
-            visualizerWindow->showFullScreen();
+            visualizerWindow = window;
+            window->showFullScreen();
         };
 #ifdef WITH_PROJECTM
         if (engine == 1) {
             activeVisualEngine = 1;
             audio.takeVisualizerPcm();
             auto fallback = [this, openBuiltIn] {
-                if (activeVisualEngine != 1 || !visualizerWindow || !visualizerWindow->isVisible())
+                if (activeVisualEngine != 1 || !visualizerWindow || !visualizerVisible())
                     return;
                 searchStatus = "projectM could not start; using the built-in demoscene visualizer";
-                visualizerWindow->close();
+                closeVisualizer();
                 visualizerWindow = nullptr;
                 QTimer::singleShot(0, this, [this, openBuiltIn] {
                     if (!visualizerWindow)
@@ -8418,7 +8419,7 @@ class Hippo : public Window {
         }
         if (view == 2)
             first = directory.right(chars);
-        if (view == 3)
+        if (view == 3 && (searchBusy || audio.file.isEmpty()))
             second = searchBusy ? searchWaitLabel()
                                 : (searchStatus.isEmpty() ? catalogue.status : searchStatus);
         if (!download.status.isEmpty())
@@ -9400,7 +9401,7 @@ class Hippo : public Window {
                     prefs.update();
                 }
             }
-            audio.setVisualizerDemand(visualizerWindow && widgetIsExposed(*visualizerWindow));
+            audio.setVisualizerDemand(visualizerWindow && visualizerExposed());
             const auto scopeVisible = [this](int index) {
                 return scopes[index].exposed() && !scopes[index].folded;
             };
@@ -9422,40 +9423,41 @@ class Hippo : public Window {
         if (event->type() == QEvent::KeyPress) {
             auto *key = static_cast<QKeyEvent *>(event);
             const auto blocked = Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier;
-            if (visualizerWindow && !(key->modifiers() & (blocked | Qt::ShiftModifier)) &&
+            auto *widget = qobject_cast<QWidget *>(watched);
+            auto *window = qobject_cast<QWindow *>(watched);
+            while (window && window->parent())
+                window = window->parent();
+            const QWindow *visualizerWin = visualizerWindowHandle();
+            const bool onVisualizer =
+                (widget && visualizerWindow && widget->window() == visualizerWindow.data()) ||
+                (window && visualizerWin && window == visualizerWin);
+            if (visualizerWindow && onVisualizer &&
+                !(key->modifiers() & (blocked | Qt::ShiftModifier)) &&
                 (key->key() == Qt::Key_Tab || key->key() == Qt::Key_K || key->key() == Qt::Key_L)) {
-                auto *widget = qobject_cast<QWidget *>(watched);
-                auto *window = qobject_cast<QWindow *>(watched);
-                while (window && window->parent())
-                    window = window->parent();
-                if ((widget && widget->window() == visualizerWindow) ||
-                    (window && window == visualizerWindow->windowHandle())) {
-                    if (!key->isAutoRepeat()) {
-                        if (key->key() == Qt::Key_Tab)
-                            switchVisualizer();
-                        else
-                            action(key->key() == Qt::Key_K ? 0 : 6);
-                    }
-                    return true;
+                if (!key->isAutoRepeat()) {
+                    if (key->key() == Qt::Key_Tab)
+                        switchVisualizer();
+                    else
+                        action(key->key() == Qt::Key_K ? 0 : 6);
                 }
+                return true;
             }
             if (key->key() >= Qt::Key_1 && key->key() <= Qt::Key_5 &&
                 !(key->modifiers() & blocked)) {
-                auto *widget = qobject_cast<QWidget *>(watched);
+                bool auxiliary = visualizerWindow && onVisualizer;
                 if (widget) {
                     QWidget *top = widget->window();
-                    bool auxiliary = top == &info || top == &prefs || top == shortcutsWindow;
+                    auxiliary = auxiliary || top == &info || top == &prefs ||
+                                top == shortcutsWindow;
                     for (auto &scope : scopes)
                         auxiliary = auxiliary || top == &scope;
-                    if (visualizerWindow && top == visualizerWindow.data())
-                        auxiliary = true;
-                    if (auxiliary) {
-                        if (key->key() == Qt::Key_5)
-                            toggleVisualizer();
-                        else
-                            toggle(scopes[key->key() - Qt::Key_1]);
-                        return true;
-                    }
+                }
+                if (auxiliary) {
+                    if (key->key() == Qt::Key_5)
+                        toggleVisualizer();
+                    else
+                        toggle(scopes[key->key() - Qt::Key_1]);
+                    return true;
                 }
             }
         }
