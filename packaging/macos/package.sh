@@ -106,8 +106,30 @@ exit 0
 SCRIPT
 chmod +x "$PKG_SCRIPTS/postinstall"
 PKG_OUTPUT="$BUILD_DIR/HippoPlayer-${VERSION}-macOS-${ARCH_LABEL}.pkg"
+COMPONENT_PLIST="$STAGE/component.plist"
+cat > "$COMPONENT_PLIST" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+    <dict>
+        <key>BundleIsRelocatable</key>
+        <false/>
+        <key>BundleIsVersionChecked</key>
+        <true/>
+        <key>BundleHasStrictIdentifier</key>
+        <true/>
+        <key>BundleOverwriteAction</key>
+        <string>upgrade</string>
+        <key>RootRelativeBundlePath</key>
+        <string>Applications/HippoPlayer.app</string>
+    </dict>
+</array>
+</plist>
+PLIST
 rm -f "$PKG_OUTPUT"
 pkgbuild --root "$PKG_ROOT" \
+    --component-plist "$COMPONENT_PLIST" \
     --identifier org.hippoplayer.hippoplayer \
     --version "$VERSION" \
     --install-location / \
