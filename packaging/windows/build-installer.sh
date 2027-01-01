@@ -24,8 +24,10 @@ if [ -z "$ISCC" ]; then
     for candidate in \
         "$(command -v iscc 2>/dev/null || true)" \
         "$(command -v iscc.exe 2>/dev/null || true)" \
-        "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" \
-        "/c/Program Files/Inno Setup 6/ISCC.exe"; do
+        "/c/Program Files/Inno Setup 7/ISCC.exe" \
+        "/c/Program Files (x86)/Inno Setup 7/ISCC.exe" \
+        "/c/Program Files/Inno Setup 6/ISCC.exe" \
+        "/c/Program Files (x86)/Inno Setup 6/ISCC.exe"; do
         if [ -n "$candidate" ] && [ -x "$candidate" ]; then
             ISCC="$candidate"
             break
