@@ -26,6 +26,7 @@
 #include "scrobbler.h"
 #include "modland.h"
 #include "ytdlp.h"
+#include "updater.h"
 #ifdef Q_OS_MACOS
 #include "macos_window.h"
 #endif
@@ -58,6 +59,7 @@
 #include <QComboBox>
 #include <QCollator>
 #include <QDateTime>
+#include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFormLayout>
@@ -81,6 +83,8 @@
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QScreen>
+#include <QClipboard>
+#include <QSysInfo>
 #include <QSet>
 #include <QWindow>
 #include <QMouseEvent>
@@ -96,6 +100,7 @@
 #include <complex>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <memory>
 #include <atomic>
 #ifdef Q_OS_LINUX
@@ -109,10 +114,11 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <shellapi.h>
 #endif
 
 #ifndef HIPPO_VERSION
-#define HIPPO_VERSION "1.1.9"
+#define HIPPO_VERSION "1.2.0"
 #endif
 
 const QColor grey("#aaaaaa"), blue("#6688bb"), black("#000000"), white("#ffffff");
@@ -3079,7 +3085,10 @@ class Hippo : public Window {
     QSettings settings;
     Scrobbler scrobbler;
     QTimer timer;
+    QTimer updateCheckTimer;
+    Updater updater;
     Window info{"Module Information"}, prefs{"HippoPlayer Preferences"};
+    Window updateNotice{"HippoPlayer Update"};
     QPointer<Window> shortcutsWindow;
     std::array<Window, 4> scopes{Window("HippoScope"), Window("Spectrum"), Window("PatternScope"),
                                  Window("Channel meters")};
@@ -3169,6 +3178,18 @@ class Hippo : public Window {
     VisualizerSettings visualizerSettings;
     QPointer<QObject> visualizerWindow;
     int activeVisualEngine = 0;
+    enum class UpdatePhase { Idle, Checking, Available, Downloading, Downloaded, Error };
+    UpdatePhase updatePhase = UpdatePhase::Idle;
+    UpdateInfo updateInfo;
+    UpdateAsset updateAsset;
+    QString updateStatus;
+    QString updateDownloadPath;
+    QString updateNoticeDismissedVersion;
+    QString updatePlatformKey;
+    InstallInfo updateInstall;
+    int updateProgress = 0;
+    bool updateChecks = true;
+    bool safeStartMode = false;
     int prefsTab = 0;
     int view = 0, selected = 0, top = 0, mode = 0, infoTop = 0;
     QSet<int> selection;
@@ -8613,6 +8634,380 @@ class Hippo : public Window {
                              : "Drop files here or use Add");
         }
     }
+    bool isWindowsInstalledUpdate() const {
+        return updatePlatformKey == "windows-x64-installed";
+    }
+    bool isWindowsPortableUpdate() const {
+        return updatePlatformKey == "windows-x64-portable";
+    }
+    bool isMacUpdate() const { return updatePlatformKey.startsWith("macos-"); }
+    bool isLinuxUpdate() const { return updatePlatformKey.startsWith("linux-"); }
+    QString updateManifestUrl() const {
+        const QString override = qEnvironmentVariable("HIPPO_UPDATE_MANIFEST_URL").trimmed();
+        if (!override.isEmpty())
+            return override;
+        return "https://github.com/Trez-zerT/hippoplayer-multiplatform/releases/latest/download/update-manifest.json";
+    }
+    QString updateReleaseUrl() const {
+        return updateInfo.releaseUrl.isEmpty() ? Updater::releasePageUrl() : updateInfo.releaseUrl;
+    }
+    QString macFixCommand() const {
+        QString path;
+#ifdef Q_OS_MACOS
+        path = Updater::macBundlePath();
+        if (path.isEmpty() || !Updater::isMacInApplications())
+            path = "/Applications/HippoPlayer.app";
+#else
+        path = "/Applications/HippoPlayer.app";
+#endif
+        auto quote = [](QString value) {
+            value.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+            return "'" + value + "'";
+        };
+        return "xattr -dr com.apple.quarantine " + quote(path) + " && open " + quote(path);
+    }
+    static QStringList wrapUpdateText(const QString &value, int chars) {
+        QStringList result;
+        const QStringList paragraphs = value.split('\n');
+        for (const QString &paragraph : paragraphs) {
+            const QStringList words = paragraph.simplified().split(' ', Qt::SkipEmptyParts);
+            if (words.isEmpty()) {
+                result << QString();
+                continue;
+            }
+            QString line;
+            for (const QString &word : words) {
+                if (line.isEmpty())
+                    line = word;
+                else if (line.size() + 1 + word.size() <= chars)
+                    line += " " + word;
+                else {
+                    result << line;
+                    line = word;
+                }
+            }
+            if (!line.isEmpty())
+                result << line;
+        }
+        return result;
+    }
+    void refreshUpdateUi() {
+        if (updateNotice.isVisible())
+            updateNotice.update();
+        if (prefs.isVisible())
+            prefs.update();
+    }
+    void placeUpdateNotice() {
+        QScreen *screen = windowHandle() ? windowHandle()->screen()
+                                          : QGuiApplication::primaryScreen();
+        if (!screen) {
+            updateNotice.move(geometry().topRight() + QPoint(12, 0));
+            return;
+        }
+        const QRect available = screen->availableGeometry();
+        int x = geometry().right() + 12;
+        int y = geometry().top();
+        if (x + updateNotice.width() > available.right() - 8)
+            x = geometry().left();
+        x = qBound(available.left() + 8, x, available.right() - updateNotice.width() - 8);
+        y = qBound(available.top() + 8, y, available.bottom() - updateNotice.height() - 8);
+        updateNotice.move(x, y);
+    }
+    void showUpdateNotice(bool force = false) {
+        if (updateInfo.version.isEmpty())
+            return;
+        if (!force && updateNoticeDismissedVersion == updateInfo.version)
+            return;
+        if (!updateNotice.isVisible()) {
+            placeUpdateNotice();
+            updateNotice.setAttribute(Qt::WA_ShowWithoutActivating, true);
+            updateNotice.show();
+        }
+        updateNotice.update();
+    }
+    QString updatePrimaryShortLabel() const {
+        if (updatePhase == UpdatePhase::Downloading)
+            return "Downloading";
+        if (updatePhase == UpdatePhase::Downloaded) {
+            if (isWindowsInstalledUpdate())
+                return "Install";
+            if (isWindowsPortableUpdate())
+                return "Open folder";
+            if (isMacUpdate())
+                return "Open installer";
+            return "Release page";
+        }
+        if (isLinuxUpdate() || !updateAsset.isValid())
+            return "Release page";
+        if (isWindowsInstalledUpdate())
+            return "Download";
+        if (isWindowsPortableUpdate())
+            return "Download";
+        return isMacUpdate() ? "Download PKG" : "Release page";
+    }
+    QString updatePrimaryLabel() const {
+        if (updatePhase == UpdatePhase::Downloading)
+            return QString("Downloading %1%").arg(updateProgress);
+        if (updatePhase == UpdatePhase::Downloaded) {
+            if (isWindowsInstalledUpdate())
+                return "Install update";
+            if (isWindowsPortableUpdate())
+                return "Open Downloads folder";
+            if (isMacUpdate())
+                return "Open downloaded installer";
+            return "Open release page";
+        }
+        if (isLinuxUpdate() || !updateAsset.isValid())
+            return "Open release page";
+        if (isWindowsInstalledUpdate())
+            return "Download Windows installer";
+        if (isWindowsPortableUpdate())
+            return "Download portable ZIP";
+        return isMacUpdate() ? "Download macOS PKG" : "Open release page";
+    }
+    void openUpdateReleasePage() {
+        QDesktopServices::openUrl(QUrl(updateReleaseUrl()));
+    }
+    void copyMacFixCommand() {
+        QGuiApplication::clipboard()->setText(macFixCommand());
+        updateStatus = "Terminal command copied to clipboard";
+        refreshUpdateUi();
+    }
+    void drawUpdateNotice(QPainter &p, int w, int h) {
+        const int y = titleHeight + 5;
+        const int chars = (w - 18) / 8;
+        text(p, 9, y, ("HippoPlayer " + updateInfo.version + " is available").left(chars));
+        text(p, 9, y + 10, ("Installed: " + QString(HIPPO_VERSION)).left(chars));
+        QStringList lines;
+        if (updatePhase == UpdatePhase::Downloading)
+            lines << QString("Downloading update: %1%").arg(updateProgress);
+        else if (updatePhase == UpdatePhase::Downloaded)
+            lines << "Downloaded and verified.";
+        else if (updatePhase == UpdatePhase::Error)
+            lines << updateStatus;
+        else if (isWindowsInstalledUpdate())
+            lines << "Download when you are ready to update.";
+        else if (isWindowsPortableUpdate())
+            lines << "Download the new portable ZIP; current copy stays untouched.";
+        else if (isMacUpdate())
+            lines << "Download the PKG installer; you authenticate the install.";
+        else
+            lines << "Open the release page to download manually.";
+        if (updatePhase == UpdatePhase::Downloaded && !updateDownloadPath.isEmpty()) {
+            lines << "Saved: " + QFileInfo(updateDownloadPath).fileName();
+        }
+        const auto wrapped = wrapUpdateText(lines.join(' '), chars);
+        int lineY = y + 23;
+        for (int i = 0; i < wrapped.size() && i < 3; ++i, lineY += 9)
+            text(p, 9, lineY, wrapped.at(i).left(chars));
+        const int buttonY = h - 22;
+        const bool hasPrimary = updateInfo.version.size() && updatePhase != UpdatePhase::Downloading;
+        if (hasPrimary) {
+            const int primaryWidth = isMacUpdate() ? 102 : 120;
+            updateNotice.gadget(p, {9, buttonY, primaryWidth, 14}, updatePrimaryShortLabel(),
+                                "Update action", [this](bool) { performUpdatePrimary(); },
+                                true, {}, {}, white);
+        }
+        if (isMacUpdate()) {
+            updateNotice.gadget(p, {117, buttonY, 94, 14}, "Copy fix command",
+                                "Copy the xattr command and open command to the clipboard",
+                                [this](bool) { copyMacFixCommand(); });
+        }
+        updateNotice.gadget(p, {w - 55, buttonY, 46, 14}, "Later",
+                            "Dismiss until the next update check", [this](bool) { updateNotice.close(); });
+    }
+    void downloadUpdate() {
+        if (!updateAsset.isValid()) {
+            openUpdateReleasePage();
+            return;
+        }
+        if (updatePhase == UpdatePhase::Downloading)
+            return;
+        QString directory;
+        if (isWindowsInstalledUpdate()) {
+            directory = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) +
+                        "/updates";
+        } else {
+            directory = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+            if (directory.isEmpty())
+                directory = QDir::homePath() + "/Downloads";
+        }
+        QDir().mkpath(directory);
+        const QString destination = QDir(directory).absoluteFilePath(updateAsset.asset);
+        updateDownloadPath.clear();
+        updateProgress = 0;
+        updatePhase = UpdatePhase::Downloading;
+        updateStatus = "Downloading update... 0%";
+        refreshUpdateUi();
+        const auto guard = QPointer<Hippo>(this);
+        updater.download(
+            updateAsset, destination,
+            [this, guard, expected = updateAsset.size](qint64 received, qint64 total) {
+                if (!guard)
+                    return;
+                const qint64 full = total > 0 ? total : expected;
+                const int percent =
+                    full > 0 ? int(qBound<qint64>(qint64(0), received * 100 / full, qint64(100))) : 0;
+                if (percent == updateProgress)
+                    return;
+                updateProgress = percent;
+                updateStatus = QString("Downloading update... %1%").arg(percent);
+                refreshUpdateUi();
+            },
+            [this, guard](bool ok, const QString &saved, const QString &error) {
+                if (!guard)
+                    return;
+                if (!ok) {
+                    updatePhase = UpdatePhase::Error;
+                    updateStatus = "Download failed: " + error;
+                    refreshUpdateUi();
+                    return;
+                }
+                updateDownloadPath = saved;
+                updateProgress = 100;
+                updatePhase = UpdatePhase::Downloaded;
+                if (isWindowsInstalledUpdate())
+                    updateStatus = "Update downloaded and verified. Ready to install.";
+                else if (isWindowsPortableUpdate())
+                    updateStatus = "Portable ZIP saved to " + saved;
+                else if (isMacUpdate())
+                    updateStatus = "Installer saved to " + saved;
+                else
+                    updateStatus = "Downloaded to " + saved;
+                updateNoticeDismissedVersion.clear();
+                showUpdateNotice(true);
+                refreshUpdateUi();
+            });
+    }
+    void installWindowsUpdate() {
+#ifdef Q_OS_WIN
+        if (updateDownloadPath.isEmpty() || !QFileInfo::exists(updateDownloadPath)) {
+            updatePhase = UpdatePhase::Error;
+            updateStatus = "The downloaded installer is missing. Download it again.";
+            refreshUpdateUi();
+            return;
+        }
+        QStringList args{"/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+                         "/CLOSEAPPLICATIONS", "/RELAUNCH=1",
+                         updateInstall.allUsers ? "/ALLUSERS" : "/CURRENTUSER"};
+        save();
+        bool launched = false;
+        if (updateInstall.allUsers) {
+            const std::wstring verb = L"runas";
+            const std::wstring file = QDir::toNativeSeparators(updateDownloadPath).toStdWString();
+            const std::wstring params = args.join(' ').toStdWString();
+            SHELLEXECUTEINFOW info{};
+            info.cbSize = sizeof(info);
+            info.fMask = SEE_MASK_NOCLOSEPROCESS;
+            info.lpVerb = verb.c_str();
+            info.lpFile = file.c_str();
+            info.lpParameters = params.c_str();
+            info.nShow = SW_SHOWNORMAL;
+            launched = ShellExecuteExW(&info) != FALSE;
+            if (launched && info.hProcess)
+                CloseHandle(info.hProcess);
+        } else {
+            launched = QProcess::startDetached(updateDownloadPath, args);
+        }
+        if (!launched) {
+            updatePhase = UpdatePhase::Error;
+            updateStatus = updateInstall.allUsers
+                               ? "Could not start the installer (UAC may have been cancelled)."
+                               : "Could not start the installer.";
+            refreshUpdateUi();
+            return;
+        }
+        QTimer::singleShot(120, this, [this] { close(); });
+#else
+        Q_UNUSED(updateDownloadPath);
+#endif
+    }
+    void openDownloadedMacInstaller() {
+#ifdef Q_OS_MACOS
+        if (updateDownloadPath.isEmpty() || !QFileInfo::exists(updateDownloadPath)) {
+            updatePhase = UpdatePhase::Error;
+            updateStatus = "The downloaded installer is missing. Download it again.";
+            refreshUpdateUi();
+            return;
+        }
+        save();
+        if (!QProcess::startDetached("/usr/bin/open", {updateDownloadPath})) {
+            updatePhase = UpdatePhase::Error;
+            updateStatus = "Could not open the downloaded installer.";
+            refreshUpdateUi();
+            return;
+        }
+        QTimer::singleShot(120, this, [this] { close(); });
+#endif
+    }
+    void performUpdatePrimary() {
+        if (updatePhase == UpdatePhase::Downloading)
+            return;
+        if (updatePhase == UpdatePhase::Downloaded) {
+            if (isWindowsInstalledUpdate()) {
+                installWindowsUpdate();
+            } else if (isWindowsPortableUpdate()) {
+                QDesktopServices::openUrl(
+                    QUrl::fromLocalFile(QFileInfo(updateDownloadPath).absolutePath()));
+            } else if (isMacUpdate()) {
+                openDownloadedMacInstaller();
+            } else {
+                openUpdateReleasePage();
+            }
+            return;
+        }
+        if (updatePhase == UpdatePhase::Available || updatePhase == UpdatePhase::Error) {
+            if (isLinuxUpdate() || !updateAsset.isValid())
+                openUpdateReleasePage();
+            else
+                downloadUpdate();
+        }
+    }
+    void checkForUpdates(bool manual) {
+        if (updatePhase == UpdatePhase::Checking || updatePhase == UpdatePhase::Downloading)
+            return;
+        if (!manual && !updateChecks)
+            return;
+        if (manual)
+            updateNoticeDismissedVersion.clear();
+        updatePhase = UpdatePhase::Checking;
+        updateStatus = "Checking for updates...";
+        refreshUpdateUi();
+        const auto guard = QPointer<Hippo>(this);
+        updater.check(updateManifestUrl(),
+                      [this, guard, manual](bool ok, const UpdateInfo &info,
+                                            const QString &error) {
+            if (!guard)
+                return;
+            settings.setValue("updateLastCheck", QDateTime::currentSecsSinceEpoch());
+            if (!ok) {
+                updatePhase = UpdatePhase::Error;
+                updateStatus = "Update check failed: " + error;
+                refreshUpdateUi();
+                return;
+            }
+            if (!Updater::versionNewer(info.version, HIPPO_VERSION)) {
+                updatePhase = UpdatePhase::Idle;
+                updateInfo = {};
+                updateAsset = {};
+                updateDownloadPath.clear();
+                updateStatus = "HippoPlayer is up to date (" HIPPO_VERSION ")";
+                refreshUpdateUi();
+                update();
+                return;
+            }
+            updateInfo = info;
+            updateAsset = info.assets.value(updatePlatformKey);
+            updateDownloadPath.clear();
+            updateProgress = 0;
+            updatePhase = UpdatePhase::Available;
+            updateStatus = "HippoPlayer " + info.version + " is available";
+            if (manual || updateNoticeDismissedVersion != info.version)
+                showUpdateNotice();
+            refreshUpdateUi();
+            update();
+        });
+    }
     static constexpr int prefsPageY = titleHeight + 49;
     void resizeAll(qreal z) {
         if (!allowResize)
@@ -8620,14 +9015,15 @@ class Hippo : public Window {
         dimensions(264, titleHeight + 126, z);
         info.dimensions(264, 100, z);
         prefs.dimensions(264, prefsPageY + 164, z);
+        updateNotice.dimensions(300, 108, z);
         for (int i = 0; i < 4; i++)
             scopes[i].dimensions(i == 2 ? 360 : 264, 96, z);
     }
     void preferences(QPainter &p, int, int) {
         const QString tabs[] = {"General", "SID", "Modland", "List", "Visualizer", "Scrobble",
-                                "YouTube"};
+                                "YouTube", "Updates"};
         const int tabX[] = {9, 87, 177}, tabW[] = {78, 90, 78};
-        for (int i = 0; i < 7; ++i) {
+        for (int i = 0; i < 8; ++i) {
             const int col = i % 3;
             prefs.gadget(p, {tabX[col], titleHeight + 2 + (i / 3) * 15, tabW[col], 13},
                          tabs[i], tabs[i] + " preferences",
@@ -8963,6 +9359,62 @@ class Hippo : public Window {
             text(p, 9, y0 + 82, "Ctrl+G: download selected YouTube audio");
             text(p, 9, y0 + 94, "Cookies may risk account restrictions");
             text(p, 9, y0 + 106, ytdlp.status().left(30));
+        } else if (prefsTab == 7) {
+            prefs.gadget(p, {9, y0, 246, 14},
+                         updateChecks ? "Automatic update checks: On" : "Automatic update checks: Off",
+                         "Check GitHub Releases after launch for newer versions",
+                         [this](bool) {
+                             updateChecks = !updateChecks;
+                             settings.setValue("updateCheck", updateChecks);
+                             if (!updateChecks) {
+                                 updater.cancel();
+                                 if (updatePhase == UpdatePhase::Checking ||
+                                     updatePhase == UpdatePhase::Downloading) {
+                                     updatePhase = UpdatePhase::Idle;
+                                     updateStatus = "Automatic update checks are off";
+                                 }
+                             } else if (updatePhase == UpdatePhase::Idle) {
+                                 updateStatus = "Automatic update checks are on";
+                             }
+                             refreshUpdateUi();
+                         },
+                         updateChecks);
+            prefs.gadget(p, {9, y0 + 17, 120, 14}, "Check now",
+                         "Check GitHub Releases for a newer version",
+                         [this](bool) { checkForUpdates(true); });
+            prefs.gadget(p, {132, y0 + 17, 123, 14}, "Release page",
+                         "Open the latest GitHub release in a browser",
+                         [this](bool) { openUpdateReleasePage(); });
+            if (!updateInfo.version.isEmpty() &&
+                updatePhase != UpdatePhase::Checking && updatePhase != UpdatePhase::Idle) {
+                prefs.gadget(p, {9, y0 + 34, 246, 14}, updatePrimaryLabel(),
+                             "Download or install the available update",
+                             [this](bool) { performUpdatePrimary(); });
+            }
+            QStringList statusLines;
+            if (!updateStatus.isEmpty())
+                statusLines = wrapUpdateText(updateStatus, 30);
+            else
+                statusLines << "Not checked yet";
+            for (int i = 0; i < statusLines.size() && i < 3; ++i)
+                text(p, 9, y0 + 55 + i * 9, statusLines.at(i).left(30));
+            if (isMacUpdate()) {
+                prefs.gadget(p, {9, y0 + 86, 246, 14}, "Copy Terminal fix command",
+                             "Copy xattr and open command to launch the updated app from Applications",
+                             [this](bool) { copyMacFixCommand(); });
+                const QStringList commandLines = wrapUpdateText(macFixCommand(), 30);
+                for (int i = 0; i < commandLines.size() && i < 4; ++i)
+                    text(p, 9, y0 + 104 + i * 8, commandLines.at(i).left(30));
+            } else if (isWindowsPortableUpdate()) {
+                text(p, 9, y0 + 91, "Portable copy: download only;");
+                text(p, 9, y0 + 101, "your current folder is not changed.");
+            } else if (isWindowsInstalledUpdate()) {
+                text(p, 9, y0 + 91, "Installed copy: restart after update.");
+                text(p, 9, y0 + 101, "Unsigned builds may show a UAC prompt.");
+            } else {
+                text(p, 9, y0 + 91, "Manual AppImage installs can open");
+                text(p, 9, y0 + 101, "the release page to download.");
+            }
         }
 
         prefs.gadget(p, {9, y0 + 145, 120, 14}, "Save", "Save settings", [this](bool) {
@@ -9119,6 +9571,11 @@ class Hippo : public Window {
 #endif
         audio.finished = [this] { advance = true; };
         scrobbler.load(settings);
+        updateChecks = settings.value("updateCheck", true).toBool();
+        updateInstall = Updater::detectInstall();
+        updatePlatformKey = Updater::platformKey(updateInstall.installed);
+        updateStatus = updateChecks ? "Not checked yet"
+                                    : "Automatic update checks are off";
         audio.mediaProgress = [this](quint64 serial, qint64 delta) {
             if (!scrobbler.isEnabled() || !scrobbler.hasToken())
                 return;
@@ -9243,6 +9700,13 @@ class Hippo : public Window {
         };
         prefs.draw = [this](auto &p, int w, int h) { preferences(p, w, h); };
         info.draw = [this](auto &p, int w, int h) { information(p, w, h); };
+        updateNotice.setObjectName(QString());
+        updateNotice.allowResize = false;
+        updateNotice.draw = [this](auto &p, int w, int h) { drawUpdateNotice(p, w, h); };
+        updateNotice.closed = [this] {
+            if (!updateInfo.version.isEmpty())
+                updateNoticeDismissedVersion = updateInfo.version;
+        };
         for (int i = 0; i < 4; i++)
             scopes[i].draw = [this, i](auto &p, int w, int h) { scope(p, w, h, i); };
         auto bindClosed = [this](Window &win) {
@@ -9418,6 +9882,22 @@ class Hippo : public Window {
         });
         timer.start(33);
         requestArchiveMetadata();
+        updateCheckTimer.setInterval(6 * 60 * 60 * 1000);
+        connect(&updateCheckTimer, &QTimer::timeout, this, [this] {
+            if (safeStartMode || !updateChecks)
+                return;
+            const qint64 last = settings.value("updateLastCheck", 0).toLongLong();
+            if (QDateTime::currentSecsSinceEpoch() - last >= 24 * 60 * 60)
+                checkForUpdates(false);
+        });
+        updateCheckTimer.start();
+        QTimer::singleShot(8000, this, [this] {
+            if (safeStartMode || !updateChecks)
+                return;
+            const qint64 last = settings.value("updateLastCheck", 0).toLongLong();
+            if (QDateTime::currentSecsSinceEpoch() - last >= 24 * 60 * 60)
+                checkForUpdates(false);
+        });
     }
     bool eventFilter(QObject *watched, QEvent *event) override {
         if (event->type() == QEvent::KeyPress) {
@@ -9488,6 +9968,7 @@ class Hippo : public Window {
         settings.setValue("folderDividerColor", folderDividerColor);
         settings.setValue("folderDividerDepth", folderDividerDepth);
         settings.setValue("albumDividerSource", albumDividerSource);
+        settings.setValue("updateCheck", updateChecks);
         settings.setValue("sortKey", int(currentSortKey));
         settings.setValue("sortDescending", currentSortDescending);
         settings.setValue("sortVersion", 1);
@@ -10151,6 +10632,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     Hippo hip;
+    hip.safeStartMode = safeStart;
     app.setDesktopFileName("hippoplayer");
     app.setWindowIcon(QIcon(assetPath("hippo-blue.png")));
     QLocalServer instanceServer;

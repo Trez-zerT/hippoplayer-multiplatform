@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Bundle Qt into HippoPlayer.app, ad-hoc sign it and create a DMG.
+# Bundle Qt into HippoPlayer.app, ad-hoc sign it and create DMG and PKG installers.
 # Run on macOS after packaging/macos/build-deps.sh and a Release build.
 set -euo pipefail
 
@@ -92,6 +92,32 @@ for attempt in 1 2 3 4 5; do
     sleep 5
 done
 
+# Unsigned PKG installer for authenticated installs and in-app updates. The
+# postinstall clears Gatekeeper's quarantine flag from the installed app.
+PKG_ROOT="$STAGE/pkgroot"
+PKG_SCRIPTS="$STAGE/pkg-scripts"
+rm -rf "$PKG_ROOT" "$PKG_SCRIPTS"
+mkdir -p "$PKG_ROOT/Applications" "$PKG_SCRIPTS"
+ditto "$APP" "$PKG_ROOT/Applications/HippoPlayer.app"
+cat > "$PKG_SCRIPTS/postinstall" <<'SCRIPT'
+#!/bin/sh
+/usr/bin/xattr -dr com.apple.quarantine "/Applications/HippoPlayer.app" >/dev/null 2>&1 || true
+exit 0
+SCRIPT
+chmod +x "$PKG_SCRIPTS/postinstall"
+PKG_OUTPUT="$BUILD_DIR/HippoPlayer-${VERSION}-macOS-${ARCH_LABEL}.pkg"
+rm -f "$PKG_OUTPUT"
+pkgbuild --root "$PKG_ROOT" \
+    --identifier org.hippoplayer.hippoplayer \
+    --version "$VERSION" \
+    --install-location / \
+    --scripts "$PKG_SCRIPTS" \
+    "$PKG_OUTPUT"
+if ! pkgutil --payload-files "$PKG_OUTPUT" | grep -q 'HippoPlayer.app/Contents/MacOS/HippoPlayer'; then
+    echo "PKG payload is missing HippoPlayer.app/Contents/MacOS/HippoPlayer" >&2
+    exit 1
+fi
+
 # Verify the bundled executable loads its libraries and starts without
 # inheriting Qt or library paths from the build machine.
 if [ "$ARCH_LABEL" = "$(uname -m)" ]; then
@@ -102,3 +128,5 @@ else
 fi
 shasum -a 256 "$OUTPUT"
 echo "Created $OUTPUT"
+shasum -a 256 "$PKG_OUTPUT"
+echo "Created $PKG_OUTPUT"

@@ -35,11 +35,13 @@ chmod +x HippoPlayer-1.1.4-linux-x86_64.AppImage
 ./HippoPlayer-1.1.4-linux-x86_64.AppImage
 ```
 
-The AppImage is self-contained. If your system lacks FUSE 2, run it with `--appimage-extract-and-run`. To update, download the newer release from GitHub Releases and replace the old AppImage; the release file name's version changes.
+The AppImage is self-contained. If your system lacks FUSE 2, run it with `--appimage-extract-and-run`. To update, download the newer release from GitHub Releases and replace the old AppImage; the release file name's version changes. Manual installs can enable the optional update notice in **Preferences → Updates**, which links to the latest release.
 
-## macOS (DMG)
+## macOS (DMG or PKG)
 
-Download `HippoPlayer-<version>-macOS-arm64.dmg` for Apple Silicon or `HippoPlayer-<version>-macOS-x86_64.dmg` for Intel. Open the DMG and drag **HippoPlayer** into **Applications**. The app requires macOS 14 or newer.
+Download `HippoPlayer-<version>-macOS-arm64.dmg` or `.pkg` for Apple Silicon, or the `x86_64` variant for Intel. The DMG lets you drag **HippoPlayer** into **Applications**; the PKG installs it into **Applications** with the standard macOS administrator authentication prompt. The app requires macOS 14 or newer.
+
+The app and PKG are ad-hoc signed and not notarized. When an update is available, HippoPlayer shows a non-blocking notice and can download the matching PKG or display a copy-ready `xattr` command for DMG installs. If Gatekeeper blocks a manually downloaded PKG or DMG, right-click it and choose **Open**, or use **System Settings → Privacy & Security → Open Anyway**.
 
 The app is ad-hoc signed and not notarized. If Gatekeeper blocks it:
 
@@ -55,8 +57,10 @@ The app is ad-hoc signed and not notarized. If Gatekeeper blocks it:
 
    Adjust the path if you installed the app elsewhere.
 
-## Windows (portable ZIP)
+## Windows (installer or portable ZIP)
 
-Download `HippoPlayer-<version>-windows-x64.zip`, extract the entire archive and run the **HippoPlayer.exe** at the top level. Keep the whole folder together when moving or updating it. No installer is needed.
+The installer `HippoPlayer-<version>-windows-x64-setup.exe` is recommended. It defaults to a per-user installation without elevation, offers an all-users installation into **Program Files**, and lets you choose the installation folder. It adds Start Menu and optional desktop shortcuts, optional playlist file associations and an uninstaller. Installed copies can check GitHub Releases in the background and install verified updates after you confirm.
 
-If SmartScreen warns that the unsigned app is unrecognized, choose **More info → Run anyway** for the copy downloaded from the Releases page.
+The portable `HippoPlayer-<version>-windows-x64.zip` remains available: extract the entire archive and run the **HippoPlayer.exe** at the top level. Keep the whole folder together. Portable copies can download a newer ZIP after an update notification, but do not modify the current folder.
+
+If SmartScreen warns that the unsigned installer or app is unrecognized, choose **More info → Run anyway** for the file downloaded from the Releases page.

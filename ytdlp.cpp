@@ -42,7 +42,7 @@
 #endif
 
 #ifndef HIPPO_VERSION
-#define HIPPO_VERSION "1.1.9"
+#define HIPPO_VERSION "1.2.0"
 #endif
 
 static bool systemJsRuntimeAvailable() {

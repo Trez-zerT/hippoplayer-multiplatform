@@ -1,3 +1,10 @@
+## What's new in 1.2.0
+
+- **Windows installer and self-updates:** Windows now ships a proper installer alongside the portable ZIP. It defaults to a per-user install without elevation, offers an all-users install into Program Files, lets you choose the folder, and adds Start Menu/optional desktop shortcuts, optional playlist associations and an uninstaller. Installed copies can check GitHub Releases in the background and install verified updates after you confirm; portable copies only offer to download the new ZIP.
+- **macOS installer and update notifications:** macOS now ships an unsigned PKG installer alongside the DMG, which asks for administrator authentication and clears the quarantine flag from the installed app. Update checking is optional and enabled by default on all platforms; when an update is available, a non-blocking notice appears with download/open actions, and macOS also offers a copy-ready `xattr` command for DMG installs.
+- **Linux update notifications:** manual AppImage installs can show an optional update notification with a link to the latest GitHub release; Gear Lever users can keep updating through Gear Lever.
+- **Windows fixes:** projectM now runs as a standalone top-level OpenGL window instead of an embedded child window, fixing the freeze on Windows; the Windows window/taskbar icon now uses the correct proportions; and the search view shows playback position and subsong information once a search result starts playing instead of leaving the match count in the status line.
+
 ## What's new in 1.1.9
 
 - **Improved playlist sorting** using the track, disc, album, artist and year tags embedded in music files. Folder imports now default to album, disc and track order, so tracks from different albums in one folder no longer mix together by filename. The **Sort by** menu adds album year, artist, folder date and file date choices, both directions; folder dividers no longer block sorting, and rows show the chosen order immediately.
@@ -43,14 +50,6 @@
 - **Sidplayer and Modland:** Sidplayer `.mus` folder imports and Modland search are fixed. The SID filter now includes complete Stereo Sidplayer pairs and downloads the companion `.str` automatically; saving a stereo tune writes both files.
 - **Reliability and performance:** fixed final audio blocks being dropped while draining, stopped unnecessary PCM snapshot activity when idle or paused, cancelled delayed radio-playlist responses after Stop, fixed album-sort cancellation when switching views, and moved metadata reads and folder checks off the GUI thread. The executable is smaller and built-in visualizer scaling is substantially faster.
 - Optional experimental MSX, FAC SoundTracker 2 and Doom/DMX playback decoders remain local build options and are not included in these packages.
-
-## What's new in 1.2.0
-
-- **Scrobbling:** added optional ListenBrainz and ListenBrainz-compatible scrobbling to **Preferences → Scrobble**. Enter a personal token for `https://api.listenbrainz.org` or your own compatible API base URL, test the connection, and enable scrobbling. HippoPlayer checks the token automatically at startup and sends **Now Playing** plus a listen after 50% of a track or four minutes of playback. Pauses and seeks don't count as playback, repeated tracks are submitted once, and tracks must be longer than 30 seconds with artist and title metadata. Radio streams, tracker modules and chiptunes are excluded. Failed submissions aren't queued. Tokens are session-only unless **Remember: Yes** is enabled, in which case they are stored unencrypted in local settings.
-- **Preferences layout:** the tabs are now arranged in two rows: **General**, **SID**, **Modland** on the first row and **List**, **Visualizer**, **Scrobble** on the second, restoring the full **Visualizer** label.
-- **Built-in visualizers:** the plasma effect now drifts slowly like a lava lamp with a gentler music-driven colour and brightness pulse. The starfield gained a striped horizon sun, bass-driven warp surges and star glints, and pulsing horizon and floor-grid lights; the floor's travel speed is unchanged. Built-in audio reactions use smoothed envelopes to stay controlled.
-- **projectM fixes:** preset loading now parses decimal numbers consistently regardless of the system locale, fixing blank or corrupted presets under comma-decimal locales. macOS blur-texture presets now preserve the active framebuffer, fixing failures on the offscreen renderer. Full-screen projectM animation was verified on Apple Silicon (M1 Pro); Linux remains verified, and the Windows projectM fix from 1.1.2 still awaits native GPU verification.
-- **Linux ARM64 (Raspberry Pi 4/5):** added a self-contained `linux-aarch64` AppImage for 64-bit ARM systems. It requires glibc 2.38 or newer, such as 64-bit Raspberry Pi OS Trixie or newer, Debian 13+, or Ubuntu 24.04+. All release packages include projectM and its bundled presets.
 
 ## What's new in 1.1.2
 

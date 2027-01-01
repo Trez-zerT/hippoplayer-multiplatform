@@ -79,5 +79,6 @@ On ordinary home connections search, playback and saving work without manual set
 - **Modland** selects which formats appear in search results.
 - The online-media **Preferences** tab manages the self-updating yt-dlp and QuickJS binaries (including **Delete yt-dlp**), auto-update, optional browser cookies and extra yt-dlp arguments.
 - **Scrobble** connects to ListenBrainz or a compatible server. Set the server and token, test the connection, then enable scrobbling. **Remember** stores the token unencrypted in local settings; leave it off for session-only use.
+- **Updates** controls optional automatic update checks (on by default). **Check now** searches GitHub Releases; when a newer version exists, a non-blocking notice appears and can be dismissed. Windows installs can download, verify and install updates after confirmation (per-user installs update without elevation; all-users installs ask for UAC). Portable Windows copies only download the new ZIP. macOS offers the PKG installer and a copy-ready `xattr` command for DMG installs. Linux manual AppImage installs open the release page.
 - **Save** stores your preferences. **Ctrl+Q** saves and quits from the main player.
 - Save and download dialogs remember the last folder you chose.

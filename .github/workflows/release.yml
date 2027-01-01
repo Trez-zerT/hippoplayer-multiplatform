@@ -227,11 +227,24 @@ jobs:
           ccache --show-stats || true
       - name: Package DMG
         run: bash packaging/macos/package.sh build
-      - name: Upload macOS disk image
+      - name: Test macOS PKG installer
+        run: |
+          host_arch="$(uname -m)"
+          pkg="$(find build -maxdepth 1 -name "HippoPlayer-*-macOS-${host_arch}.pkg" -print -quit)"
+          if [ -z "$pkg" ]; then
+            echo "No matching ${host_arch} PKG; skipping cross-architecture install test"
+            exit 0
+          fi
+          sudo installer -allowUntrusted -pkg "$pkg" -target /
+          /Applications/HippoPlayer.app/Contents/MacOS/HippoPlayer --version
+          sudo rm -rf /Applications/HippoPlayer.app
+      - name: Upload macOS packages
         uses: actions/upload-artifact@v4
         with:
           name: HippoPlayer-${{ matrix.label }}
-          path: build/HippoPlayer-*-macOS-*.dmg
+          path: |
+            build/HippoPlayer-*-macOS-*.dmg
+            build/HippoPlayer-*-macOS-*.pkg
           if-no-files-found: error
       - name: Test bundled projectM
         if: github.event_name == 'workflow_dispatch' && (matrix.label == 'macOS-x86_64' || inputs.targets == 'arm64-macos-26')
@@ -293,11 +306,32 @@ jobs:
           cmake --build build --parallel
       - name: Package portable ZIP
         run: bash packaging/windows/package.sh build
-      - name: Upload Windows portable ZIP
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+      - name: Build Windows installer
+        run: bash packaging/windows/build-installer.sh build
+      - name: Test Windows installer
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem build/HippoPlayer-*-windows-x64-setup.exe | Select-Object -First 1
+          if (-not $installer) { throw "Windows installer not found" }
+          $target = Join-Path $env:RUNNER_TEMP "hippo-install-test"
+          Start-Process -FilePath $installer.FullName -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CURRENTUSER","/DIR=$target" -Wait
+          $app = Join-Path $target "app\HippoPlayer.exe"
+          if (-not (Test-Path $app)) { throw "Installed application missing: $app" }
+          & (Join-Path $target "app\HippoPlayer.exe") --version
+          $uninstaller = Join-Path $target "unins000.exe"
+          if (Test-Path $uninstaller) {
+            Start-Process -FilePath $uninstaller -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait
+          }
+      - name: Upload Windows packages
         uses: actions/upload-artifact@v4
         with:
           name: HippoPlayer-windows-x64
-          path: build/HippoPlayer-*-windows-x64.zip
+          path: |
+            build/HippoPlayer-*-windows-x64.zip
+            build/HippoPlayer-*-windows-x64-setup.exe
           if-no-files-found: error
       - name: Test portable projectM
         if: github.event_name == 'workflow_dispatch'
@@ -339,6 +373,14 @@ jobs:
           else:
               raise SystemExit(f"No release notes section for {tag} in packaging/release-notes.md")
           PY
+      - name: Generate update manifest
+        run: |
+          python3 packaging/update-manifest.py \
+            --release-dir release \
+            --tag "$GITHUB_REF_NAME" \
+            --version "${GITHUB_REF_NAME#v}" \
+            --notes-file release-notes-body.md \
+            --output release/update-manifest.json
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
